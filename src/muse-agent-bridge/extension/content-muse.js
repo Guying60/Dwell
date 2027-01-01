@@ -1,0 +1,1167 @@
+/* eslint-disable no-console */
+/**
+ * Self-owned content script for Meta Muse (https://muse.ai) running directly in the
+ * user's main Chrome/Edge browser.
+ *
+ * Key guarantees:
+ *   - Strictly Trusted-Types / CSP compliant: zero innerHTML / outerHTML / eval.
+ *   - Anchored turn capture: waits for history hydration (`data-initial-history-motion="complete"`),
+ *     snapshots pre-send `data-message-id`s, anchors on the newly sent `user` message, and ONLY
+ *     collects `assistant` replies positioned strictly after it — preventing stale historical
+ *     replies from ever being returned on cold start or pagination.
+ *   - Non-blocking live approval detection & remote click execution for `[data-hatch-composer-approval-stack]`.
+ */
+(() => {
+  if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
+  globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
+
+  const SELECTORS = {
+    composerRoot: '[data-hatch-composer-root]',
+    hydratedEditor: '[data-lexical-editor="true"], [data-hatch-composer-root] [contenteditable="true"], [data-hatch-composer-root] textarea',
+    fallbackEditor: '[data-hatch-composer-prehydration-input], textarea',
+    stopButton: '[data-testid="hatch-composer-stop-button"]',
+    actionSlot: '[data-hatch-composer-action-slot]',
+    fileInput: '[data-hatch-composer-root] input[type="file"]',
+    message: '[data-message-item]',
+    threadRow: '[data-testid="hatch-thread-row"]',
+    errorNotice: '[data-testid="assistant-response-error-notice"]',
+    approvalStack: '[data-hatch-composer-approval-stack]',
+  };
+
+  const BLOCKED_RE = /(?:captcha|recaptcha|verify you are human|unusual traffic|人机验证|异常流量)/i;
+  const APPROVE_ALWAYS_RE = /(?:always\s*allow|allow\s*always|remember|trust\s*always|始终允许|总是允许|永久允许|以后都允许)/i;
+  const APPROVE_RE = /^(?:allow|approve|confirm|continue|accept|grant|permit|proceed|run|yes|ok|authorize|允许|同意|确认|授权|继续|执行|批准|接受|好的|通过)(?:\b|\s|[（(]|$)/i;
+  const DENY_RE = /^(?:deny|reject|cancel|decline|block|stop|no|dismiss|refuse|don't\s*allow|拒绝|取消|不允许|不同意|拦截|终止|放弃)(?:\b|\s|[（(]|$)/i;
+  const IGNORE_SEND_BTN_RE = /(?:attach|upload|add file|microphone|voice|dictat|call|stop|停止|语音|麦克风|通话|附件|上传)/i;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let activeAbortController = null;
+  let activeTaskId = null;
+  const approvalDomRegistry = new Map();
+  let lastApprovalSignature = '';
+  let cachedAuthProbe = { ts: 0, state: null };
+
+  function isVisible(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isEnabledButton(el) {
+    if (!el || !isVisible(el)) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    return true;
+  }
+
+  function cleanButtonLabel(el) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    return text || aria;
+  }
+
+  function stableHash(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i += 1) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  }
+
+  function normalizePromptText(text) {
+    return String(text || '')
+      .replace(/^(?:你|用户消息|助手消息|You|User message|Assistant message)\s*[:：]\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function buildPromptFingerprints(prompt) {
+    const norm = normalizePromptText(prompt);
+    if (!norm) return { norm: '', head: '', tail: '' };
+    const head = norm.slice(0, Math.min(48, norm.length));
+    const tail = norm.length > 48 ? norm.slice(-Math.min(48, norm.length)) : head;
+    return { norm, head, tail };
+  }
+
+  function matchesPromptText(candidateText, fp) {
+    if (!fp || !fp.norm) return false;
+    const cand = normalizePromptText(candidateText);
+    if (!cand) return false;
+    if (cand === fp.norm) return true;
+    if (cand.includes(fp.norm) || fp.norm.includes(cand)) {
+      const shorter = Math.min(cand.length, fp.norm.length);
+      const longer = Math.max(cand.length, fp.norm.length);
+      if (shorter >= 12 || shorter / Math.max(1, longer) >= 0.5) return true;
+    }
+    if (fp.head.length >= 16 && cand.includes(fp.head)) return true;
+    if (fp.tail.length >= 16 && cand.includes(fp.tail)) return true;
+    return false;
+  }
+
+  function findComposerInput({ allowFallback = false } = {}) {
+    const hydrated = Array.from(document.querySelectorAll(SELECTORS.hydratedEditor)).filter(isVisible);
+    if (hydrated.length > 0) return hydrated[hydrated.length - 1];
+    if (allowFallback) {
+      const fallback = Array.from(document.querySelectorAll(SELECTORS.fallbackEditor)).filter(isVisible);
+      if (fallback.length > 0) return fallback[fallback.length - 1];
+    }
+    return null;
+  }
+
+  function findComposerRoot() {
+    return document.querySelector(SELECTORS.composerRoot) || findComposerInput({ allowFallback: true })?.closest('form') || null;
+  }
+
+  function detectAuthStateSync() {
+    if (/\/(?:login|signin|auth)\b/i.test(location.pathname)) return 'UNAUTHENTICATED';
+    const bodyText = (document.body?.innerText || '').slice(0, 3000);
+    if (BLOCKED_RE.test(bodyText)) return 'BLOCKED';
+    if (findComposerInput({ allowFallback: true })) return 'READY';
+    const loginBtn = Array.from(document.querySelectorAll('a, button')).find(
+      (el) => isVisible(el) && /^(?:log\s*in|sign\s*in|continue with meta|登录|使用 meta 登录)/i.test(cleanButtonLabel(el)),
+    );
+    if (loginBtn) return 'UNAUTHENTICATED';
+    return cachedAuthProbe.state || 'LOADING';
+  }
+
+  async function detectAuthStateAsync({ force = false } = {}) {
+    const syncState = detectAuthStateSync();
+    if (syncState === 'BLOCKED') return 'BLOCKED';
+    const now = Date.now();
+    if (!force && cachedAuthProbe.state && now - cachedAuthProbe.ts < 15_000) {
+      return syncState === 'READY' ? 'READY' : cachedAuthProbe.state;
+    }
+    try {
+      const res = await fetch('/api/auth/check', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        credentials: 'same-origin',
+      });
+      const json = await res.json().catch(() => null);
+      const state = json && json.ok ? 'READY' : res.status === 401 || res.status === 403 || json?.ok === false ? 'UNAUTHENTICATED' : syncState;
+      cachedAuthProbe = { ts: now, state };
+      return state;
+    } catch {
+      return syncState;
+    }
+  }
+
+  function readInputValue(input) {
+    if (!input) return '';
+    if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+      return String(input.value || '');
+    }
+    return String(input.innerText || input.textContent || '');
+  }
+
+  async function setInputValue(input, text) {
+    input.focus();
+    if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(input, text);
+      else input.value = text;
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+
+    // Clear existing content in Lexical / contenteditable
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(input);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.execCommand('delete', false);
+    } catch {}
+
+    // 1. Prefer synthetic ClipboardEvent('paste'): Lexical's PASTE_COMMAND preserves multiline
+    //    text cleanly without ever misinterpreting '\n' as Enter-to-submit.
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEvt = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      input.dispatchEvent(pasteEvt);
+      await sleep(80);
+      if (readInputValue(input).trim().length > 0) return;
+    } catch {}
+
+    // 2. Fallback: execCommand('insertText') (proven on Lexical editors)
+    try {
+      input.focus();
+      const inserted = document.execCommand('insertText', false, text);
+      await sleep(80);
+      if (inserted && readInputValue(input).trim().length > 0) return;
+    } catch {}
+
+    // 3. Final fallback: beforeinput + direct textContent + input event
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      input.dispatchEvent(
+        new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertFromPaste',
+          data: text,
+          dataTransfer: dt,
+        }),
+      );
+      await sleep(60);
+      if (readInputValue(input).trim().length > 0) return;
+    } catch {}
+
+    input.textContent = text;
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  }
+
+  function reliableClick(el) {
+    if (!el) return false;
+    el.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent('mousedown', opts));
+      el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent('mouseup', opts));
+      el.click();
+      return true;
+    } catch {
+      try {
+        el.click();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  function findStopButton() {
+    const btn = Array.from(document.querySelectorAll(SELECTORS.stopButton)).find(isVisible);
+    return btn || null;
+  }
+
+  function isMuseGenerating() {
+    if (findStopButton()) return true;
+    const root = findComposerRoot();
+    if (root && root.getAttribute('aria-busy') === 'true') return true;
+    return false;
+  }
+
+  function findSendButton(composerRoot) {
+    const scope = composerRoot || document;
+    const directSelectors = [
+      `${SELECTORS.actionSlot} button[aria-label*="Send" i]`,
+      `${SELECTORS.actionSlot} button[aria-label*="发送"]`,
+      'button[aria-label*="Send message" i]',
+      'button[aria-label="Send" i]',
+      'button[aria-label*="发送"]',
+      'button[type="submit"]',
+    ];
+    for (const sel of directSelectors) {
+      const btn = Array.from(scope.querySelectorAll(sel)).find(
+        (b) => isEnabledButton(b) && !b.matches(SELECTORS.stopButton),
+      );
+      if (btn) return btn;
+    }
+
+    const slot = scope.querySelector(SELECTORS.actionSlot);
+    if (slot) {
+      const slotBtns = Array.from(slot.querySelectorAll('button')).filter((b) => {
+        if (!isEnabledButton(b) || b.matches(SELECTORS.stopButton)) return false;
+        const lbl = cleanButtonLabel(b);
+        return !IGNORE_SEND_BTN_RE.test(lbl);
+      });
+      if (slotBtns.length > 0) return slotBtns[slotBtns.length - 1];
+    }
+    return null;
+  }
+
+  function dispatchEnterKey(input, { ctrlKey = false } = {}) {
+    input.focus();
+    const opts = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      ctrlKey,
+      bubbles: true,
+      cancelable: true,
+    };
+    input.dispatchEvent(new KeyboardEvent('keydown', opts));
+    input.dispatchEvent(new KeyboardEvent('keypress', opts));
+    input.dispatchEvent(new KeyboardEvent('keyup', opts));
+  }
+
+  function base64ToFile(item) {
+    const bin = atob(String(item.base64 || ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], item.filename || 'image.png', { type: item.mimeType || 'image/png' });
+  }
+
+  async function attachFilesToComposer(input, composerRoot, files) {
+    if (!Array.isArray(files) || files.length === 0) return;
+    const dt = new DataTransfer();
+    for (const f of files) {
+      if (f?.base64) dt.items.add(base64ToFile(f));
+    }
+    if (dt.files.length === 0) return;
+
+    const fileInput =
+      document.querySelector(SELECTORS.fileInput) ||
+      composerRoot?.querySelector('input[type="file"]') ||
+      document.querySelector('input[type="file"]');
+
+    if (fileInput) {
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(900);
+      return;
+    }
+
+    input.focus();
+    input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+    await sleep(900);
+  }
+
+  /**
+   * Extracts clean text from a Muse `[data-message-item]` without mutating the live DOM.
+   * Strips buttons, SVGs, toolbars, and hidden `.sr-only` surrogates; falls back to the
+   * accessibility surrogate (with role prefix stripped) for offscreen virtualized items.
+   */
+  function extractMuseMessageText(el) {
+    const clone = el.cloneNode(true);
+    if (!(clone instanceof HTMLElement)) return '';
+
+    const surrogate = clone.querySelector('[data-message-accessibility-surrogate="true"]');
+    const surrogateText = surrogate ? (surrogate.textContent || '').trim() : '';
+
+    const removeSelectors = [
+      'button',
+      '[role="toolbar"]',
+      '[aria-hidden="true"]',
+      'svg',
+      '[data-message-accessibility-surrogate="true"]',
+      '[data-message-search-surrogate="true"]',
+      '.sr-only',
+    ];
+    for (const sel of removeSelectors) {
+      clone.querySelectorAll(sel).forEach((n) => n.remove());
+    }
+
+    clone.querySelectorAll('pre').forEach((pre) => {
+      const code = (pre.querySelector('code')?.textContent || pre.textContent || '').trimEnd();
+      const fenced = document.createTextNode(`\n\`\`\`\n${code}\n\`\`\`\n`);
+      pre.replaceWith(fenced);
+    });
+
+    const parts = [];
+    const BLOCK_TAGS = new Set([
+      'P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER',
+      'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'BLOCKQUOTE', 'TR',
+    ]);
+    const walk = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push(node.nodeValue || '');
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName;
+      if (tag === 'BR') {
+        parts.push('\n');
+        return;
+      }
+      if (tag === 'LI') {
+        parts.push('\n- ');
+        for (const ch of node.childNodes) walk(ch);
+        parts.push('\n');
+        return;
+      }
+      const isBlock = BLOCK_TAGS.has(tag);
+      if (isBlock) parts.push('\n');
+      for (const ch of node.childNodes) walk(ch);
+      if (isBlock) parts.push('\n');
+    };
+    walk(clone);
+
+    const visibleText = parts
+      .join('')
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    if (visibleText) return visibleText;
+    if (surrogateText) {
+      return surrogateText.replace(/^(?:助手消息|用户消息|Assistant message|User message|You|你)\s*[:：]\s*/i, '').trim();
+    }
+    return '';
+  }
+
+  function collectMuseMessages() {
+    return Array.from(document.querySelectorAll(SELECTORS.message)).map((el, index) => ({
+      index,
+      id: (el.getAttribute('data-message-id') || '').trim(),
+      role: (el.getAttribute('data-message-role') || '').toLowerCase(),
+      turnId: (el.getAttribute('data-message-turn-id') || '').trim(),
+      el,
+      text: extractMuseMessageText(el),
+      hasMedia: Boolean(el.querySelector('img[src], video[src]')),
+    }));
+  }
+
+  function createTurnSnapshot(messages) {
+    const knownUserIds = new Set();
+    const knownAssistantIds = new Set();
+    let userCount = 0;
+    for (const m of messages) {
+      if (m.role === 'user') {
+        userCount += 1;
+        if (m.id) knownUserIds.add(m.id);
+      } else if (m.role === 'assistant') {
+        if (m.id) knownAssistantIds.add(m.id);
+      }
+    }
+    return {
+      knownUserIds,
+      knownAssistantIds,
+      userCount,
+      anchorUserId: '',
+    };
+  }
+
+  function resolveAnchoredTurn(messages, snapshot, { prompt = '', hasFiles = false } = {}) {
+    const fp = buildPromptFingerprints(prompt);
+    let anchorIndex = -1;
+
+    if (snapshot.anchorUserId) {
+      anchorIndex = messages.findIndex((m) => m.role === 'user' && m.id === snapshot.anchorUserId);
+    }
+
+    if (anchorIndex === -1) {
+      if (fp.norm) {
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const m = messages[i];
+          if (m.role !== 'user') continue;
+          if (m.id && snapshot.knownUserIds.has(m.id)) continue;
+          if (matchesPromptText(m.text, fp)) {
+            anchorIndex = i;
+            if (m.id) snapshot.anchorUserId = m.id;
+            break;
+          }
+        }
+      }
+
+      if (anchorIndex === -1 && (!fp.norm || (hasFiles && snapshot.userCount > 0))) {
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const m = messages[i];
+          if (m.role !== 'user') continue;
+          if (m.id && snapshot.knownUserIds.has(m.id)) continue;
+          if (m.id || i >= snapshot.userCount) {
+            anchorIndex = i;
+            if (m.id) snapshot.anchorUserId = m.id;
+            break;
+          }
+        }
+      }
+
+      if (anchorIndex === -1 && fp.norm) {
+        let seenUsers = 0;
+        for (let i = 0; i < messages.length; i += 1) {
+          const m = messages[i];
+          if (m.role !== 'user') continue;
+          seenUsers += 1;
+          if (m.id && snapshot.knownUserIds.has(m.id)) continue;
+          if (seenUsers > snapshot.userCount && matchesPromptText(m.text, fp)) {
+            anchorIndex = i;
+            if (m.id) snapshot.anchorUserId = m.id;
+          }
+        }
+      }
+    }
+
+    if (anchorIndex === -1) {
+      return { anchored: false, assistantMessages: [], combinedText: '', hasMedia: false };
+    }
+
+    const assistantMessages = [];
+    for (let i = anchorIndex + 1; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (m.role === 'user') break;
+      if (m.role !== 'assistant') continue;
+      if (m.id && snapshot.knownAssistantIds.has(m.id)) continue;
+      assistantMessages.push(m);
+    }
+
+    return {
+      anchored: true,
+      assistantMessages,
+      combinedText: assistantMessages.map((m) => m.text).filter(Boolean).join('\n\n').trim(),
+      hasMedia: assistantMessages.some((m) => m.hasMedia),
+    };
+  }
+
+  async function extractImagesFromElements(elements) {
+    const out = [];
+    const seenUrls = new Set();
+    for (const root of elements) {
+      const imgs = Array.from(root.querySelectorAll('img')).filter((img) => {
+        if (!isVisible(img)) return false;
+        const rect = img.getBoundingClientRect();
+        const w = Math.max(img.naturalWidth || 0, rect.width || 0);
+        const h = Math.max(img.naturalHeight || 0, rect.height || 0);
+        return w >= 64 && h >= 64;
+      });
+      for (const img of imgs) {
+        if (out.length >= 4) return out;
+        const src = img.currentSrc || img.src || '';
+        if (!src || seenUrls.has(src)) continue;
+        seenUrls.add(src);
+        try {
+          if (src.startsWith('data:image/')) {
+            const m = /^data:(image\/[^;]+);base64,(.+)$/i.exec(src);
+            if (m) {
+              out.push({ filename: `muse_${out.length + 1}.png`, mimeType: m[1], base64: m[2], kind: 'image' });
+            }
+            continue;
+          }
+          const res = await fetch(src, { credentials: 'include' });
+          if (!res.ok) continue;
+          const mime = res.headers.get('content-type') || 'image/png';
+          if (!mime.startsWith('image/')) continue;
+          const buf = new Uint8Array(await res.arrayBuffer());
+          if (buf.length < 64 || buf.length > 15 * 1024 * 1024) continue;
+          let binary = '';
+          const CHUNK = 0x8000;
+          for (let i = 0; i < buf.length; i += CHUNK) {
+            binary += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
+          }
+          const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : '.png';
+          out.push({
+            filename: `muse_${out.length + 1}${ext}`,
+            mimeType: mime.split(';')[0].trim(),
+            base64: btoa(binary),
+            kind: 'image',
+          });
+        } catch {}
+      }
+    }
+    return out;
+  }
+
+  function classifyApprovalButtonRole(label) {
+    if (APPROVE_ALWAYS_RE.test(label)) return 'approve_always';
+    if (APPROVE_RE.test(label)) return 'approve';
+    if (DENY_RE.test(label)) return 'deny';
+    return 'other';
+  }
+
+  function scanApprovals() {
+    approvalDomRegistry.clear();
+    const containers = [];
+    const stack = document.querySelector(SELECTORS.approvalStack);
+    if (stack && isVisible(stack)) {
+      containers.push({ el: stack, source: 'approval_stack' });
+    } else {
+      for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')) {
+        if (!isVisible(dlg)) continue;
+        const btns = Array.from(dlg.querySelectorAll('button')).filter(isEnabledButton);
+        const roles = btns.map((b) => classifyApprovalButtonRole(cleanButtonLabel(b)));
+        if (roles.some((r) => r === 'approve' || r === 'approve_always') && roles.some((r) => r === 'deny')) {
+          containers.push({ el: dlg, source: 'dialog' });
+        }
+      }
+    }
+
+    const items = [];
+    for (const { el, source } of containers) {
+      const rawBtns = Array.from(el.querySelectorAll('button')).filter((b) => {
+        if (!isEnabledButton(b)) return false;
+        const lbl = cleanButtonLabel(b);
+        return Boolean(lbl) && lbl.length <= 60;
+      });
+      if (rawBtns.length === 0) continue;
+
+      const options = rawBtns.map((btnEl, index) => {
+        const label = cleanButtonLabel(btnEl);
+        return { index, label, role: classifyApprovalButtonRole(label), el: btnEl };
+      });
+
+      const fullText = (el.innerText || '').replace(/\r\n/g, '\n').trim();
+      const lines = fullText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !options.some((o) => o.label === l));
+      const heading = el.querySelector('h1, h2, h3, h4, [role="heading"]');
+      const title = (heading?.textContent?.trim() || lines[0] || 'Meta Muse 请求授权确认').slice(0, 140);
+      const description = (lines.length > 1 ? lines.slice(1).join('\n') : lines[0] || '').slice(0, 800);
+      const id = `muse_${stableHash(`${title}|${description}|${options.map((o) => o.label).join('|')}`)}`;
+
+      approvalDomRegistry.set(id, { container: el, buttons: options });
+      items.push({
+        id,
+        agent: 'muse',
+        kind: 'tool_approval',
+        source,
+        title,
+        description,
+        options: options.map(({ index, label, role }) => ({ index, label, role })),
+        url: location.href,
+        detectedAt: Date.now(),
+      });
+    }
+    return items;
+  }
+
+  function pushApprovalsIfChanged(force = false) {
+    const approvals = scanApprovals();
+    const authState = detectAuthStateSync();
+    const sig = JSON.stringify([authState, approvals.map((a) => [a.id, a.options.map((o) => o.label)])]);
+    if (!force && sig === lastApprovalSignature) return approvals;
+    lastApprovalSignature = sig;
+    try {
+      chrome.runtime.sendMessage({
+        type: 'CONTENT_APPROVALS_UPDATE',
+        tabUrl: location.href,
+        authState,
+        approvals,
+      });
+    } catch {}
+    return approvals;
+  }
+
+  /**
+   * Waits until the hydrated Lexical composer is ready AND initial thread history hydration
+   * has finished (`data-initial-history-motion="complete"` or stable message count).
+   */
+  async function waitForPageHydrated(timeoutMs = 20_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const authState = await detectAuthStateAsync({ force: false });
+      if (authState === 'UNAUTHENTICATED' || authState === 'BLOCKED') {
+        return { input: null, authState };
+      }
+      const input = findComposerInput({ allowFallback: false });
+      const root = findComposerRoot();
+      const busy = root?.getAttribute('aria-busy') === 'true';
+      if (input && !busy) {
+        // Wait for Muse's initial history hydration before snapshotting known message IDs.
+        const historyDeadline = Math.min(deadline, Date.now() + 8000);
+        let prevCount = document.querySelectorAll(SELECTORS.message).length;
+        let stableTicks = 0;
+        while (Date.now() < historyDeadline) {
+          const logEl = document.querySelector('[role="log"][data-initial-history-motion]');
+          const motion = logEl?.getAttribute('data-initial-history-motion');
+          const curCount = document.querySelectorAll(SELECTORS.message).length;
+          if (motion && motion !== 'complete') {
+            prevCount = curCount;
+            stableTicks = 0;
+            await sleep(250);
+            continue;
+          }
+          if (curCount === prevCount) {
+            stableTicks += 1;
+            if (motion === 'complete' || stableTicks >= 2) break;
+          } else {
+            prevCount = curCount;
+            stableTicks = 0;
+          }
+          await sleep(250);
+        }
+        return { input, authState: 'READY' };
+      }
+      await sleep(250);
+    }
+    const fallback = findComposerInput({ allowFallback: true });
+    return { input: fallback, authState: await detectAuthStateAsync({ force: true }) };
+  }
+
+  async function openSidebarChatIfRequested(chat, newThread) {
+    if (newThread) {
+      const btn = Array.from(document.querySelectorAll('button')).find(
+        (b) => isVisible(b) && /new side chat|新建/i.test(cleanButtonLabel(b)),
+      );
+      if (btn) {
+        reliableClick(btn);
+        await sleep(1000);
+      }
+      return;
+    }
+    if (chat === null || chat === undefined || chat === '') return;
+
+    const rows = Array.from(document.querySelectorAll(SELECTORS.threadRow)).filter(isVisible);
+    let targetRow = null;
+    if (typeof chat === 'number') {
+      targetRow = rows[chat] || null;
+      if (!targetRow) throw Object.assign(new Error(`未找到序号为 ${chat} 的 Muse 会话`), { code: 'CHAT_NOT_FOUND' });
+    } else {
+      const q = String(chat).trim().toLowerCase();
+      targetRow = rows.find((r) => (r.innerText || '').toLowerCase().includes(q)) || null;
+      if (!targetRow) throw Object.assign(new Error(`未找到匹配「${chat}」的 Muse 会话`), { code: 'CHAT_NOT_FOUND' });
+    }
+    const alreadyActive =
+      targetRow.getAttribute('aria-current') === 'page' || targetRow.getAttribute('aria-selected') === 'true';
+    if (!alreadyActive) {
+      reliableClick(targetRow);
+      await sleep(1000);
+    }
+  }
+
+  async function respondToApproval({ id, optionIndex, decision, waitFollowUp = false }) {
+    scanApprovals();
+    let entry = id ? approvalDomRegistry.get(id) : null;
+    if (!entry && approvalDomRegistry.size === 1) {
+      entry = Array.from(approvalDomRegistry.values())[0];
+    }
+    if (!entry) {
+      return { ok: false, error: '当前 Muse 页面没有待审批卡片（可能已被处理或关闭）' };
+    }
+
+    let chosen = null;
+    if (Number.isInteger(optionIndex) && optionIndex >= 0 && optionIndex < entry.buttons.length) {
+      chosen = entry.buttons[optionIndex];
+    } else if (decision === 'approve_always') {
+      chosen = entry.buttons.find((b) => b.role === 'approve_always') || entry.buttons.find((b) => b.role === 'approve');
+    } else if (decision === 'approve') {
+      chosen = entry.buttons.find((b) => b.role === 'approve') || entry.buttons.find((b) => b.role === 'approve_always');
+    } else if (decision === 'deny') {
+      chosen = entry.buttons.find((b) => b.role === 'deny');
+    }
+    if (!chosen) {
+      return { ok: false, error: '未在审批卡片中找到匹配的按钮' };
+    }
+
+    const beforeMsgs = collectMuseMessages();
+    const beforeAssistantIds = new Set(beforeMsgs.filter((m) => m.role === 'assistant' && m.id).map((m) => m.id));
+    const beforeAssistantCount = beforeMsgs.filter((m) => m.role === 'assistant').length;
+    const beforeLastText = beforeMsgs.filter((m) => m.role === 'assistant').at(-1)?.text || '';
+
+    if (!reliableClick(chosen.el)) {
+      return { ok: false, error: `点击按钮「${chosen.label}」失败` };
+    }
+
+    await sleep(600);
+    const remaining = pushApprovalsIfChanged(true);
+
+    let followUpReply = '';
+    let attachments = [];
+    if (waitFollowUp && !activeTaskId && decision !== 'deny') {
+      const startAt = Date.now();
+      const deadline = startAt + 25_000;
+      let lastText = '';
+      let stableSince = startAt;
+      let sawGen = false;
+      let latestNewNodes = [];
+
+      while (Date.now() < deadline) {
+        const gen = isMuseGenerating();
+        if (gen) sawGen = true;
+        const msgs = collectMuseMessages().filter((m) => m.role === 'assistant');
+        let fresh = msgs.filter((m) => (m.id ? !beforeAssistantIds.has(m.id) : false));
+        if (fresh.length === 0 && msgs.length > beforeAssistantCount) {
+          fresh = msgs.slice(beforeAssistantCount);
+        } else if (fresh.length === 0 && msgs.length > 0 && msgs[msgs.length - 1].text !== beforeLastText) {
+          fresh = [msgs[msgs.length - 1]];
+        }
+        const combined = fresh.map((m) => m.text).filter(Boolean).join('\n\n').trim();
+        if (combined && combined !== lastText) {
+          lastText = combined;
+          latestNewNodes = fresh;
+          stableSince = Date.now();
+        }
+        if (!gen && lastText && Date.now() - stableSince >= 1600) {
+          followUpReply = lastText;
+          break;
+        }
+        if (!sawGen && !lastText && Date.now() - startAt >= 5000) break;
+        await sleep(300);
+      }
+      if (!followUpReply && lastText) followUpReply = lastText;
+      if (latestNewNodes.length > 0) {
+        attachments = await extractImagesFromElements(latestNewNodes.map((m) => m.el));
+      }
+    }
+
+    return {
+      ok: true,
+      id: id || null,
+      clickedLabel: chosen.label,
+      followUpReply,
+      attachments,
+      approvals: remaining,
+    };
+  }
+
+  async function runTurn({ taskId, prompt = '', files = [], timeoutMs = 240_000, chat = null, newThread = false }) {
+    const hasFiles = Array.isArray(files) && files.length > 0;
+    if (!String(prompt || '').trim() && !hasFiles) {
+      return { ok: false, code: 'EMPTY_PROMPT', error: 'prompt is empty' };
+    }
+
+    if (activeAbortController) {
+      try { activeAbortController.abort(); } catch {}
+    }
+    const ctrl = new AbortController();
+    activeAbortController = ctrl;
+    activeTaskId = taskId;
+
+    try {
+      await openSidebarChatIfRequested(chat, newThread);
+      const { input, authState } = await waitForPageHydrated(20_000);
+      if (authState === 'UNAUTHENTICATED') {
+        return { ok: false, code: 'AUTH_REQUIRED', error: 'Meta Muse 尚未登录，请先在主浏览器打开 https://muse.ai/ 完成登录' };
+      }
+      if (authState === 'BLOCKED') {
+        return { ok: false, code: 'MUSE_BLOCKED', error: 'Meta Muse 页面触发人机验证，请在浏览器处理后重试' };
+      }
+      if (!input) {
+        return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Muse 页面找到输入框（请确认已打开 https://muse.ai/）' };
+      }
+
+      const composerRoot = findComposerRoot();
+      const beforeMsgs = collectMuseMessages();
+      const snapshot = createTurnSnapshot(beforeMsgs);
+      const beforeErrorEl = document.querySelector(SELECTORS.errorNotice);
+      const beforeErrorText = beforeErrorEl && isVisible(beforeErrorEl) ? (beforeErrorEl.innerText || '').trim() : '';
+
+      if (hasFiles) {
+        await attachFilesToComposer(input, composerRoot, files);
+      }
+      if (prompt) {
+        await setInputValue(input, prompt);
+        await sleep(180);
+      }
+
+      // Send: prefer explicit Send button in actionSlot, else Enter key, with verification + retry.
+      const sendBtn = findSendButton(composerRoot);
+      if (sendBtn) {
+        reliableClick(sendBtn);
+      } else {
+        dispatchEnterKey(input);
+      }
+
+      let sentConfirmed = false;
+      for (let i = 0; i < 8; i += 1) {
+        await sleep(250);
+        const curInput = readInputValue(input).trim();
+        const anchoredNow = resolveAnchoredTurn(collectMuseMessages(), snapshot, { prompt, hasFiles }).anchored;
+        if (!curInput || isMuseGenerating() || anchoredNow) {
+          sentConfirmed = true;
+          break;
+        }
+        if (i === 2) {
+          dispatchEnterKey(input);
+        } else if (i === 5) {
+          const retryBtn = findSendButton(composerRoot);
+          if (retryBtn) reliableClick(retryBtn);
+          else dispatchEnterKey(input, { ctrlKey: true });
+        }
+      }
+      if (!sentConfirmed && prompt && readInputValue(input).trim()) {
+        throw Object.assign(new Error('向 Meta Muse 发送消息失败（输入框未清空），请检查页面状态'), { code: 'SEND_FAILED' });
+      }
+
+      // Wait for anchored assistant completion: strictly AFTER our newly sent user message.
+      const startAt = Date.now();
+      let deadline = startAt + timeoutMs;
+      let sawGeneration = false;
+      let sawNewContent = false;
+      let lastCombinedText = '';
+      let lastChangeAt = startAt;
+      let lastApprovalCheck = 0;
+      let latestAssistantEls = [];
+      let turnError = null;
+
+      while (Date.now() < deadline) {
+        if (ctrl.signal.aborted) {
+          throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
+        }
+
+        const now = Date.now();
+        const generating = isMuseGenerating();
+        if (generating) sawGeneration = true;
+
+        if (now - lastApprovalCheck >= 800) {
+          lastApprovalCheck = now;
+          const approvals = pushApprovalsIfChanged(false);
+          if (approvals.length > 0) {
+            lastChangeAt = now;
+            deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
+            await sleep(400);
+            continue;
+          }
+        }
+
+        const msgs = collectMuseMessages();
+        const resolved = resolveAnchoredTurn(msgs, snapshot, { prompt, hasFiles });
+        if (resolved.anchored && resolved.assistantMessages.length > 0) {
+          latestAssistantEls = resolved.assistantMessages.map((m) => m.el);
+          const combined = resolved.combinedText;
+          if (combined !== lastCombinedText) {
+            lastCombinedText = combined;
+            lastChangeAt = now;
+            if (combined.length > 0) sawNewContent = true;
+          } else if (resolved.hasMedia && !sawNewContent) {
+            sawNewContent = true;
+            lastChangeAt = now;
+          }
+        }
+
+        const errEl = document.querySelector(SELECTORS.errorNotice);
+        if (errEl && isVisible(errEl)) {
+          const errText = (errEl.innerText || '').trim();
+          if (errText && errText !== beforeErrorText) {
+            turnError = errText;
+            if (!generating) break;
+          }
+        }
+
+        const idleMs = now - lastChangeAt;
+        const quietThreshold = sawGeneration ? 1400 : 2200;
+        if (!generating && sawNewContent && idleMs >= quietThreshold) {
+          break;
+        }
+
+        await sleep(300);
+      }
+
+      // Final read from anchored assistant bubbles
+      const finalResolved = resolveAnchoredTurn(collectMuseMessages(), snapshot, { prompt, hasFiles });
+      if (finalResolved.anchored && finalResolved.assistantMessages.length > 0) {
+        latestAssistantEls = finalResolved.assistantMessages.map((m) => m.el);
+        if (finalResolved.combinedText) lastCombinedText = finalResolved.combinedText;
+      }
+
+      const attachments = await extractImagesFromElements(latestAssistantEls);
+      const approvals = pushApprovalsIfChanged(false);
+
+      if (turnError && !lastCombinedText && attachments.length === 0) {
+        throw Object.assign(new Error(turnError), { code: 'MUSE_ERROR' });
+      }
+      if (!lastCombinedText && attachments.length === 0 && approvals.length === 0) {
+        throw Object.assign(new Error(`Meta Muse 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'TIMEOUT' });
+      }
+
+      const donePayload = {
+        ok: true,
+        text: lastCombinedText,
+        attachments,
+        needsApproval: approvals.length > 0,
+        approvals,
+        tabUrl: location.href,
+        authState: detectAuthStateSync(),
+      };
+      try {
+        chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });
+      } catch {}
+      return donePayload;
+    } catch (err) {
+      const errPayload = {
+        ok: false,
+        code: err?.code || 'TASK_ERROR',
+        error: String(err?.message || err),
+      };
+      try {
+        chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...errPayload });
+      } catch {}
+      return errPayload;
+    } finally {
+      if (activeTaskId === taskId) {
+        activeAbortController = null;
+        activeTaskId = null;
+      }
+    }
+  }
+
+  function dumpDomDiagnostics() {
+    const summarizeEl = (el) => {
+      if (!el || !(el instanceof HTMLElement)) return null;
+      const r = el.getBoundingClientRect();
+      const attrs = {};
+      for (const a of el.attributes) {
+        if (/^(id|role|type|name|placeholder|contenteditable|aria-label|aria-modal|aria-busy|data-.+)$/i.test(a.name)) {
+          attrs[a.name] = a.value.slice(0, 120);
+        }
+      }
+      return {
+        tag: el.tagName.toLowerCase(),
+        classes: Array.from(el.classList).slice(0, 8),
+        attrs,
+        rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+        textPreview: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+      };
+    };
+
+    const msgs = collectMuseMessages();
+    const input = findComposerInput({ allowFallback: true });
+    const root = findComposerRoot();
+    const logEl = document.querySelector('[role="log"]');
+
+    return {
+      ok: true,
+      url: location.href,
+      title: document.title,
+      authState: detectAuthStateSync(),
+      isGenerating: isMuseGenerating(),
+      historyMotion: logEl?.getAttribute('data-initial-history-motion') || null,
+      counts: {
+        messages: msgs.length,
+        assistant: msgs.filter((m) => m.role === 'assistant').length,
+        user: msgs.filter((m) => m.role === 'user').length,
+      },
+      composerInput: summarizeEl(input),
+      composerRoot: summarizeEl(root),
+      actionButtons: root ? Array.from(root.querySelectorAll('button')).filter(isVisible).map(summarizeEl) : [],
+      recentMessages: msgs.slice(-6).map((m) => ({
+        id: m.id,
+        role: m.role,
+        hasMedia: m.hasMedia,
+        textPreview: m.text.slice(0, 160),
+      })),
+      approvals: scanApprovals(),
+    };
+  }
+
+  // Observe DOM mutations so approval cards push immediately
+  let approvalTimer = null;
+  const observer = new MutationObserver(() => {
+    if (approvalTimer) return;
+    approvalTimer = setTimeout(() => {
+      approvalTimer = null;
+      pushApprovalsIfChanged(false);
+    }, 600);
+  });
+  if (document.body) {
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || typeof msg !== 'object') return false;
+
+    if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
+      detectAuthStateAsync({ force: false })
+        .then((authState) => {
+          sendResponse({
+            ok: true,
+            tabUrl: location.href,
+            authState,
+            approvals: scanApprovals(),
+          });
+        })
+        .catch(() => {
+          sendResponse({
+            ok: true,
+            tabUrl: location.href,
+            authState: detectAuthStateSync(),
+            approvals: scanApprovals(),
+          });
+        });
+      return true;
+    }
+
+    if (msg.type === 'CANCEL_TASK') {
+      if (activeAbortController && (!msg.taskId || msg.taskId === activeTaskId)) {
+        activeAbortController.abort();
+      }
+      const stopBtn = findStopButton();
+      if (stopBtn) reliableClick(stopBtn);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (msg.type === 'RUN_TURN') {
+      runTurn(msg)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+
+    if (msg.type === 'LIST_CHATS') {
+      let chats = Array.from(document.querySelectorAll(SELECTORS.threadRow))
+        .map((el) => ({
+          title: (el.innerText || '').replace(/\s+/g, ' ').replace(/\s*More thread actions\s*$/i, '').trim(),
+          active: el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true',
+        }))
+        .filter((c) => c.title);
+      if (msg.query) {
+        const q = String(msg.query).toLowerCase();
+        chats = chats.filter((c) => c.title.toLowerCase().includes(q));
+      }
+      sendResponse({ ok: true, chats, threadUrl: location.href });
+      return false;
+    }
+
+    if (msg.type === 'GET_MESSAGES') {
+      (async () => {
+        if (msg.target !== null && msg.target !== undefined && msg.target !== '') {
+          await openSidebarChatIfRequested(msg.target, false);
+        }
+        const max = Math.max(1, Math.min(100, Number(msg.max || 20)));
+        const all = collectMuseMessages();
+        const sliced = all.slice(-max).map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.text,
+          text: m.text,
+        }));
+        sendResponse({ ok: true, messages: sliced, count: all.length, threadUrl: location.href });
+      })().catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+
+    if (msg.type === 'GET_APPROVALS') {
+      detectAuthStateAsync({ force: false })
+        .then((authState) => {
+          sendResponse({
+            ok: true,
+            tabUrl: location.href,
+            authState,
+            approvals: scanApprovals(),
+          });
+        })
+        .catch(() => {
+          sendResponse({
+            ok: true,
+            tabUrl: location.href,
+            authState: detectAuthStateSync(),
+            approvals: scanApprovals(),
+          });
+        });
+      return true;
+    }
+
+    if (msg.type === 'RESPOND_APPROVAL') {
+      respondToApproval(msg)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+
+    if (msg.type === 'DUMP_DOM') {
+      sendResponse(dumpDomDiagnostics());
+      return false;
+    }
+
+    return false;
+  });
+
+  setTimeout(() => pushApprovalsIfChanged(true), 1200);
+})();

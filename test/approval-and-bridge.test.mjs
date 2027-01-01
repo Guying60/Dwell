@@ -5,13 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BridgeManager, prepareGeminiExtension } from '../src/bridge-manager.mjs';
+import { BridgeManager, prepareGeminiExtension, prepareMuseExtension } from '../src/bridge-manager.mjs';
 import { createGeminiAgentDaemon } from '../src/gemini-agent-bridge/daemon.mjs';
 import { MediaStore } from '../src/media-store.mjs';
+import { createMuseAgentDaemon } from '../src/muse-agent-bridge/daemon.mjs';
+import { createTurnSnapshot, resolveAnchoredTurn } from '../src/muse-agent-bridge/turn-matcher.mjs';
 import { OneBotManager } from '../src/onebot.mjs';
 import { OpenAIBridgeClient } from '../src/openai-bridge.mjs';
 import { GroupOrchestrator } from '../src/orchestrator.mjs';
 import { createHubServer } from '../src/server.mjs';
+import { SetupService } from '../src/setup-service.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -539,4 +542,358 @@ test('BridgeManager builtin Gemini Agent bridge boots with zero vendor dir and p
   const h = await bridges.gemini.checkHealth();
   assert.equal(h.ok, true);
   assert.equal(h.extensionConnected, false);
+});
+
+test('Muse extension static CSP/Trusted-Types safety gate: zero innerHTML/outerHTML/eval', () => {
+  const extDir = path.join(ROOT_DIR, 'src', 'muse-agent-bridge', 'extension');
+  const files = fs.readdirSync(extDir).filter((f) => f.endsWith('.js'));
+  assert.ok(files.length >= 4);
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(extDir, f), 'utf8');
+    assert.doesNotMatch(src, /\.innerHTML\b/, `${f} must not use innerHTML`);
+    assert.doesNotMatch(src, /\.outerHTML\b/, `${f} must not use outerHTML`);
+    assert.doesNotMatch(src, /\.insertAdjacentHTML\b/, `${f} must not use insertAdjacentHTML`);
+    assert.doesNotMatch(src, /\beval\s*\(/, `${f} must not use eval()`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.minimum_chrome_version, undefined);
+  assert.deepEqual(manifest.host_permissions, ['https://muse.ai/*']);
+  assert.equal(manifest.permissions.includes('cookies'), false);
+});
+
+test('Muse anchored turn capture regression: ignores late-hydrated stale history & isolates reply after new user message', () => {
+  const prompt =
+    '【QQ三人小群消息同步（群成员：玛、你、Gemini）】\n玛：hi\n\n（上面是群里最新对话，直接用你平时的自然口吻回复群里即可，不需要加名字前缀。）';
+  const staleReply = '玛，这个要先去红包站登录一次，帖子里才能领。提醒一句：1500 LDC 是红包总额，不是每人 1500。';
+  const realReply = 'hi 玛 🌙 元旦快乐呀，今天过得怎么样？';
+
+  // 1. Cold-start race: snapshot taken while DOM still had 0 messages before history hydrated
+  const coldSnap = createTurnSnapshot([]);
+  const hydratedHistory = [
+    { id: 'u-old-1', role: 'user', text: '你：\n\n这个咋操作啊' },
+    { id: 'a-old-1', role: 'assistant', text: staleReply },
+  ];
+  const rBeforeUser = resolveAnchoredTurn(hydratedHistory, coldSnap, { prompt });
+  assert.equal(rBeforeUser.anchored, false);
+  assert.equal(rBeforeUser.combinedText, '');
+
+  // 2. Our newly sent user message appears, but assistant has not started replying yet
+  const withUser = [
+    ...hydratedHistory,
+    { id: 'u-new-1', role: 'user', text: `你：\n\n${prompt}` },
+  ];
+  const rUserOnly = resolveAnchoredTurn(withUser, coldSnap, { prompt });
+  assert.equal(rUserOnly.anchored, true);
+  assert.equal(rUserOnly.anchorUserId, 'u-new-1');
+  assert.equal(rUserOnly.assistantMessages.length, 0);
+  assert.equal(rUserOnly.combinedText, '');
+
+  // 3. New multi-bubble assistant reply arrives; older history also prepends via scroll pagination
+  const withReplyAndPagination = [
+    { id: 'u-older-0', role: 'user', text: '更早的历史提问' },
+    { id: 'a-older-0', role: 'assistant', text: '更早的历史回答' },
+    ...withUser,
+    { id: 'a-new-1', role: 'assistant', text: realReply },
+    { id: 'a-new-2', role: 'assistant', text: '顺便发张图给你看看！', hasMedia: true },
+    { id: 'u-later', role: 'user', text: '下一轮用户消息' },
+    { id: 'a-later', role: 'assistant', text: '下一轮回复不应混入本轮' },
+  ];
+  const rDone = resolveAnchoredTurn(withReplyAndPagination, coldSnap, { prompt });
+  assert.equal(rDone.anchored, true);
+  assert.equal(rDone.assistantMessages.length, 2);
+  assert.equal(rDone.combinedText, `${realReply}\n\n顺便发张图给你看看！`);
+  assert.equal(rDone.hasMedia, true);
+
+  // 4. Sending the exact same prompt again skips the earlier identical user & assistant IDs
+  const warmSnap = createTurnSnapshot([
+    { id: 'u-new-1', role: 'user', text: `你：\n\n${prompt}` },
+    { id: 'a-new-1', role: 'assistant', text: realReply },
+  ]);
+  assert.equal(
+    resolveAnchoredTurn(
+      [
+        { id: 'u-new-1', role: 'user', text: `你：\n\n${prompt}` },
+        { id: 'a-new-1', role: 'assistant', text: realReply },
+      ],
+      warmSnap,
+      { prompt },
+    ).anchored,
+    false,
+  );
+  const rSecond = resolveAnchoredTurn(
+    [
+      { id: 'u-new-1', role: 'user', text: `你：\n\n${prompt}` },
+      { id: 'a-new-1', role: 'assistant', text: realReply },
+      { id: 'u-new-2', role: 'user', text: `你：\n\n${prompt}` },
+      { id: 'a-new-2', role: 'assistant', text: '第二次回复内容' },
+    ],
+    warmSnap,
+    { prompt },
+  );
+  assert.equal(rSecond.anchored, true);
+  assert.equal(rSecond.combinedText, '第二次回复内容');
+});
+
+test('MuseAgentDaemon: subprotocol auth, inline image_url, chat targeting, mid-turn approval, attachments & /v1/muse/* routes', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-muse-daemon-'));
+  const token = 'test-muse-secret';
+  const daemon = createMuseAgentDaemon({
+    host: '127.0.0.1',
+    port: 0,
+    token,
+    attachmentsDir: path.join(tmpDir, 'att'),
+    heartbeatIntervalMs: 0,
+    logger: () => {},
+  });
+
+  t.after(async () => {
+    await daemon.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const addr = await daemon.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const authHeaders = { Authorization: `Bearer ${token}` };
+
+  // 1. Unauthorized HTTP & incompatible WS subprotocol rejected
+  assert.equal((await fetch(`${base}/v1/models`)).status, 401);
+  await assert.rejects(
+    () =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws`, ['gemini-agent-bridge', `auth.${encodeTokenHex(token)}`]);
+        ws.addEventListener('open', () => resolve());
+        ws.addEventListener('error', () => reject(new Error('rejected')));
+      }),
+  );
+
+  // 2. Connect simulated Muse MV3 extension
+  let pendingTaskId = null;
+  const activeApprovals = [];
+  const receivedTurns = [];
+
+  const extWs = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws`, ['muse-agent-bridge', `auth.${encodeTokenHex(token)}`]);
+    ws.addEventListener('open', () => resolve(ws));
+    ws.addEventListener('error', reject);
+  });
+  t.after(() => extWs.close());
+  assert.equal(extWs.protocol, 'muse-agent-bridge');
+
+  extWs.addEventListener('message', (evt) => {
+    const msg = JSON.parse(String(evt.data));
+    if (msg.type === 'RUN_TURN') {
+      receivedTurns.push(msg);
+      pendingTaskId = msg.taskId;
+      activeApprovals.push({
+        id: 'muse_ap_live',
+        kind: 'tool_approval',
+        title: '允许八千代访问网页？',
+        description: 'https://muse.ai 请求确认操作',
+        options: [
+          { index: 0, label: 'Allow', role: 'approve' },
+          { index: 1, label: 'Deny', role: 'deny' },
+        ],
+        url: 'https://muse.ai/',
+      });
+      extWs.send(
+        JSON.stringify({
+          type: 'APPROVALS_UPDATE',
+          tabUrl: 'https://muse.ai/',
+          authState: 'READY',
+          approvals: activeApprovals,
+        }),
+      );
+      return;
+    }
+
+    if (msg.type === 'RPC_REQUEST') {
+      if (msg.action === 'GET_APPROVALS') {
+        extWs.send(
+          JSON.stringify({
+            type: 'RPC_RESPONSE',
+            reqId: msg.reqId,
+            ok: true,
+            data: { tabUrl: 'https://muse.ai/', authState: 'READY', approvals: activeApprovals },
+          }),
+        );
+        return;
+      }
+      if (msg.action === 'RESPOND_APPROVAL') {
+        activeApprovals.length = 0;
+        extWs.send(
+          JSON.stringify({
+            type: 'RPC_RESPONSE',
+            reqId: msg.reqId,
+            ok: true,
+            data: { clickedLabel: 'Allow', approvals: [] },
+          }),
+        );
+        setTimeout(() => {
+          extWs.send(
+            JSON.stringify({
+              type: 'TASK_DONE',
+              taskId: pendingTaskId,
+              text: 'hi 玛 🌙 元旦快乐呀！',
+              attachments: [{ filename: 'card.png', mimeType: 'image/png', base64: TINY_PNG.toString('base64'), kind: 'image' }],
+              tabUrl: 'https://muse.ai/',
+              authState: 'READY',
+            }),
+          );
+        }, 30);
+        return;
+      }
+      if (msg.action === 'LIST_CHATS') {
+        extWs.send(
+          JSON.stringify({
+            type: 'RPC_RESPONSE',
+            reqId: msg.reqId,
+            ok: true,
+            data: { chats: [{ title: 'QQ小群', active: true }], threadUrl: 'https://muse.ai/' },
+          }),
+        );
+        return;
+      }
+      if (msg.action === 'GET_MESSAGES') {
+        extWs.send(
+          JSON.stringify({
+            type: 'RPC_RESPONSE',
+            reqId: msg.reqId,
+            ok: true,
+            data: { messages: [{ role: 'assistant', content: '主动同步内容', text: '主动同步内容' }], count: 1, threadUrl: 'https://muse.ai/' },
+          }),
+        );
+        return;
+      }
+      if (msg.action === 'DUMP_DOM') {
+        extWs.send(
+          JSON.stringify({
+            type: 'RPC_RESPONSE',
+            reqId: msg.reqId,
+            ok: true,
+            data: { url: 'https://muse.ai/', authState: 'READY', counts: { messages: 2, assistant: 1, user: 1 } },
+          }),
+        );
+      }
+    }
+  });
+
+  extWs.send(JSON.stringify({ type: 'HELLO', version: '1.0.0', tabUrl: 'https://muse.ai/', authState: 'READY' }));
+  await waitUntil(async () => true, 'noop', 40);
+
+  const health = await fetch(`${base}/health`).then((r) => r.json());
+  assert.equal(health.bridge, 'muse-agent-bridge');
+  assert.equal(health.extensionConnected, true);
+  assert.equal(health.loggedIn, true);
+
+  // 3. Send OpenAI multimodal request with inline image_url + UTF-8 x-muse-chat header
+  const chatPromise = fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+      'x-muse-chat': encodeURIComponent('QQ小群'),
+    },
+    body: JSON.stringify({
+      model: 'muse',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'hi' },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${TINY_PNG.toString('base64')}` } },
+          ],
+        },
+      ],
+    }),
+  }).then((r) => r.json());
+
+  await waitUntil(() => receivedTurns.length === 1 && activeApprovals.length === 1, 'muse turn awaiting approval');
+  assert.equal(receivedTurns[0].chat, 'QQ小群');
+  assert.equal(receivedTurns[0].files.length, 1);
+
+  const respRes = await fetch(`${base}/v1/approvals/respond`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'muse_ap_live', decision: 'approve' }),
+  }).then((r) => r.json());
+  assert.equal(respRes.ok, true);
+
+  const chatData = await chatPromise;
+  assert.equal(chatData.choices[0].message.content, 'hi 玛 🌙 元旦快乐呀！');
+  assert.equal(chatData.attachments.length, 1);
+  const dlOk = await fetch(`${base}${chatData.attachments[0].downloadPath}`, { headers: authHeaders });
+  assert.equal(dlOk.status, 200);
+  assert.equal(Buffer.from(await dlOk.arrayBuffer()).equals(TINY_PNG), true);
+
+  const chats = await fetch(`${base}/v1/muse/chats`, { headers: authHeaders }).then((r) => r.json());
+  assert.equal(chats.chats[0].title, 'QQ小群');
+  const history = await fetch(`${base}/v1/muse/chat?max=5`, { headers: authHeaders }).then((r) => r.json());
+  assert.equal(history.messages[0].content, '主动同步内容');
+  const dom = await fetch(`${base}/v1/muse/dom-dump`, { headers: authHeaders }).then((r) => r.json());
+  assert.equal(dom.counts.messages, 2);
+});
+
+test('BridgeManager + SetupService builtin Muse bridge boots with zero vendor dir and syncs extension health', async (t) => {
+  const tmpExt = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-muse-ext-prep-'));
+  t.after(() => fs.rmSync(tmpExt, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(tmpExt, 'config.js'), 'export const DEFAULT_BRIDGE_CONFIG = {};\n');
+  assert.equal(prepareMuseExtension(tmpExt, 18998, 'muse-tok'), true);
+  const written = fs.readFileSync(path.join(tmpExt, 'config.js'), 'utf8');
+  assert.match(written, /ws:\/\/127\.0\.0\.1:18998\/ws/);
+  assert.match(written, /"token": "muse-tok"/);
+
+  const freePort = await new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  const cfg = {
+    qq: { group_id: 1006088669, owner_qq: 1902068612, owner_name: '玛' },
+    agents: {
+      muse: { openai_base_url: `http://127.0.0.1:${freePort}/v1`, api_key: 'muse-local' },
+    },
+  };
+  const bridges = { muse: new OpenAIBridgeClient('muse', cfg.agents.muse) };
+  const onebot = new OneBotManager({ qq: cfg.qq, agents: cfg.agents });
+  const mgr = new BridgeManager({ rootDir: ROOT_DIR, config: cfg, bridges });
+  const setup = new SetupService({ rootDir: ROOT_DIR, config: cfg, onebot, bridges, bridgeManager: mgr });
+
+  let extWs = null;
+  t.after(() => {
+    extWs?.close();
+    setup.dispose();
+    mgr.stopAll();
+    onebot.stop();
+    prepareMuseExtension(path.join(ROOT_DIR, 'src', 'muse-agent-bridge', 'extension'), 8787, 'muse-local');
+  });
+
+  await mgr.ensureAll();
+  await waitUntil(() => mgr.getStatus().muse.state === 'running', 'builtin muse bridge became ready', 6000);
+  const beforeHealth = await bridges.muse.checkHealth();
+  assert.equal(beforeHealth.ok, true);
+  assert.equal(beforeHealth.extensionConnected, false);
+  assert.equal(setup.getStatus().steps.find((s) => s.id === 'muse_login').done, false);
+
+  const mainRes = await setup.runAction('muse_main_setup');
+  assert.equal(mainRes.ok, true);
+  assert.match(mainRes.extPath, /muse-agent-bridge[\\/]extension$/);
+
+  extWs = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${freePort}/ws`, ['muse-agent-bridge', `auth.${encodeTokenHex('muse-local')}`]);
+    ws.addEventListener('open', () => resolve(ws));
+    ws.addEventListener('error', reject);
+  });
+  extWs.send(JSON.stringify({ type: 'HELLO', version: '1.0.0', tabUrl: 'https://muse.ai/', authState: 'READY' }));
+  await new Promise((r) => setTimeout(r, 80));
+
+  const afterHealth = await bridges.muse.checkHealth();
+  assert.equal(afterHealth.ok, true);
+  assert.equal(afterHealth.extensionConnected, true);
+  assert.equal(afterHealth.museLoggedIn, true);
+  assert.equal(setup.getStatus().steps.find((s) => s.id === 'muse_login').done, true);
 });

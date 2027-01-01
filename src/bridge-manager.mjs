@@ -53,22 +53,41 @@ export function prepareGeminiExtension(extDir, port, token) {
   return true;
 }
 
+/**
+ * Pre-configures the built-in Meta Muse browser extension (`config.js`) so it
+ * auto-enables and connects directly to our local port & token without manual popup setup.
+ */
+export function prepareMuseExtension(extDir, port, token) {
+  const cfgPath = path.join(extDir, 'config.js');
+  if (!fs.existsSync(cfgPath)) return false;
+
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const tok = String(token || 'muse-local');
+  const next = [
+    '// Auto-managed by qq-agent-hub BridgeManager / SetupService.',
+    `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok }, null, 2)};`,
+    '',
+  ].join('\n');
+  const orig = fs.readFileSync(cfgPath, 'utf8');
+  if (next !== orig) fs.writeFileSync(cfgPath, next, 'utf8');
+  return true;
+}
+
 const DEFAULT_SPECS = {
   muse: {
-    label: 'Muse 桥',
-    dirName: 'Muse-Chat-MCP',
-    repo: 'https://github.com/Guying60/Muse-Chat-MCP.git',
-    entry: 'muse-server.mjs',
-    runnerScript: (rootDir) => path.join(rootDir, 'src', 'muse-bridge-runner.mjs'),
-    args: ['muse-server.mjs', '--serve-only'],
+    label: 'Meta Muse 桥',
+    builtin: true,
+    builtinDir: (rootDir) => path.join(rootDir, 'src', 'muse-agent-bridge'),
+    entry: 'daemon.mjs',
+    args: ['daemon.mjs'],
     defaultPort: 8787,
     allowAnyLocalPort: true,
-    buildEnv: (cfg, port, entryDir) => ({
-      MUSE_DIR: entryDir,
-      MUSE_SHIM_PORT: String(port),
-      MUSE_CHANNEL: detectMuseChannel(),
-      ...(cfg.muse_cdp ? { MUSE_CDP: String(cfg.muse_cdp).trim() } : {}),
+    buildEnv: (cfg, port, _entryDir, rootDir) => ({
+      MUSE_BRIDGE_PORT: String(port),
+      MUSE_BRIDGE_TOKEN: cfg.api_key || 'muse-local',
+      MUSE_BRIDGE_ATTACHMENTS_DIR: path.join(rootDir, 'data', 'muse-attachments'),
     }),
+    prepare: (dir, cfg, port) => prepareMuseExtension(path.join(dir, 'extension'), port, cfg.api_key || 'muse-local'),
   },
   gemini: {
     label: 'Gemini Agent 桥',

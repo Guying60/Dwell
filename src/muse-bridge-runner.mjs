@@ -7,6 +7,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createTurnSnapshot, resolveAnchoredTurn } from './muse-agent-bridge/turn-matcher.mjs';
 
 const MUSE_DIR = path.resolve(process.env.MUSE_DIR || process.cwd());
 const PORT = Number(process.env.MUSE_SHIM_PORT || 8787);
@@ -341,6 +342,185 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+/**
+ * Sends a prompt via `driver.page` while waiting for full history hydration and anchoring
+ * reply capture strictly AFTER the newly sent user message (`data-message-id` + DOM order),
+ * preventing cold-start / pagination hydration from returning stale historical replies.
+ */
+async function runAnchoredPlaywrightChat(prompt, { timeoutMs = DEFAULT_TIMEOUT_MS, newThread = false, files = [], chat } = {}) {
+  return driver._serial(async () => {
+    const hasFiles = Array.isArray(files) && files.length > 0;
+    if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty');
+
+    const p = await driver.requirePage();
+    if (newThread) await driver._newChat();
+    else if (chat !== undefined && chat !== null && chat !== '') await driver._openChat(chat);
+    else await driver.gotoApp();
+    await driver.waitForComposer();
+
+    // Prefer hydrated Lexical editor and wait for initial thread history hydration before snapshotting.
+    await p.locator('[data-lexical-editor="true"]').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+    const historyDeadline = Date.now() + 8000;
+    let prevMsgCount = await p.locator(SELECTORS.message).count().catch(() => 0);
+    let stableTicks = 0;
+    while (Date.now() < historyDeadline) {
+      const motion = await p
+        .evaluate(() => document.querySelector('[role="log"][data-initial-history-motion]')?.getAttribute('data-initial-history-motion') || null)
+        .catch(() => null);
+      const curCount = await p.locator(SELECTORS.message).count().catch(() => 0);
+      if (motion && motion !== 'complete') {
+        prevMsgCount = curCount;
+        stableTicks = 0;
+        await sleep(250);
+        continue;
+      }
+      if (curCount === prevMsgCount) {
+        stableTicks += 1;
+        if (motion === 'complete' || stableTicks >= 2) break;
+      } else {
+        prevMsgCount = curCount;
+        stableTicks = 0;
+      }
+      await sleep(250);
+    }
+
+    const readDomMessages = () =>
+      p
+        .evaluate((msgSel) => {
+          return Array.from(document.querySelectorAll(msgSel)).map((el) => {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll?.('button, [role="toolbar"], [aria-hidden="true"], svg, [data-message-accessibility-surrogate="true"], [data-message-search-surrogate="true"], .sr-only').forEach((n) => n.remove());
+            const text = (clone.innerText || clone.textContent || '')
+              .replace(/^(?:你|用户消息|助手消息|You|User message|Assistant message)\s*[:：]\s*/i, '')
+              .trim();
+            return {
+              id: (el.getAttribute('data-message-id') || '').trim(),
+              role: (el.getAttribute('data-message-role') || '').toLowerCase(),
+              text,
+              hasMedia: Boolean(el.querySelector('img[src], video[src]')),
+            };
+          });
+        }, SELECTORS.message)
+        .catch(() => []);
+
+    const snapshot = createTurnSnapshot(await readDomMessages());
+    const beforeError = await p
+      .locator(SELECTORS.errorNotice)
+      .first()
+      .innerText()
+      .catch(() => '');
+
+    if (hasFiles && typeof driver._toFilePayloads === 'function') {
+      const payloads = await driver._toFilePayloads(files);
+      if (payloads.length) {
+        await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads);
+        await sleep(800);
+      }
+    }
+
+    const editor = p.locator('[data-lexical-editor="true"]').first();
+    const targetEditor = (await editor.count().catch(() => 0)) > 0 ? editor : p.locator(SELECTORS.editor).first();
+    await targetEditor.click();
+    await p.keyboard.press('Control+A').catch(() => {});
+    await p.keyboard.press('Delete').catch(() => {});
+    try {
+      if (prompt) await p.keyboard.insertText(prompt);
+    } catch {}
+    await sleep(120);
+    if (prompt && !(await driver.composerText()).trim()) {
+      await p.keyboard.type(prompt, { delay: 1 });
+    }
+    await sleep(150);
+
+    const t0 = Date.now();
+    await p.keyboard.press('Enter');
+
+    let sent = false;
+    for (let i = 0; i < 10; i += 1) {
+      await sleep(300);
+      const txt = (await driver.composerText()).trim();
+      const stop = await p.locator(SELECTORS.stopButton).count().catch(() => 0);
+      const anchoredNow = resolveAnchoredTurn(await readDomMessages(), snapshot, { prompt, hasFiles }).anchored;
+      if (txt.length === 0 || stop > 0 || anchoredNow) {
+        sent = true;
+        break;
+      }
+    }
+    if (!sent) {
+      const slot = p.locator(`${SELECTORS.actionSlot} button`).last();
+      if (await slot.count().catch(() => 0)) {
+        await slot.click({ timeout: 5000 }).catch(() => {});
+      }
+      await p.keyboard.press('Control+Enter').catch(() => {});
+    }
+
+    let deadline = t0 + timeoutMs;
+    let started = false;
+    let lastText = '';
+    let sawNewContent = false;
+    let stableSince = Date.now();
+    let timedOut = false;
+    let turnError = null;
+
+    while (Date.now() < deadline) {
+      const stop = await p.locator(SELECTORS.stopButton).count().catch(() => 0);
+      if (stop > 0) started = true;
+
+      const hasApproval = (await p.locator(APPROVAL_SELECTOR).count().catch(() => 0)) > 0;
+      if (hasApproval) {
+        stableSince = Date.now();
+        deadline = Math.max(deadline, Math.min(t0 + timeoutMs + 180_000, Date.now() + 60_000));
+        await sleep(400);
+        continue;
+      }
+
+      const resolved = resolveAnchoredTurn(await readDomMessages(), snapshot, { prompt, hasFiles });
+      if (resolved.anchored && resolved.assistantMessages.length > 0) {
+        const txt = resolved.combinedText;
+        if (txt !== lastText) {
+          lastText = txt;
+          stableSince = Date.now();
+          if (txt.length > 0) sawNewContent = true;
+        } else if (resolved.hasMedia && !sawNewContent) {
+          sawNewContent = true;
+          stableSince = Date.now();
+        }
+        const idle = Date.now() - stableSince;
+        if (stop === 0 && sawNewContent && ((started && idle > 1200) || (!started && idle > 2200))) {
+          break;
+        }
+      }
+
+      if (await p.locator(SELECTORS.errorNotice).count().catch(() => 0)) {
+        const errTxt = (await p.locator(SELECTORS.errorNotice).first().innerText().catch(() => '')).trim();
+        if (errTxt && errTxt !== beforeError.trim()) {
+          turnError = errTxt;
+          if (stop === 0) break;
+        }
+      }
+      await sleep(300);
+    }
+    if (Date.now() >= deadline) timedOut = true;
+
+    const finalResolved = resolveAnchoredTurn(await readDomMessages(), snapshot, { prompt, hasFiles });
+    const items = finalResolved.anchored
+      ? finalResolved.assistantMessages.map((m) => m.text).filter(Boolean)
+      : [];
+    const reply = (finalResolved.combinedText || lastText).trim();
+    const needsApproval = (await p.locator(APPROVAL_SELECTOR).count().catch(() => 0)) > 0;
+
+    return {
+      reply,
+      messages: items,
+      threadUrl: p.url(),
+      elapsedMs: Date.now() - t0,
+      ...(turnError ? { error: turnError } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
+      ...(needsApproval ? { needsApproval: true } : {}),
+    };
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   const urlPath = (req.url || '').split('?')[0];
   if (req.method === 'OPTIONS') {
@@ -419,7 +599,7 @@ const server = http.createServer(async (req, res) => {
 
       activeChatCount += 1;
       try {
-        const r = await driver.chat(prompt, { timeoutMs, newThread, files, chat });
+        const r = await runAnchoredPlaywrightChat(prompt, { timeoutMs, newThread, files, chat });
         if (r.error && !r.reply) throw new Error(r.error);
         const model = String(body.model || 'muse');
         return sendJson(res, 200, {

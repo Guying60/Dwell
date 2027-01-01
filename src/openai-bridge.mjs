@@ -242,7 +242,12 @@ export class OpenAIBridgeClient {
         ok: true,
         checkedAt: Date.now(),
         detail: '正常响应',
-        ...(probe === 'muse' ? { museLoggedIn: true } : {}),
+        ...(probe === 'muse'
+          ? {
+              museLoggedIn: true,
+              ...(typeof this._lastHealth?.extensionConnected === 'boolean' ? { extensionConnected: true } : {}),
+            }
+          : {}),
         ...(probe === 'gemini_bridge' ? { extensionConnected: true } : {}),
       };
       logger.info(
@@ -332,7 +337,20 @@ export class OpenAIBridgeClient {
           const stRes = await fetch(`${origin}/health`, { headers, signal: controller.signal });
           if (stRes.ok) {
             const st = await stRes.json().catch(() => null);
-            if (st?.browserRunning === true && typeof st.loggedIn === 'boolean') {
+            if (typeof st?.extensionConnected === 'boolean') {
+              extensionConnected = st.extensionConnected;
+              authState = st.authState || null;
+              museLoggedIn = st.extensionConnected
+                ? authState !== 'UNAUTHENTICATED' && authState !== 'BLOCKED'
+                : false;
+              detail = !st.extensionConnected
+                ? '服务在线 · 等待浏览器扩展连入'
+                : authState === 'UNAUTHENTICATED'
+                  ? '扩展已连 · 请在浏览器登录 Meta Muse'
+                  : authState === 'BLOCKED'
+                    ? '扩展已连 · 页面触发人机验证'
+                    : '在线 · Muse 扩展已连';
+            } else if (st?.browserRunning === true && typeof st.loggedIn === 'boolean') {
               museLoggedIn = st.loggedIn;
               detail = st.loggedIn ? '在线 · Muse 已登录' : '服务在线 · Muse 尚未登录';
             }

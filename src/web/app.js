@@ -721,6 +721,25 @@ function llbotOptions(step) {
   };
 }
 
+function museOptions(step) {
+  const open = `<a class="btn sm" href="https://muse.ai/" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Meta Muse</a>`;
+  const copy = `<button class="btn sm${step.done ? '' : ' primary'}" data-setup-action="muse_main_setup" data-ext-path="${esc(step.extPath || '')}">${icon('copy')}复制扩展路径</button>`;
+  if (step.done) return { actions: copy + open + pingButton('muse') };
+
+  const extPage = /Edg\//i.test(navigator.userAgent) ? 'edge://extensions/' : 'chrome://extensions/';
+  const browser = setupOption({
+    glyph: 'browser', title: '主浏览器', preferred: true,
+    description: `在 <button class="inline-copy" data-copy-text="${extPage}" data-copy-label="已复制扩展页地址" title="复制扩展页地址">${extPage}${icon('copy')}</button> 开启开发者模式。<br>选择「加载解压缩的扩展」，粘贴路径并保持 <b>muse.ai</b> 打开。`,
+    actions: copy,
+  });
+  const separate = setupOption({
+    glyph: 'panel', title: '独立窗口',
+    description: '在预装内置扩展的独立窗口登录 Meta 账号。<br>保持 Muse 聊天页面打开，窗口可最小化。',
+    actions: `<button class="btn sm" data-setup-action="muse_launch">${icon('play')}启动独立窗口</button>`,
+  });
+  return { actions: open, details: `<div class="setup-options">${browser}${separate}</div>` };
+}
+
 function geminiOptions(step) {
   const open = `<a class="btn sm" href="https://gemini.google.com/agent" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Gemini Agent</a>`;
   const copy = `<button class="btn sm${step.done ? '' : ' primary'}" data-setup-action="gemini_main_setup" data-ext-path="${esc(step.extPath || '')}">${icon('copy')}复制扩展路径</button>`;
@@ -758,7 +777,7 @@ function setupStep(step) {
       const conflict = step.conflicts?.length > 0;
       const online = agentsOf().filter(([, a]) => a.health?.ok);
       const summary = !done && !busy && !conflict
-        ? online.length ? `${online[0][1].display_name} 已在线，可启动另一个桥接。` : '启动 Muse 桥接（首次自动安装）与内置 Gemini Agent 桥接（开箱即用）。'
+        ? online.length ? `${online[0][1].display_name} 已在线，可启动另一个桥接。` : '启动内置 Meta Muse 桥接与 Gemini Agent 桥接（均零依赖开箱即用）。'
         : step.summary;
       const start = busy
         ? `<button class="btn sm spin" disabled>${icon('refresh')}正在启动…</button>`
@@ -771,12 +790,12 @@ function setupStep(step) {
       };
     }
     case 'muse_login': {
-      const waiting = !done && step.installed === false && S.state.bridge_procs?.muse?.managed;
+      const waiting = !done && step.extReady === false && S.state.bridge_procs?.muse?.managed;
       return {
-        title: 'Meta Muse 登录', agent: 'muse',
-        summary: done ? '已登录 Muse，支持双向图片传输。' : waiting ? '桥接安装完成后，即可登录 Meta 账号。'
-          : step.hasProfile ? step.summary : '在独立窗口登录 Meta 账号，或在高级设置中复用浏览器。',
-        actions: waiting ? '' : `<button class="btn sm${done ? '' : ' primary'}" data-setup-action="muse_login">${icon('ext')}${done ? '重新登录' : '登录 Muse'}</button>` + pingButton('muse'),
+        title: 'Meta Muse 扩展', agent: 'muse',
+        summary: done ? '内置 Meta Muse 扩展已连通（直连主浏览器，支持双向图片与远程授权）。' : waiting ? '正在检查内置扩展目录。'
+          : step.summary || '零构建内置扩展已就绪，端口和令牌已预填，任选一种方式加载即可。',
+        ...(!waiting && museOptions(step)),
       };
     }
     case 'gemini_ext': {
@@ -879,8 +898,8 @@ function renderMembers() {
             ? proc.detail
             : a.health?.detail || '尚未检测';
       const status = a.busy || booting || proc?.state === 'port_conflict' ? sub
-        : !bridgeOk ? '桥接离线' : a.health.museLoggedIn === false ? '等待登录'
-        : a.health.extensionConnected === false ? '等待扩展连接' : '桥接在线';
+        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接'
+        : a.health.museLoggedIn === false ? '等待登录' : '桥接在线';
       return `
       <button class="member" data-insert="@${esc(a.display_name)} " style="${toneStyle(k)}" title="${esc(sub)} · 点击点名">
         ${avatar(k, a.display_name, { dot: dot || 'idle' })}
@@ -1406,7 +1425,6 @@ async function openSettings({ expandAdvanced = false } = {}) {
               ${
                 k === 'muse'
                   ? `<label class="cfg-field"><span>Muse Side Chat 标题（选填）</span><input class="field" name="agent.muse.muse_chat" value="${esc(a.muse_chat || '')}" placeholder="留空走当前主聊天" /></label>
-                     <label class="cfg-field full"><span>浏览器 CDP 地址（选填）</span><input class="field" name="agent.muse.muse_cdp" value="${esc(a.muse_cdp || '')}" placeholder="留空使用独立窗口" title="例如 http://127.0.0.1:9222" /></label>
                      <label class="cfg-check full"><input type="checkbox" name="agent.muse.proactive_poll_enabled"${a.proactive_poll_enabled ? ' checked' : ''} /><span>定时捕获 Muse 后台主动消息并转发到群里</span></label>`
                   : ''
               }
@@ -1537,7 +1555,6 @@ async function submitSettings(e) {
     };
     if (k === 'muse') {
       patch.agents[k].muse_chat = String(fd.get('agent.muse.muse_chat') || '').trim();
-      patch.agents[k].muse_cdp = String(fd.get('agent.muse.muse_cdp') || '').trim();
       patch.agents[k].proactive_poll_enabled = fd.get('agent.muse.proactive_poll_enabled') === 'on';
     }
   }
@@ -1795,15 +1812,15 @@ function bind() {
     }
     if (t.dataset.setupAction) {
       const action = t.dataset.setupAction;
-      if (action === 'gemini_main_setup' && t.dataset.extPath) {
+      if ((action === 'gemini_main_setup' || action === 'muse_main_setup') && t.dataset.extPath) {
         copyText(t.dataset.extPath, '已复制扩展路径。在扩展页选择「加载解压缩的扩展」，粘贴路径并按回车。');
       }
       post('/api/setup/action', { action })
         .then(() => {
-          if (action === 'gemini_main_setup') return;
+          if (action === 'gemini_main_setup' || action === 'muse_main_setup') return;
           toast(
-            action === 'muse_login'
-              ? '已弹出独立登录窗口，完成 Meta 登录后会自动验证并关闭'
+            action === 'muse_launch' || action === 'muse_login'
+              ? '已启动预装扩展的 Meta Muse 浏览器，几秒后自动变绿（首次请登录 Meta）'
               : action === 'gemini_launch'
                 ? '已启动预装扩展的 Gemini 浏览器，几秒后自动变绿（首次请登录 Google）'
                 : action === 'llbot_docker_up'

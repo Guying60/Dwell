@@ -1,26 +1,13 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { detectMuseChannel, findChromiumExe, prepareGeminiExtension } from './bridge-manager.mjs';
+import { findChromiumExe, prepareGeminiExtension, prepareMuseExtension } from './bridge-manager.mjs';
 import { LlbotDockerHelper } from './llbot-docker.mjs';
 import { logger } from './logger.mjs';
 
-const MUSE_LOGIN_SCRIPT = [
-  "import fs from 'node:fs';",
-  "import { driver } from './muse-driver.mjs';",
-  'const r = await driver.login(300000);',
-  'if (r && r.loggedIn) {',
-  "  fs.writeFileSync('.muse-logged-in', JSON.stringify({ loggedIn: true, at: Date.now() }));",
-  '  await driver.close();',
-  '  process.exit(0);',
-  '}',
-  'await driver.close().catch(() => {});',
-  'process.exit(1);',
-].join(' ');
-
 /**
  * Encapsulates onboarding environment inspection and local environment actions
- * (Muse login, Gemini Agent extension bootstrap, Docker LuckyLilliaBot lifecycle).
+ * (Meta Muse & Gemini Agent browser extension bootstrap, Docker LuckyLilliaBot lifecycle).
  */
 export class SetupService {
   constructor({
@@ -43,22 +30,19 @@ export class SetupService {
     this.onEnableDockerBind = onEnableDockerBind;
 
     this.paths = {
-      museDir: path.join(rootDir, 'vendor', 'Muse-Chat-MCP'),
+      museExtDir: path.join(rootDir, 'src', 'muse-agent-bridge', 'extension'),
       geminiExtDir: path.join(rootDir, 'src', 'gemini-agent-bridge', 'extension'),
       llbotDir: path.join(rootDir, 'llbot-configs'),
     };
     this.llbotDocker = new LlbotDockerHelper(this.paths.llbotDir);
+    this._musePollTimer = null;
     this._geminiPollTimer = null;
     this._timers = new Set();
-    this._museLoginChild = null;
   }
 
   getStatus(bridgeProcs = this.bridgeManager ? this.bridgeManager.getStatus() : {}) {
-    const { museDir, geminiExtDir } = this.paths;
-    const museInstalled = fs.existsSync(path.join(museDir, 'muse-server.mjs'));
-    const museVerifiedMarker = fs.existsSync(path.join(museDir, '.muse-logged-in'));
-    const museLiveLoggedIn = this.bridges.muse?.lastHealth?.museLoggedIn;
-    const museHasLogin = museLiveLoggedIn === true || (museLiveLoggedIn !== false && museVerifiedMarker);
+    const { museExtDir, geminiExtDir } = this.paths;
+    const museExtReady = fs.existsSync(path.join(museExtDir, 'manifest.json'));
     const geminiExtReady = fs.existsSync(path.join(geminiExtDir, 'manifest.json'));
 
     const configDone =
@@ -67,17 +51,26 @@ export class SetupService {
       this.config.qq.owner_qq !== 100000001;
 
     const museOk = Boolean(this.bridges.muse?.lastHealth?.ok);
+    const museExtConn = this.bridges.muse?.lastHealth?.extensionConnected;
+    const museAuthState = this.bridges.muse?.lastHealth?.authState || null;
+    const museLiveLoggedIn = this.bridges.muse?.lastHealth?.museLoggedIn;
+
     const geminiOk = Boolean(this.bridges.gemini?.lastHealth?.ok);
     const geminiExtConn = this.bridges.gemini?.lastHealth?.extensionConnected;
     const geminiAuthState = this.bridges.gemini?.lastHealth?.authState || null;
+
     const museProc = bridgeProcs.muse;
     const geminiProc = bridgeProcs.gemini;
+    const musePort = museProc?.port || 8787;
+    const museWsUrl = `ws://127.0.0.1:${musePort}/ws`;
+    const museToken = this.config.agents?.muse?.api_key || 'muse-local';
+
     const geminiPort = geminiProc?.port || 8765;
     const geminiWsUrl = `ws://127.0.0.1:${geminiPort}/ws`;
     const geminiToken = this.config.agents?.gemini?.api_key || 'gemini-bridge';
 
     const conflicts = [
-      museProc?.state === 'port_conflict' ? `${museProc.port || 8787} (Muse)` : null,
+      museProc?.state === 'port_conflict' ? `${musePort} (Muse)` : null,
       geminiProc?.state === 'port_conflict' ? `${geminiPort} (Gemini)` : null,
     ].filter(Boolean);
     const booting =
@@ -86,7 +79,12 @@ export class SetupService {
     const bridgesDone = museOk && geminiOk;
 
     const museCustom = museProc?.managed === false;
-    const museLoginDone = museCustom ? museOk : museHasLogin && museOk;
+    const museLoggedInOk = museAuthState !== 'UNAUTHENTICATED' && museAuthState !== 'BLOCKED';
+    const museLegacyOk = museExtConn == null && museLiveLoggedIn === true;
+    const museLoginDone = museCustom
+      ? museOk
+      : (museExtReady && museOk && museExtConn === true && museLoggedInOk) || (museOk && museLegacyOk);
+
     const geminiCustom = geminiProc?.managed === false;
     const geminiLoggedInOk = geminiAuthState !== 'UNAUTHENTICATED' && geminiAuthState !== 'BLOCKED';
     const geminiExtDone = geminiCustom
@@ -114,7 +112,7 @@ export class SetupService {
         status: bridgesDone ? 'ok' : conflicts.length ? 'error' : booting || museOk || geminiOk ? 'warn' : 'pending',
         done: bridgesDone,
         summary: bridgesDone
-          ? 'Muse 桥接与内置 Gemini Agent 桥接均在线'
+          ? '内置 Meta Muse 桥接与 Gemini Agent 桥接均在线'
           : conflicts.length
             ? `端口被其他程序占用：${conflicts.join('、')}，请停止占用程序或改端口`
             : booting
@@ -124,20 +122,23 @@ export class SetupService {
       },
       {
         id: 'muse_login',
-        title: 'Meta Muse 账号登录',
-        status: museLoginDone ? 'ok' : museHasLogin ? 'warn' : 'pending',
+        title: 'Meta Muse 扩展与登录',
+        status: museLoginDone ? 'ok' : museExtReady ? 'warn' : 'pending',
         done: museLoginDone,
-        installed: museInstalled,
-        hasProfile: museHasLogin,
+        extReady: museExtReady,
+        extPath: museExtDir,
+        wsUrl: museWsUrl,
+        token: museToken,
+        extensionConnected: museExtConn,
         summary: museLoginDone
-          ? '已验证 Muse 登录态且桥接在线（支持双向图片）'
-          : !museInstalled && !museCustom
-            ? '等待自动拉取 Muse-Chat-MCP（可点上方一键拉起）'
-            : museLiveLoggedIn === false
-              ? 'Muse 浏览器未登录，请点击下方按钮完成 Meta 登录'
-              : museHasLogin
-                ? '已有登录态，等待 Muse 桥接就绪'
-                : '尚未完成登录：需在独立浏览器窗口登录一次 Meta Muse（或配置 CDP 复用当前浏览器）',
+          ? '内置 Meta Muse 扩展已连通（直连主浏览器，支持双向图片与远程授权）'
+          : museExtConn === true && museAuthState === 'UNAUTHENTICATED'
+            ? '扩展已连通，请在浏览器打开 https://muse.ai/ 并完成 Meta 登录'
+            : museExtConn === true && museAuthState === 'BLOCKED'
+              ? '扩展已连通，但 Muse 页面触发了人机验证，请在浏览器处理后重新检测'
+              : museExtReady
+                ? '内置零构建扩展已就绪，端口和 Token 已自动预填，选「主浏览器」或「独立窗口」加载即可连通'
+                : '内置 Meta Muse 扩展目录缺失',
       },
       {
         id: 'gemini_ext',
@@ -191,9 +192,19 @@ export class SetupService {
     };
   }
 
+  _requireMuseExtReady() {
+    if (!fs.existsSync(path.join(this.paths.museExtDir, 'manifest.json'))) {
+      throw new Error('内置 Meta Muse 扩展目录缺失');
+    }
+    const musePort = this.bridgeManager?.getStatus()?.muse?.port || 8787;
+    const museToken = this.config.agents?.muse?.api_key || 'muse-local';
+    prepareMuseExtension(this.paths.museExtDir, musePort, museToken);
+    return musePort;
+  }
+
   _requireGeminiExtReady() {
     if (!fs.existsSync(path.join(this.paths.geminiExtDir, 'manifest.json'))) {
-      throw new Error('Gemini 扩展尚未编译完成，请先点「一键安装/拉起」稍等片刻');
+      throw new Error('内置 Gemini Agent 扩展目录缺失');
     }
     const geminiPort = this.bridgeManager?.getStatus()?.gemini?.port || 8765;
     const geminiToken = this.config.agents?.gemini?.api_key || 'gemini-bridge';
@@ -278,50 +289,71 @@ export class SetupService {
       return { ok: true };
     }
 
-    if (action === 'muse_login') {
-      if (!fs.existsSync(path.join(this.paths.museDir, 'muse-driver.mjs'))) {
-        throw new Error('Muse-Chat-MCP 尚未安装，请先点击「一键拉起」完成首次拉取');
-      }
-      if (this._museLoginChild && this._museLoginChild.exitCode === null) {
-        throw new Error('Muse 登录窗口已在运行中，请在已打开的浏览器窗口完成登录');
-      }
+    if (action === 'muse_main_setup') {
+      this._requireMuseExtReady();
+      const exe = findChromiumExe();
+      const isEdge = /msedge/i.test(exe || '');
+      logger.info('setup', '已预配置主浏览器 Meta Muse 扩展并开启连通监听', this.paths.museExtDir);
 
-      const channel = detectMuseChannel();
-      const markerFile = path.join(this.paths.museDir, '.muse-logged-in');
-      const child = spawn(process.execPath, ['--input-type=module', '-e', MUSE_LOGIN_SCRIPT], {
-        cwd: this.paths.museDir,
-        env: {
-          ...process.env,
-          MUSE_CHANNEL: channel,
-          ...(this.config.agents?.muse?.muse_cdp ? { MUSE_CDP: this.config.agents.muse.muse_cdp } : {}),
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      this._museLoginChild = child;
-
-      child.stderr.on('data', (c) => {
-        const msg = c.toString('utf8').trim();
-        if (msg) logger.warn('bridge', `[Muse登录] ${msg}`);
-      });
-      child.on('error', (err) => {
-        if (this._museLoginChild === child) this._museLoginChild = null;
-        logger.error('bridge', `拉起 Muse 登录窗口失败: ${err.message}`);
-      });
-      child.on('exit', async (code) => {
-        if (this._museLoginChild === child) this._museLoginChild = null;
-        if (code === 0 && fs.existsSync(markerFile)) {
-          logger.info('bridge', 'Meta Muse 登录验证成功，登录态已保存');
-          this.onNotice('Meta Muse 登录成功，登录态已保存！', 'info');
-        } else {
-          logger.warn('bridge', 'Meta Muse 登录窗口已关闭，未检测到登录成功');
+      clearInterval(this._musePollTimer);
+      let polls = 0;
+      let checking = false;
+      this._musePollTimer = setInterval(async () => {
+        if (checking) return;
+        checking = true;
+        polls += 1;
+        try {
+          const h = await this.bridges.muse?.checkHealth();
+          this.onStateChange();
+          if ((h?.extensionConnected && h?.authState !== 'UNAUTHENTICATED') || polls >= 60) {
+            clearInterval(this._musePollTimer);
+            this._musePollTimer = null;
+            if (h?.extensionConnected) {
+              this.onNotice('Meta Muse 主浏览器扩展已成功连通！', 'info');
+            }
+          }
+        } finally {
+          checking = false;
         }
-        await this.bridges.muse?.checkHealth();
-        this.onStateChange();
-      });
+      }, 2500);
+      this._musePollTimer.unref();
 
-      logger.info('setup', `已拉起 Muse 交互登录窗口 (channel=${channel})`, this.paths.museDir);
-      return { ok: true, channel };
+      return {
+        ok: true,
+        extPath: this.paths.museExtDir,
+        extPage: isEdge ? 'edge://extensions/' : 'chrome://extensions/',
+        browser: isEdge ? 'Edge' : 'Chrome',
+      };
+    }
+
+    if (action === 'muse_launch' || action === 'muse_login') {
+      const musePort = this._requireMuseExtReady();
+      const exe = findChromiumExe();
+      if (!exe) throw new Error('未在本机找到 Edge 或 Chrome 浏览器');
+
+      const profileDir = path.join(this.rootDir, 'data', 'muse-profile');
+      const child = spawn(
+        exe,
+        [
+          `--user-data-dir=${profileDir}`,
+          `--load-extension=${this.paths.museExtDir}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          'https://muse.ai/',
+        ],
+        { detached: true, stdio: 'ignore' },
+      );
+      child.on('error', (err) => logger.warn('setup', `启动 Meta Muse 浏览器失败: ${err.message}`));
+      child.unref();
+
+      logger.info('setup', '已一键启动预装扩展的 Meta Muse 浏览器', `${path.basename(exe)} -> :${musePort}`);
+      for (const ms of [2500, 5000, 8500]) {
+        this._scheduleTimer(async () => {
+          await this.bridges.muse?.checkHealth();
+          this.onStateChange();
+        }, ms);
+      }
+      return { ok: true };
     }
 
     if (action === 'llbot_docker_up') {
@@ -352,13 +384,11 @@ export class SetupService {
   }
 
   dispose() {
+    clearInterval(this._musePollTimer);
+    this._musePollTimer = null;
     clearInterval(this._geminiPollTimer);
     this._geminiPollTimer = null;
     for (const timer of this._timers) clearTimeout(timer);
     this._timers.clear();
-    if (this._museLoginChild && this._museLoginChild.exitCode === null) {
-      try { this._museLoginChild.kill(); } catch {}
-    }
-    this._museLoginChild = null;
   }
 }

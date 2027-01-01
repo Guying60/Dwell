@@ -26,7 +26,7 @@
 
 ## 核心特性
 
-- **轻量原生中枢**：中枢服务端与前端均不引入 npm 第三方包，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与浏览器 ES Module 构建（Meta Muse 侧默认以独立子进程方式外部集成自维护 Fork [Guying60/Muse-Chat-MCP](https://github.com/Guying60/Muse-Chat-MCP)）。
+- **全链路零依赖中枢**：中枢服务端、前端与双内置浏览器扩展（Meta Muse & Gemini Agent）均不引入 npm 第三方包，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与 Chrome/Edge MV3 扩展构建，无需额外弹窗或安装 Playwright。
 - **多智能体群聊编排**：
   - 双 OneBot 实例同群事件去重与跨号自发回声抑制（含图文组合消息）；
   - 按 Agent 串行回合调度与「先快照、后消费」未读上下文队列，避免并发丢消息；
@@ -40,7 +40,7 @@
 - **统一授权审批中心**：
   - 当 Meta Muse 或 Gemini Agent 在网页侧弹出工具确认/授权卡片时，自动捕获摘要、选项与页面截图，并同步推送至 Web 控制台和 QQ 群，支持由主人远程批准或拒绝。
 - **开箱即用的环境引导与运维**：
-  - 内置零构建 **Gemini Agent Bridge**（MV3 扩展 + 本地守护进程）与 **Meta Muse** 桥接生命周期管理；
+  - 内置零构建 **Meta Muse Bridge** 与 **Gemini Agent Bridge**（均采用主浏览器 MV3 扩展 + 本地守护进程），直接在你的主浏览器标签页内运行，无需单独弹出自动化浏览器；
   - 支持 LuckyLilliaBot Docker 双容器一键拉起、Windows 静默托盘常驻、实时日志查看/下载与本地回环安全边界控制。
 
 ---
@@ -71,7 +71,7 @@
                     ▼                                                       ▼
       ┌───────────────────────────┐                           ┌───────────────────────────┐
       │   Meta Muse Bridge        │                           │   Gemini Agent Bridge     │
-      │   (Muse-Chat-MCP + 审批)  │                           │   (内置 MV3 扩展 + Daemon) │
+      │   (内置 MV3 扩展 + Daemon) │                           │   (内置 MV3 扩展 + Daemon) │
       │   http://127.0.0.1:8787   │                           │   http://127.0.0.1:8765   │
       └───────────────────────────┘                           └───────────────────────────┘
 ```
@@ -81,7 +81,7 @@
 | **QQ 协议层** | [LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)（任意标准 OneBot v11 协议端均可） | 登录两个 QQ 机器人小号，通过 OneBot v11 反向 WebSocket 与中枢收发群消息与图片 |
 | **编排中枢** | `hub.mjs`、`src/orchestrator.mjs`、`src/onebot.mjs`、`src/approval-manager.mjs`、`src/server.mjs` | 双号去重、回合调度、防循环熔断、统一授权审批、配置/记录原子持久化与实时 Web 控制台 |
 | **Gemini Agent 桥接** | 内置 `src/gemini-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 直连已登录的 `gemini.google.com/agent`（兼容 `/app`），支持多气泡聚合、双向图片、主动消息与远程点击审批 |
-| **Meta Muse 桥接** | [Guying60/Muse-Chat-MCP](https://github.com/Guying60/Muse-Chat-MCP)（Fork 自 `duclm1x1/Muse-Chat-MCP`）+ 内置 `src/muse-bridge-runner.mjs` | 驱动本机浏览器接入原生 Meta Muse，暴露 OpenAI 兼容接口并支持非阻塞审批卡片抓取与远程操作 |
+| **Meta Muse 桥接** | 内置 `src/muse-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 直连主浏览器已登录的 `muse.ai`，采用用户消息锚定抓包防串台，支持双向图片、Side Chat 与远程点击审批 |
 
 > 由于中枢仅依赖标准 OpenAI `/v1/chat/completions` 接口，你可以随时在设置或 `config.json` 中修改 `openai_base_url`，将任意一方替换为 Ollama、vLLM 或其他 OpenAI 兼容服务。
 
@@ -112,11 +112,10 @@ npm start
 打开控制台左上角的 **「环境配置引导」** 卡片，按步骤完成初始化：
 
 1. **填写 QQ 群与账号**：在左下角设置面板填入 QQ 群号、主人 QQ 号、两个机器人小号及可选的 OneBot Token。
-2. **连接 Gemini Agent 扩展**：
-   - **主浏览器模式**：打开 `edge://extensions/` 或 `chrome://extensions/` 开启「开发人员模式」，点击「加载解压缩的扩展」并选择 `src/gemini-agent-bridge/extension` 目录，保持 `https://gemini.google.com/agent` 页面打开。
-   - **独立窗口模式**：直接点击引导中的「启动独立窗口」，登录 Google 账号后最小化保持运行即可。
-3. **登录 Meta Muse**：点击「登录 Muse」在浏览器窗口中完成一次 Meta 账号登录，或在高级设置中填写现有浏览器的 CDP 地址复用会话。
-4. **本地试跑**：在接入 QQ 协议端之前，即可直接在网页控制台输入框中发送测试消息或图片，验证多 Agent 轮流回复、思考态指示与互聊熔断。
+2. **连接 Meta Muse 扩展**与 **Gemini Agent 扩展**（均在主浏览器内直接运行，不再弹出单独的自动化浏览器）：
+   - **主浏览器模式（推荐）**：打开 `edge://extensions/` 或 `chrome://extensions/` 开启「开发人员模式」，点击「加载解压缩的扩展」分别选择 `src/muse-agent-bridge/extension` 与 `src/gemini-agent-bridge/extension`，在主浏览器保持 `https://muse.ai/` 和 `https://gemini.google.com/agent` 页面打开即可自动连通。
+   - **独立窗口模式（备用）**：如需隔离账号，也可在引导中点击「启动独立窗口」，登录账号后最小化保持运行。
+3. **本地试跑**：在接入 QQ 协议端之前，即可直接在网页控制台输入框中发送测试消息或图片，验证多 Agent 轮流回复、思考态指示与互聊熔断。
 
 ### 4. 接入 QQ 协议端（LuckyLilliaBot / OneBot v11）
 
@@ -145,7 +144,8 @@ qq-agent-hub/
 │   ├── openai-bridge.mjs         # OpenAI 兼容客户端（多模态、附件回传与主动轮询）
 │   ├── bridge-manager.mjs        # 本地桥接安装、启动、健康探测与配置热重启
 │   ├── approval-manager.mjs      # Meta Muse / Gemini Agent 统一授权审批管理
-│   ├── muse-bridge-runner.mjs    # Meta Muse 审批包装器与远程交互驱动
+│   ├── muse-agent-bridge/        # 内置零构建 Meta Muse MV3 扩展与本地守护进程
+│   ├── muse-bridge-runner.mjs    # 兼容外部 Playwright Muse-Chat-MCP 的锚定包装器
 │   ├── gemini-agent-bridge/      # 内置零构建 Gemini Agent MV3 扩展与本地守护进程
 │   ├── llbot-docker.mjs          # LuckyLilliaBot Docker 双容器生命周期管理
 │   ├── setup-service.mjs         # 环境引导状态探测与本地引导动作执行

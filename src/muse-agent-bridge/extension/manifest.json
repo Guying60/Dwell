@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "QQ Agent Hub · Meta Muse Bridge",
+  "version": "1.0.0",
+  "description": "Self-owned local bridge connecting Meta Muse (muse.ai) in your main browser to QQ Agent Hub with anchored reply capture and live approval controls.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://muse.ai/*"
+  ],
+  "action": {
+    "default_title": "Meta Muse Bridge",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
+        "content-muse.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
