@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.4';
+  const CONTENT_VERSION = '1.0.5';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -680,16 +680,26 @@
   const MUSE_IMAGE_BYTES=10*1024*1024;
   const MUSE_IMAGE_WAIT_MS=35000;
   const MUSE_RASTER=/^image\/(?:png|jpeg|gif|webp)$/i;
-  const museImageSource=img=>img.currentSrc||img.src||'';
+  function museImageSource(img) {
+    // Empty img.src can resolve to the current HTML page: require an actual source attribute.
+    const raw=(img.getAttribute('src')||'').trim(), srcset=(img.getAttribute('srcset')||'').trim();
+    if(!raw&&!srcset)return '';
+    return String(img.currentSrc||(raw&&(img.src||raw))||'').trim();
+  }
   const museImageReady=img=>Boolean(museImageSource(img)&&img.complete&&img.naturalWidth>=64&&img.naturalHeight>=64);
-  function inspectMuseMedia(elements) {
-    const images=new Set();let placeholders=0;
+  function museCardLocalSource(src) {
+    if(/^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]/i.test(src))return true;
+    if(!src.startsWith('blob:'))return false;
+    try{const url=new URL(src);return url.protocol==='blob:'&&url.origin==='https://muse.ai'&&src.startsWith('blob:https://muse.ai/')&&src.length>'blob:https://muse.ai/'.length&&!url.hash&&!url.search;}catch{return false;}
+  }
+  function inspectMuseMedia(elements,{allowUndecodedLocal=false}={}) {
+    const images=new Set(),cardImages=new Set();let placeholders=0;
     for(const root of elements){
       const cards=Array.from(root.querySelectorAll(MUSE_IMAGE_CARD));
       for(const card of cards){
         const imgs=Array.from(card.querySelectorAll('img')).filter(img=>!img.hidden&&img.getAttribute('aria-hidden')!=='true');
         if(!imgs.length)placeholders++;
-        for(const img of imgs)images.add(img);
+        for(const img of imgs){images.add(img);cardImages.add(img);}
       }
       for(const img of root.querySelectorAll('img')){
         if(!isVisible(img))continue;
@@ -697,8 +707,15 @@
         if(Math.max(img.naturalWidth||0,rect.width||0)>=64&&Math.max(img.naturalHeight||0,rect.height||0)>=64)images.add(img);
       }
     }
-    const list=[...images],ready=list.filter(museImageReady).length;
-    return {images:list,candidates:list.length+placeholders,pendingImages:list.length-ready+placeholders,ready,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img)])])};
+    const list=[...images],readableImages=new Set();let missingSource=placeholders,decodePending=0,localSourceReady=0;
+    for(const img of list){
+      const src=museImageSource(img),decoded=museImageReady(img);
+      if(!src)missingSource++;else if(!decoded)decodePending++;
+      const localCard=allowUndecodedLocal&&cardImages.has(img)&&museCardLocalSource(src);
+      if(localCard)localSourceReady++;
+      if(decoded||localCard)readableImages.add(img);
+    }
+    return {images:list,readableImages,candidates:list.length+placeholders,pendingImages:list.length-readableImages.size+placeholders,ready:readableImages.size,missingSource,decodePending,localSourceReady,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img),readableImages.has(img)])])};
   }
   function museMediaWait({resolved,media,prompt,firstAt,now,deadline}) {
     const pass=PURE_PASS_BUBBLE_RE.test(resolved.combinedText||'');
@@ -747,12 +764,12 @@
     let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
     return {mimeType:actual,base64:btoa(binary),bytes:bytes.length,statusCode};
   }
-  async function extractImagesFromElements(elements,{stats={},signal,deadline=Date.now()+12000,trace=()=>{}}={}) {
+  async function extractImagesFromElements(elements,{stats={},signal,deadline=Date.now()+12000,trace=()=>{},allowUndecodedLocal=false}={}) {
     const out=[],seen=new Set();let remaining=MUSE_IMAGE_BYTES,attempts=0;
-    const media=inspectMuseMedia(elements);
-    Object.assign(stats,{candidates:media.candidates,pendingImages:media.pendingImages,captured:0,fetch:0,limit:0,sourceFailures:0});
+    const media=inspectMuseMedia(elements,{allowUndecodedLocal});
+    Object.assign(stats,{candidates:media.candidates,pendingImages:media.pendingImages,missingSource:media.missingSource,decodePending:media.decodePending,localSourceReady:media.localSourceReady,captured:0,fetch:0,limit:0,sourceFailures:0});
     for(const img of media.images){
-      if(!museImageReady(img))continue;
+      if(!media.readableImages.has(img))continue;
       const src=museImageSource(img);if(!src||seen.has(src))continue;seen.add(src);
       if(out.length>=4||remaining<64||attempts>=8){stats.limit++;continue;}
       attempts++;
@@ -1241,7 +1258,7 @@
           }
         }
 
-        const media=inspectMuseMedia(resolved.anchored?resolved.mediaMessages.map(m=>m.el):[]);
+        const media=inspectMuseMedia(resolved.anchored?resolved.mediaMessages.map(m=>m.el):[],{allowUndecodedLocal:resolved.anchored});
         if(media.signature!==mediaSignature){mediaSignature=media.signature;lastChangeAt=now;}
         if(media.candidates>0)sawNewContent=true;
         observedImages=Math.max(observedImages,media.candidates);
@@ -1252,7 +1269,7 @@
         if(!generating&&sawNewContent&&idleMs>=quietThreshold){
           if(!mediaWait.waiting)break;
           if(firstMediaOrTextAt==null)firstMediaOrTextAt=now;
-          if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{candidates:media.candidates,pendingImages:media.pendingImages,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
+          if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{candidates:media.candidates,pendingImages:media.pendingImages,missingSource:media.missingSource,decodePending:media.decodePending,localSourceReady:media.localSourceReady,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
         }
 
         await waitNextTick(300, ctrl.signal);
@@ -1268,7 +1285,7 @@
       }
 
       const stats={};
-      const attachments=await extractImagesFromElements(latestAssistantEls,{stats,signal:ctrl.signal,deadline,trace});
+      const attachments=await extractImagesFromElements(latestAssistantEls,{stats,signal:ctrl.signal,deadline,trace,allowUndecodedLocal:finalResolved.anchored});
       const approvals = pushApprovalsIfChanged(false);
       trace('media_captured',{attachmentCount:attachments.length,...stats,observedImages,imageExpected:Number(imageExpected),lateMediaWait:Number(lateMediaLogged)});
 

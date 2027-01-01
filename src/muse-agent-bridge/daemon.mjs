@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.4';
-const EXPECTED_EXTENSION_VERSION = '1.0.4';
+const BRIDGE_VERSION = '1.0.5';
+const EXPECTED_EXTENSION_VERSION = '1.0.5';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -55,7 +55,7 @@ export function formatTurnDiagnostic(msg) {
     if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
   }
   if (['image_wait', 'image_settle_wait', 'image_fetch', 'media_captured'].includes(msg.stage)) {
-    for (const key of ['candidates','pendingImages','captured','fetch','limit','sourceFailures','observedImages','observedPlaceholders']) {
+    for (const key of ['candidates','pendingImages','captured','fetch','limit','sourceFailures','observedImages','observedPlaceholders','missingSource','decodePending','localSourceReady']) {
       if (Number.isSafeInteger(msg[key]) && msg[key] >= 0 && msg[key] <= 10000) result[key] = msg[key];
     }
     for (const key of ['imageExpected','lateMediaWait']) {

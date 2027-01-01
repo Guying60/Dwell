@@ -28,9 +28,9 @@ Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送，无�
 
 ## Muse 生成图片
 
-已在原生 Muse 会话中确认生成图可出现在文字回复之后的独立助手消息行，与文字回复属于同一助手回合；图片卡为 `hatch-chat-attachment-presentation-image`，实际图片为本页同源 `blob:`。1.0.4 起在当前已锚定的助手回复范围内观察媒体候选和加载状态：明确图片请求／已出现未加载卡片时有上限地等待晚出的图片，普通文字和 PASS 不额外等待。只读取本轮已加载的图片，不追踪上一轮或下一位用户的图片、外部域名和重定向。不新增主机、下载或网络拦截权限。
+已在原生 Muse 会话中确认生成图可出现在文字回复之后的独立助手消息行，与文字回复属于同一助手回合；图片卡为 `hatch-chat-attachment-presentation-image`，实际图片为本页同源 `blob:`。1.0.4 起在当前已锚定的助手回复范围内观察媒体候选和加载状态：明确图片请求／已出现未加载卡片时有上限地等待晚出的图片，普通文字和 PASS 不额外等待。只读取本轮已加载的图片，不追踪上一轮或下一位用户的图片、外部域名和重定向。1.0.5 起，已锚定的原生生成图片卡若已提供合法本页同源 `blob:` 或光栅 `data:` 图片源，可以直接读取实际字节并验证格式及大小，无需等待浏览器绘制或解码完成；若还没有图片源，则仍在原有有限等待内观察。不新增主机、下载或网络拦截权限。
 
-`TURN_DIAG` 的 `media_captured` 记录 `candidates`、`pendingImages`、`captured`、`fetch`、`limit`、`sourceFailures` 与 `lateMediaWait`；`image_settle_wait` 表示正在进行有限媒体等待。`captured=0` 时先区分没有候选、候选未加载、超限或读取失败。之后核对 `BRIDGE_REQUEST` 的 `imageCount`、`MEDIA_STORE`、`QQ_FORWARD` (`qq_sent`) 与 `MESSAGE_STORED`，避免把纯文字发送成功误认为图片也成功。只有实际新图片完成上述阶段，才能确认实机传图链路正常。
+`TURN_DIAG` 的 `media_captured` 记录 `candidates`、`pendingImages`、`captured`、`fetch`、`limit`、`sourceFailures` 与 `lateMediaWait`；`image_settle_wait` 表示正在进行有限媒体等待。`captured=0` 时先区分没有候选、仍未创建图片源（`missingSource`）、源已存在但未解码（`decodePending`）、有效本地生成图源已就绪（`localSourceReady`）、超限或读取失败。之后核对 `BRIDGE_REQUEST` 的 `imageCount`、`MEDIA_STORE`、`QQ_FORWARD` (`qq_sent`) 与 `MESSAGE_STORED`，避免把纯文字发送成功误认为图片也成功。只有实际新图片完成上述阶段，才能确认实机传图链路正常。
 
 ## 日志隐私
 

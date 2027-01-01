@@ -4,7 +4,7 @@ import { formatTurnDiagnostic } from '../src/muse-agent-bridge/daemon.mjs';
 import { sanitizeBridgeChildLine } from '../src/bridge-manager.mjs';
 
 const taskId='turn_fixture_12345678';
-const counters={candidates:2,pendingImages:1,captured:1,fetch:0,limit:0,sourceFailures:0,observedImages:4,observedPlaceholders:1,imageExpected:1,lateMediaWait:0,attachmentCount:1};
+const counters={candidates:2,pendingImages:1,captured:1,fetch:0,limit:0,sourceFailures:0,observedImages:4,observedPlaceholders:1,missingSource:1,decodePending:2,localSourceReady:3,imageExpected:1,lateMediaWait:0,attachmentCount:1};
 const privateFixture={text:'private prompt',url:'https://private.invalid/image',base64:'private bytes',cookie:'private cookie',rawError:'private error'};
 
 test('Muse media diagnostics safely reach Hub logger without image or chat data', ()=>{
@@ -17,7 +17,7 @@ test('Muse media diagnostics safely reach Hub logger without image or chat data'
 });
 
 test('Muse media counters are bounded and unknown values are not logged', ()=>{
-  assert.deepEqual(JSON.parse(formatTurnDiagnostic({taskId,stage:'media_captured',candidates:10001,captured:-1,fetch:'private',imageExpected:2,lateMediaWait:false,code:'private',...privateFixture}).slice('TURN_DIAG '.length)),{taskId,stage:'media_captured'});
+  assert.deepEqual(JSON.parse(formatTurnDiagnostic({taskId,stage:'media_captured',candidates:10001,captured:-1,missingSource:10001,decodePending:-1,localSourceReady:'private',fetch:'private',imageExpected:2,lateMediaWait:false,code:'private',...privateFixture}).slice('TURN_DIAG '.length)),{taskId,stage:'media_captured'});
   assert.deepEqual(JSON.parse(formatTurnDiagnostic({taskId,stage:'content_done',candidates:1,imageExpected:1}).slice('TURN_DIAG '.length)),{taskId,stage:'content_done'});
 });
 
