@@ -7,6 +7,12 @@ import { TranscriptStore } from './transcript-store.mjs';
 const PASS_REGEX =
   /^[\s"'`\[\]【】()（）.。!！,，~～-]*(PASS|SKIP|NO[_\s-]?REPLY|SILENCE|暂不回复|不回复|跳过|略过)[\s"'`\[\]【】()（）.。!！,，~～-]*$/i;
 
+// Matches explicit PASS control tokens when accidentally mixed alongside real reply text
+const STRAY_PASS_LINE_RE =
+  /^[\s"'`\-]*(?:[\[\]【】()（）]\s*(?:PASS|SKIP|NO[_\s-]?REPLY|SILENCE|暂不回复|不回复|跳过|略过)\s*[\[\]【】()（）]|(?:PASS|NO[_\s-]?REPLY|SILENCE))[\s"'`.。!！,，~～-]*$/i;
+const LEADING_BRACKET_PASS_RE =
+  /^(?:[\[\]【】]\s*(?:PASS|SKIP|NO[_\s-]?REPLY|SILENCE)\s*[\[\]【】]\s*)+/i;
+
 const DEDUP_MSG_ID_TTL_MS = 5 * 60 * 1000;
 const DEDUP_FP_TTL_MS = 5000;
 const SELF_SENT_TTL_MS = 30000;
@@ -18,13 +24,30 @@ export function isPassReply(text) {
 }
 
 /**
- * Strips any accidental speaker prefix an agent might echo back (e.g., "八千代：" or "[八千代] ").
+ * Strips any accidental speaker prefix (e.g. "八千代：" / "[八千代] ") and removes stray
+ * `[PASS]` control lines/bubbles when mixed with real reply content (e.g. async follow-up
+ * bubbles after an initial `[PASS]`). Pure `[PASS]` replies remain recognized by `isPassReply`.
  */
 export function cleanAgentReply(text, displayName) {
   let out = String(text || '').trim();
-  if (!out || !displayName) return out;
-  const escaped = displayName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return out.replace(new RegExp(`^(?:\\[?${escaped}\\]?\\s*[:：]\\s*)`, 'i'), '').trim();
+  if (!out) return '';
+  if (PASS_REGEX.test(out)) return out;
+
+  const stripSpeakerPrefix = (s) => {
+    if (!displayName) return s;
+    const escaped = displayName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return s.replace(new RegExp(`^(?:\\[?${escaped}\\]?\\s*[:：]\\s*)`, 'i'), '').trim();
+  };
+
+  out = stripSpeakerPrefix(out);
+  const keptLines = out.split(/\r?\n/).filter((line) => !STRAY_PASS_LINE_RE.test(line));
+  out = keptLines
+    .join('\n')
+    .replace(LEADING_BRACKET_PASS_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  out = stripSpeakerPrefix(out);
+  return out;
 }
 
 /**
@@ -803,7 +826,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     const footer = required
       ? `（上面是群里最新对话，请区分发言人不要把 ${otherName} 的观点当成 ${ownerName} 本人的记忆。直接用你平时的自然口吻回复群里即可，不需要加名字前缀。）`
-      : '（上面是群里刚发的新消息，没有强制要求你接话。如果你看到后有想插话、补充或互动吐槽的，直接自然回复即可，不要带名字前缀；如果觉得这句不需要接话，请只回复 [PASS] 即可。）';
+      : `（上面是 ${otherName} 在群里刚发的新消息。默认鼓励你像真人群友一样自然接茬——简短回应、接梗、吐槽、补充细节或汇报进度都可以，不要带名字前缀；只有在话题已经彻底结束、继续接话会明显重复兜圈时，才只回复 [PASS]。）`;
 
     return [`【QQ三人小群消息同步（群成员：${ownerName}、你、${otherName}）】`, body, '', footer].join('\n');
   }

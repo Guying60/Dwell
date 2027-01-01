@@ -6,6 +6,9 @@
  * mistakes newly rendered historical assistant messages for a brand-new reply.
  */
 
+const PURE_PASS_BUBBLE_RE =
+  /^[\s"'`\[\]【】()（）.。!！,，~～-]*(PASS|SKIP|NO[_\s-]?REPLY|SILENCE|暂不回复|不回复|跳过|略过)[\s"'`\[\]【】()（）.。!！,，~～-]*$/i;
+
 export function normalizePromptText(text) {
   return String(text || '')
     .replace(/^(?:你|用户消息|助手消息|You|User message|Assistant message)\s*[:：]\s*/i, '')
@@ -180,6 +183,8 @@ export function resolveAnchoredTurn(messages, snapshot, { prompt = '', hasFiles 
   const texts = assistantMessages
     .map((m) => String(m?.text || '').trim())
     .filter(Boolean);
+  const nonPassTexts = texts.filter((t) => !PURE_PASS_BUBBLE_RE.test(t));
+  const finalTexts = nonPassTexts.length > 0 ? nonPassTexts : texts;
   const hasMedia = assistantMessages.some((m) => Boolean(m?.hasMedia));
 
   return {
@@ -187,7 +192,7 @@ export function resolveAnchoredTurn(messages, snapshot, { prompt = '', hasFiles 
     anchorIndex,
     anchorUserId: snapshot.anchorUserId || String(list[anchorIndex]?.id || '').trim(),
     assistantMessages,
-    combinedText: texts.join('\n\n').trim(),
+    combinedText: finalTexts.join('\n\n').trim(),
     hasMedia,
   };
 }

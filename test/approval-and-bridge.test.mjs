@@ -633,6 +633,32 @@ test('Muse anchored turn capture regression: ignores late-hydrated stale history
   );
   assert.equal(rSecond.anchored, true);
   assert.equal(rSecond.combinedText, '第二次回复内容');
+
+  // 5. Async task follow-up bubble after an initial [PASS] bubble drops the stray [PASS]
+  const asyncSnap = createTurnSnapshot([]);
+  const rAsyncMixed = resolveAnchoredTurn(
+    [
+      { id: 'u-async', role: 'user', text: `你：\n\n${prompt}` },
+      { id: 'a-pass', role: 'assistant', text: '[PASS]' },
+      { id: 'a-real', role: 'assistant', text: '认栽了，玛，Gemini 你赢了 😂' },
+    ],
+    asyncSnap,
+    { prompt },
+  );
+  assert.equal(rAsyncMixed.anchored, true);
+  assert.equal(rAsyncMixed.combinedText, '认栽了，玛，Gemini 你赢了 😂');
+
+  // Pure [PASS] turn (no real bubble) still returns [PASS] for silence suppression
+  const passOnlySnap = createTurnSnapshot([]);
+  const rPassOnly = resolveAnchoredTurn(
+    [
+      { id: 'u-pass', role: 'user', text: `你：\n\n${prompt}` },
+      { id: 'a-only-pass', role: 'assistant', text: '[PASS]' },
+    ],
+    passOnlySnap,
+    { prompt },
+  );
+  assert.equal(rPassOnly.combinedText, '[PASS]');
 });
 
 test('MuseAgentDaemon: subprotocol auth, inline image_url, chat targeting, mid-turn approval, attachments & /v1/muse/* routes', async (t) => {

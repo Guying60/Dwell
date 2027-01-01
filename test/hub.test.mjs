@@ -136,9 +136,15 @@ test('unit helpers: parseOneBotMessage, isPassReply, cleanAgentReply, splitMessa
   assert.equal(isPassReply('暂不回复'), true);
   assert.equal(isPassReply('我觉得可以去吃火锅'), false);
 
-  // Speaker prefix cleanup
+  // Speaker prefix & mixed stray [PASS] cleanup
   assert.equal(cleanAgentReply('八千代：今晚吃火锅！', '八千代'), '今晚吃火锅！');
   assert.equal(cleanAgentReply('直接回复内容', '八千代'), '直接回复内容');
+  assert.equal(cleanAgentReply('[PASS]', '八千代'), '[PASS]');
+  assert.equal(isPassReply(cleanAgentReply('[PASS]', '八千代')), true);
+  assert.equal(cleanAgentReply('[PASS]\n\n认栽了，玛，Gemini 你赢了 😂', '八千代'), '认栽了，玛，Gemini 你赢了 😂');
+  assert.equal(cleanAgentReply('[PASS] 认栽了，玛', '八千代'), '认栽了，玛');
+  assert.equal(cleanAgentReply('八千代：[PASS]\n\n认栽了，玛\n[PASS]', '八千代'), '认栽了，玛');
+  assert.equal(cleanAgentReply('第一步：打开设置\n跳过\n第二步：保存', '八千代'), '第一步：打开设置\n跳过\n第二步：保存');
 
   // 1x1 red PNG
   const TINY_PNG = Buffer.from(

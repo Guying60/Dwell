@@ -33,6 +33,8 @@
   const APPROVE_RE = /^(?:allow|approve|confirm|continue|accept|grant|permit|proceed|run|yes|ok|authorize|允许|同意|确认|授权|继续|执行|批准|接受|好的|通过)(?:\b|\s|[（(]|$)/i;
   const DENY_RE = /^(?:deny|reject|cancel|decline|block|stop|no|dismiss|refuse|don't\s*allow|拒绝|取消|不允许|不同意|拦截|终止|放弃)(?:\b|\s|[（(]|$)/i;
   const IGNORE_SEND_BTN_RE = /(?:attach|upload|add file|microphone|voice|dictat|call|stop|停止|语音|麦克风|通话|附件|上传)/i;
+  const PURE_PASS_BUBBLE_RE =
+    /^[\s"'`\[\]【】()（）.。!！,，~～-]*(PASS|SKIP|NO[_\s-]?REPLY|SILENCE|暂不回复|不回复|跳过|略过)[\s"'`\[\]【】()（）.。!！,，~～-]*$/i;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let activeAbortController = null;
@@ -511,10 +513,14 @@
       assistantMessages.push(m);
     }
 
+    const texts = assistantMessages.map((m) => m.text).filter(Boolean);
+    const nonPassTexts = texts.filter((t) => !PURE_PASS_BUBBLE_RE.test(t));
+    const finalTexts = nonPassTexts.length > 0 ? nonPassTexts : texts;
+
     return {
       anchored: true,
       assistantMessages,
-      combinedText: assistantMessages.map((m) => m.text).filter(Boolean).join('\n\n').trim(),
+      combinedText: finalTexts.join('\n\n').trim(),
       hasMedia: assistantMessages.some((m) => m.hasMedia),
     };
   }
