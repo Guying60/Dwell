@@ -805,19 +805,23 @@
     if (generated) {
       // The SW has the user-approved permission for the exact Google CDN. A bound turn can
       // fetch the original bytes across origins without trying to bypass page-level CORS.
-      try {
-        if (activeTaskId) {
+      if (activeTaskId) {
+        try {
           const reply = await chrome.runtime.sendMessage({ type: 'READ_GENERATED_IMAGE', taskId: activeTaskId, source: u.href, limit });
           if (!reply || typeof reply.ok !== 'boolean') diagnoseImageFetch('FETCH_TRANSPORT');
           if (reply?.ok && RASTER_MIME.test(reply.mimeType) && Number.isSafeInteger(reply.bytes) && reply.bytes >= 64 && reply.bytes <= limit && typeof reply.base64 === 'string' && reply.base64.length === Math.ceil(reply.bytes / 3) * 4) return reply;
           if (reply?.code === 'limit' || reply?.code === 'source') throw new Error(reply.code);
           if (reply?.code === 'cancelled') throw new Error('cancelled');
           if (reply?.redirected === true || Number.isInteger(reply?.redirectStatus) || (typeof reply?.reason === 'string' && reply.reason.startsWith('FETCH_REDIRECT'))) throw new Error('redirect');
+          // The worker owned this request. Do not duplicate the same source in the page.
+          throw new Error('fetch');
+        } catch (err) {
+          if (['limit', 'source', 'cancelled', 'redirect', 'fetch'].includes(err?.message)) throw err;
+          diagnoseImageFetch('FETCH_TRANSPORT'); throw new Error('fetch');
         }
-      } catch (err) { if (['limit', 'source', 'cancelled', 'redirect'].includes(err?.message)) throw err; diagnoseImageFetch('FETCH_TRANSPORT'); }
-      // A signed image URL may permit credential-free CORS; do not send cookies unnecessarily.
-      try { return await read('omit'); }
-      catch (err) { if (err?.message === 'limit' || err?.message === 'source' || err?.message === 'redirect') { if (err.message === 'redirect') diagnoseImageFetch('FETCH_REDIRECT'); throw err; } }
+      }
+      // No bound turn: do not read an old or unrelated generated image.
+      throw new Error('cancelled');
     }
     return read('include');
   }
@@ -1202,7 +1206,7 @@
       if (diagCount++ >= 80 && !['reply_finished','reply_timeout','reply_deadline','content_done','content_error'].includes(stage)) return;
       try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, hidden: document.hidden, focused: document.hasFocus(), ...fields }).catch(() => {}); } catch {}
     };
-    trace('content_received', { version: '1.0.4' });
+    trace('content_received', { version: '1.0.5' });
     let submitAttempted = false;
     let deliveryAnchored = false;
     const releaseLock = acquireActiveTurnLock();
@@ -1441,7 +1445,7 @@
       if (!selection.source) { code(selection.code); return false; }
       if (diagnosticSelection?.nonce === nonce) { code('DIAG_STALE'); return false; }
       diagnosticSelection = {nonce,source:selection.source,page:location.href,expires:Date.now()+5000};
-      sendResponse({ok:true,nonce,instance:reloadInstance,source:selection.source,contentVersion:'1.0.4'});
+      sendResponse({ok:true,nonce,instance:reloadInstance,source:selection.source,contentVersion:'1.0.5'});
       return false;
     }
 
@@ -1455,7 +1459,7 @@
           Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
         const busy = Boolean(activeTaskId || isAgentGenerating() || scanApprovals().length);
         const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: '1.0.4' });
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: '1.0.5' });
       } catch { sendResponse({ ok: false }); }
       return false;
     }
@@ -1470,7 +1474,7 @@
     if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
       sendResponse({
         ok: true,
-        contentVersion: '1.0.4',
+        contentVersion: '1.0.5',
         tabUrl: location.href,
         pageMode: getPageMode(),
         authState: detectAuthState(),

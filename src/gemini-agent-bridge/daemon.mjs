@@ -27,8 +27,8 @@ import { DeliveryReceipts } from '../delivery-receipts.mjs';
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BRIDGE_VERSION = '1.0.4';
-const EXPECTED_EXTENSION_VERSION = '1.0.4';
+const BRIDGE_VERSION = '1.0.5';
+const EXPECTED_EXTENSION_VERSION = '1.0.5';
 const safeVersion = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
 const WS_SUBPROTOCOL = 'gemini-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;

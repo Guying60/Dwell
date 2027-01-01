@@ -21,3 +21,8 @@ test('turn diagnostic preserves finite redirect metadata only for image_fetch', 
   assert.deepEqual(JSON.parse(formatGeminiTurnDiagnostic({...report,...privateFixture}).slice('TURN_DIAG '.length)), report);
   assert.deepEqual(JSON.parse(formatGeminiTurnDiagnostic({...report,stage:'reply_finished',...privateFixture}).slice('TURN_DIAG '.length)), {taskId:report.taskId,stage:'reply_finished',code:report.code});
 });
+
+test('successful production redirect needs no target credential status', () => {
+  const data = {code:'FETCH_REDIRECT_OK',stage:'fetch',credentialedStatus:302,redirectStatus:302,targetStatus:200,targetAnonymousStatus:200,redirected:true,bytes:40906,mimeType:'image/webp'};
+  assert.deepEqual(formatGeminiImageDiagnostic({...data,...privateFixture}),data);
+});
