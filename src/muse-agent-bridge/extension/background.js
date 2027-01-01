@@ -5,6 +5,7 @@ const ALARM_NAME = 'muse-agent-bridge-keepalive';
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000];
 const STALE_THRESHOLD_MS = 60000;
+const workerStartedAt = Date.now();
 
 let config = { ...DEFAULT_BRIDGE_CONFIG };
 let socket = null;
@@ -18,7 +19,37 @@ let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
 let cachedApprovals = [];
 const deliveredTaskIds = new Set();
-const activeTurnTickers = new Map(); // taskId -> { interval, safety }
+const activeTurnTickers = new Map();
+
+function diagnose(taskId, stage, fields = {}) {
+  sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, workerStartedAt, at: Date.now(), ...fields });
+}
+
+async function tabState(tab) {
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  return { tabId: tab.id, active: !!tab.active, discarded: !!tab.discarded,
+    frozen: tab.frozen ?? null, minimized: win ? win.state === 'minimized' : null };
+}
+
+function bounded(promise, ms, code) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(code), { code })), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+
+async function ensurePageKeepalive(tabId) {
+  await bounded(chrome.scripting.executeScript({
+    target: { tabId }, world: 'MAIN', files: ['page-keepalive.js'], injectImmediately: true,
+  }), 7000, 'KEEPALIVE_INJECTION_TIMEOUT');
+  const results = await bounded(chrome.scripting.executeScript({
+    target: { tabId }, world: 'MAIN', injectImmediately: true,
+    func: () => globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ === true && window.requestAnimationFrame.name === 'qqHubRaf',
+  }), 3000, 'KEEPALIVE_INJECTION_TIMEOUT');
+  if (!results?.some(r => r.result === true)) {
+    throw Object.assign(new Error('Muse 页面保活脚本未确认加载'), { code: 'KEEPALIVE_NOT_READY' });
+  }
+}
 
 function stopTurnTicker(taskId) {
   const entry = activeTurnTickers.get(taskId);
@@ -39,11 +70,31 @@ function startTurnTicker(taskId, tabId, timeoutMs = 240000) {
   stopTurnTicker(taskId);
   // MV3 Service Worker timers are exempt from Chromium's 1s/60s background-tab timer clamping;
   // periodic TURN_TICK IPC messages keep in-flight waits responsive even when the tab is hidden >5m.
+  let awaiting = false, lastAck = Date.now(), lastTick = lastAck, lastReport = 0, stalled = false;
   const interval = setInterval(() => {
-    chrome.tabs.sendMessage(tabId, { type: 'TURN_TICK', taskId }).catch(() => {});
+    const now = Date.now();
+    if (now - lastTick > 2000) diagnose(taskId, 'worker_tick_gap', { tabId, elapsedMs: now - lastTick });
+    lastTick = now;
+    if (now - lastAck > 3000 && now - lastReport > 10000) {
+      lastReport = now;
+      stalled = true;
+      chrome.tabs.get(tabId).then(tabState).then(state => {
+        if (activeTurnTickers.has(taskId)) diagnose(taskId, 'tick_stalled', { ...state, elapsedMs: Date.now() - lastAck });
+      }).catch(() => diagnose(taskId, 'tick_stalled', { tabId, elapsedMs: Date.now() - lastAck }));
+    }
+    // Frozen tabs may hold IPC messages indefinitely; never queue hundreds of tick requests.
+    if (awaiting) return;
+    awaiting = true;
+    chrome.tabs.sendMessage(tabId, { type: 'TURN_TICK', taskId }).then(res => {
+      if (res?.ok) {
+        if (stalled) diagnose(taskId, 'tick_resumed', { tabId, elapsedMs: Date.now() - lastAck, hidden: res.hidden });
+        stalled = false;
+        lastAck = Date.now();
+      }
+    }).catch(() => {}).finally(() => { awaiting = false; });
   }, 350);
   const safety = setTimeout(() => stopTurnTicker(taskId), (Number(timeoutMs) || 240000) + 15000);
-  activeTurnTickers.set(taskId, { interval, safety });
+  activeTurnTickers.set(taskId, { interval, safety, tabId });
 }
 
 function isLoopbackWsUrl(rawUrl) {
@@ -201,6 +252,7 @@ function emitTaskErrorOnce(taskId, code, error) {
   stopTurnTicker(taskId);
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   deliveredTaskIds.add(taskId);
+  if (deliveredTaskIds.size > 30) deliveredTaskIds.delete(deliveredTaskIds.values().next().value);
   sendWs({ type: 'TASK_ERROR', taskId, code, error });
 }
 
@@ -304,6 +356,7 @@ async function sendToTabContent(tabId, message) {
     if (!/Receiving end does not exist|Could not establish connection/i.test(msg)) {
       throw err;
     }
+    await ensurePageKeepalive(tabId);
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ['content-muse.js'],
@@ -367,19 +420,33 @@ async function handleDaemonMessage(raw) {
   }
 
   if (msg.type === 'CANCEL_TASK') {
+    const tabId = activeTurnTickers.get(msg.taskId)?.tabId;
     stopTurnTicker(msg.taskId);
-    if (activeTabInfo.tabId != null) {
-      sendToTabContent(activeTabInfo.tabId, { type: 'CANCEL_TASK', taskId: msg.taskId }).catch(() => {});
+    deliveredTaskIds.add(msg.taskId);
+    if (deliveredTaskIds.size > 30) deliveredTaskIds.delete(deliveredTaskIds.values().next().value);
+    if (tabId != null) {
+      chrome.tabs.sendMessage(tabId, { type: 'CANCEL_TASK', taskId: msg.taskId }).catch(() => {});
     }
     return;
   }
 
   if (msg.type === 'RUN_TURN') {
     const { taskId, prompt, files, timeoutMs, chat, newThread } = msg;
+    diagnose(taskId, 'worker_received');
     try {
       const targetUrl = resolveTargetThreadUrl(chat);
       const tab = await findMuseTab({ openIfMissing: true, targetUrl });
+      const state = await tabState(await chrome.tabs.get(tab.id).catch(() => tab));
+      diagnose(taskId, 'tab_selected', state);
+      if (state.frozen) throw Object.assign(new Error('Muse 标签页被浏览器冻结；请将 muse.ai 加入不休眠的网站'), { code: 'TAB_FROZEN' });
+      // Manifest document_start only covers navigation; an already-open tab may lack the MAIN shim.
+      await ensurePageKeepalive(tab.id);
+      diagnose(taskId, 'keepalive_ready', { ...state, shim: true });
+      const ready = await bounded(sendToTabContent(tab.id, { type: 'BRIDGE_PING' }), 7000, 'CONTENT_PING_TIMEOUT');
+      if (!ready?.ok) throw Object.assign(new Error('Muse 页面仍运行旧版扩展脚本，请刷新 Muse 页面'), { code: 'CONTENT_NOT_READY' });
+      if (deliveredTaskIds.has(taskId)) return;
       startTurnTicker(taskId, tab.id, timeoutMs);
+      diagnose(taskId, 'content_dispatched', { tabId: tab.id });
       const res = await sendToTabContent(tab.id, {
         type: 'RUN_TURN',
         taskId,
@@ -408,7 +475,8 @@ async function handleDaemonMessage(raw) {
         authState: activeTabInfo.authState,
       });
     } catch (err) {
-      emitTaskErrorOnce(taskId, 'EXTENSION_EXEC_ERROR', String(err?.message || err));
+      diagnose(taskId, 'worker_error', { code: err?.code || 'EXTENSION_EXEC_ERROR' });
+      emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err));
     } finally {
       stopTurnTicker(taskId);
     }
@@ -500,6 +568,7 @@ function connectSocket() {
     sendWs({
       type: 'HELLO',
       version: chrome.runtime.getManifest().version || '1.0.0',
+      workerStartedAt,
       tabUrl: activeTabInfo.url,
       authState: activeTabInfo.authState,
       approvals: cachedApprovals,
@@ -541,6 +610,11 @@ function getPopupStatus() {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'CONTENT_TURN_DIAGNOSTIC' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id) {
+    diagnose(msg.taskId, msg.stage, { ...msg.fields, tabId: sender.tab.id });
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg?.type === 'CONTENT_TASK_DONE' && msg.taskId) {
     const tab = sender?.tab;
     if (tab?.id != null) {

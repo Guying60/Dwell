@@ -25,7 +25,7 @@ async function fixture(t) {
 
 test('dashboard assets revalidate with ETag and public APIs stay uncached', async (t) => {
   const { url } = await fixture(t);
-  for (const asset of ['/', '/app.js', '/styles.css', '/favicon.svg']) {
+  for (const asset of ['/', '/app.js', '/markdown.js', '/styles.css', '/favicon.svg']) {
     const first = await fetch(url + asset);
     const etag = first.headers.get('etag');
     assert.ok(etag);

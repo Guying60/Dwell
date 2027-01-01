@@ -35,6 +35,28 @@ const HEARTBEAT_TIMEOUT_MS = 45_000;
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MODELS = ['muse', 'muse-spark-1.3', 'muse-spark-1.3-contributor'];
+const DIAG_STAGES = new Set([
+  'daemon_dispatched', 'daemon_done', 'daemon_error', 'daemon_timeout', 'socket_lost',
+  'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
+  'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
+  'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
+  'generation_observed', 'anchor_observed', 'content_done', 'content_error',
+]);
+
+// Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
+export function formatTurnDiagnostic(msg) {
+  if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
+  const result = { taskId: msg.taskId, stage: msg.stage };
+  for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId']) {
+    if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
+  }
+  for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored']) {
+    if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
+  }
+  if (['READY', 'LOADING', 'UNKNOWN', 'UNAUTHENTICATED', 'BLOCKED'].includes(msg.authState)) result.authState = msg.authState;
+  if (['TASK_ERROR', 'EXTENSION_EXEC_ERROR', 'TAB_FROZEN', 'KEEPALIVE_INJECTION_TIMEOUT', 'KEEPALIVE_NOT_READY', 'CONTENT_PING_TIMEOUT', 'CONTENT_NOT_READY', 'INPUT_NOT_READY', 'SEND_FAILED', 'SEND_UNCONFIRMED', 'TIMEOUT', 'CANCELLED', 'AUTH_REQUIRED', 'MUSE_BLOCKED', 'MUSE_ERROR', 'CHAT_NOT_FOUND', 'EMPTY_PROMPT'].includes(msg.code)) result.code = msg.code;
+  return `TURN_DIAG ${JSON.stringify(result)}`;
+}
 
 function isLoopbackAddr(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -357,12 +379,20 @@ export function createMuseAgentDaemon({
     }
     extMeta.lastSeenAt = Date.now();
 
+    if (msg.type === 'TURN_DIAGNOSTIC') {
+      if (activeTurn?.taskId === msg.taskId) {
+        const line = formatTurnDiagnostic(msg);
+        if (line) logger(line);
+      }
+      return;
+    }
+
     if (msg.type === 'HELLO') {
       extMeta.version = msg.version || '1.0.0';
       if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
       if (Array.isArray(msg.approvals)) cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
-      logger(`extension connected v${extMeta.version} auth=${extMeta.authState} tab=${extMeta.tabUrl || 'none'}`);
+      logger(`extension connected v${extMeta.version} auth=${extMeta.authState} workerStartedAt=${Number.isSafeInteger(msg.workerStartedAt) ? msg.workerStartedAt : 'unknown'}`);
       return;
     }
 
@@ -397,6 +427,7 @@ export function createMuseAgentDaemon({
 
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
+      logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt }));
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
@@ -408,6 +439,7 @@ export function createMuseAgentDaemon({
 
     if (msg.type === 'TASK_ERROR' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
+      logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_error', elapsedMs: Date.now() - turn.startedAt, code: msg.code }));
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.code === 'AUTH_REQUIRED') extMeta.authState = 'UNAUTHENTICATED';
@@ -422,6 +454,7 @@ export function createMuseAgentDaemon({
   }
 
   function detachExtension(reason = 'disconnected', { preserveActiveTurn = false } = {}) {
+    if (activeTurn) logger(formatTurnDiagnostic({ taskId: activeTurn.taskId, stage: 'socket_lost', elapsedMs: Date.now() - activeTurn.startedAt }));
     const prev = extConn;
     extConn = null;
     if (prev && prev.readyState !== 'CLOSED') {
@@ -449,6 +482,7 @@ export function createMuseAgentDaemon({
   function executeTurn({ prompt, files, timeoutMs, chat, newThread }) {
     return new Promise((resolve, reject) => {
       const taskId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      const startedAt = Date.now();
       try {
         sendToExtension({
           type: 'RUN_TURN',
@@ -466,6 +500,7 @@ export function createMuseAgentDaemon({
 
       const timer = setTimeout(() => {
         if (activeTurn?.taskId === taskId) {
+          logger(formatTurnDiagnostic({ taskId, stage: 'daemon_timeout', elapsedMs: Date.now() - startedAt, code: 'TIMEOUT' }));
           activeTurn = null;
           try {
             sendToExtension({ type: 'CANCEL_TASK', taskId });
@@ -475,7 +510,8 @@ export function createMuseAgentDaemon({
       }, timeoutMs + 5000);
       timer.unref?.();
 
-      activeTurn = { taskId, resolve, reject, timer };
+      activeTurn = { taskId, resolve, reject, timer, startedAt };
+      logger(formatTurnDiagnostic({ taskId, stage: 'daemon_dispatched', elapsedMs: Date.now() - startedAt }));
     });
   }
 

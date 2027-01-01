@@ -518,6 +518,20 @@ test('ApprovalManager + Hub + QQ: dual-agent approvals, screenshot relay, owner-
   assert.equal(orchestrator.approvals.list().length, 0);
 });
 
+function isolatedBridgeRoot() {
+  // These tests reconfigure extension config.js; never point them at the user's live checkout.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-bridge-root-'));
+  const src = path.join(root, 'src');
+  fs.mkdirSync(src);
+  fs.copyFileSync(path.join(ROOT_DIR, 'src', 'ws-server.mjs'), path.join(src, 'ws-server.mjs'));
+  for (const agent of ['gemini-agent-bridge', 'muse-agent-bridge']) {
+    const dir = path.join(src, agent);
+    fs.cpSync(path.join(ROOT_DIR, 'src', agent), dir, { recursive: true, filter: file => path.basename(file) !== 'config.js' });
+    fs.writeFileSync(path.join(dir, 'extension', 'config.js'), 'export const DEFAULT_BRIDGE_CONFIG = {};\n');
+  }
+  return root;
+}
+
 test('BridgeManager builtin Gemini Agent bridge boots with zero vendor dir and prepareGeminiExtension writes config.js', async (t) => {
   const tmpExt = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-ext-prep-'));
   t.after(() => fs.rmSync(tmpExt, { recursive: true, force: true }));
@@ -544,11 +558,11 @@ test('BridgeManager builtin Gemini Agent bridge boots with zero vendor dir and p
     },
   };
   const bridges = { gemini: new OpenAIBridgeClient('gemini', cfg.agents.gemini) };
-  const mgr = new BridgeManager({ rootDir: ROOT_DIR, config: cfg, bridges });
+  const bridgeRoot = isolatedBridgeRoot();
+  const mgr = new BridgeManager({ rootDir: bridgeRoot, config: cfg, bridges });
   t.after(() => {
     mgr.stopAll();
-    // Restore default config.js port back to 8765
-    prepareGeminiExtension(path.join(ROOT_DIR, 'src', 'gemini-agent-bridge', 'extension'), 8765, 'gemini-bridge');
+    fs.rmSync(bridgeRoot, { recursive: true, force: true });
   });
 
   await mgr.ensureAll();
@@ -1001,8 +1015,9 @@ test('BridgeManager + SetupService builtin Muse bridge boots with zero vendor di
   };
   const bridges = { muse: new OpenAIBridgeClient('muse', cfg.agents.muse) };
   const onebot = new OneBotManager({ qq: cfg.qq, agents: cfg.agents });
-  const mgr = new BridgeManager({ rootDir: ROOT_DIR, config: cfg, bridges });
-  const setup = new SetupService({ rootDir: ROOT_DIR, config: cfg, onebot, bridges, bridgeManager: mgr });
+  const bridgeRoot = isolatedBridgeRoot();
+  const mgr = new BridgeManager({ rootDir: bridgeRoot, config: cfg, bridges });
+  const setup = new SetupService({ rootDir: bridgeRoot, config: cfg, onebot, bridges, bridgeManager: mgr });
 
   let extWs = null;
   t.after(() => {
@@ -1010,7 +1025,7 @@ test('BridgeManager + SetupService builtin Muse bridge boots with zero vendor di
     setup.dispose();
     mgr.stopAll();
     onebot.stop();
-    prepareMuseExtension(path.join(ROOT_DIR, 'src', 'muse-agent-bridge', 'extension'), 8787, 'muse-local');
+    fs.rmSync(bridgeRoot, { recursive: true, force: true });
   });
 
   await mgr.ensureAll();

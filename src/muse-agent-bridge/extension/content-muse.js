@@ -43,6 +43,13 @@
   let lastApprovalSignature = '';
   let cachedAuthProbe = { ts: 0, state: null };
   const turnWakeResolvers = new Set();
+  function diagnoseTurn(taskId, stage, fields = {}) {
+    try {
+      chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, fields: {
+        hidden: document.hidden, focused: document.hasFocus(), ...fields,
+      } }).catch(() => {});
+    } catch {}
+  }
 
   function wakeTurnWaiter() {
     if (turnWakeResolvers.size === 0) return;
@@ -203,6 +210,7 @@
         headers: { 'content-type': 'application/json' },
         body: '{}',
         credentials: 'same-origin',
+        signal: AbortSignal.timeout(5000),
       });
       const json = await res.json().catch(() => null);
       const state = json && json.ok ? 'READY' : res.status === 401 || res.status === 403 || json?.ok === false ? 'UNAUTHENTICATED' : syncState;
@@ -431,37 +439,62 @@
       clone.querySelectorAll(sel).forEach((n) => n.remove());
     }
 
-    clone.querySelectorAll('pre').forEach((pre) => {
-      const code = (pre.querySelector('code')?.textContent || pre.textContent || '').trimEnd();
-      const fenced = document.createTextNode(`\n\`\`\`\n${code}\n\`\`\`\n`);
-      pre.replaceWith(fenced);
-    });
-
     const parts = [];
     const BLOCK_TAGS = new Set([
       'P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER',
       'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'BLOCKQUOTE', 'TR',
     ]);
-    const walk = (node) => {
+    const walk = (node, depth = 0) => {
       if (node.nodeType === Node.TEXT_NODE) {
         parts.push(node.nodeValue || '');
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const tag = node.tagName;
+      if (tag === 'PRE') {
+        const code = (node.querySelector('code')?.textContent || node.textContent || '').trimEnd();
+        parts.push(`\n\`\`\`\n${code}\n\`\`\`\n`);
+        return;
+      }
+      if (tag === 'CODE') {
+        parts.push(`\`${node.textContent || ''}\``);
+        return;
+      }
+      if (tag === 'STRONG' || tag === 'B') {
+        parts.push('**');
+        for (const ch of node.childNodes) walk(ch, depth);
+        parts.push('**');
+        return;
+      }
       if (tag === 'BR') {
         parts.push('\n');
         return;
       }
-      if (tag === 'LI') {
-        parts.push('\n- ');
-        for (const ch of node.childNodes) walk(ch);
+      if (tag === 'UL' || tag === 'OL') {
+        if (depth === 0) parts.push('\n');
+        let number = Number(node.getAttribute('start') || 1);
+        for (const li of node.children) {
+          if (li.tagName !== 'LI') continue;
+          const isSublist = ch => ch.tagName === 'UL' || ch.tagName === 'OL';
+          const start = parts.length;
+          for (const ch of li.childNodes) if (!isSublist(ch)) walk(ch, depth);
+          const body = parts.splice(start).join('').trim();
+          const mark = tag === 'OL' ? `${number++}.` : '-';
+          if (body) parts.push(`${'  '.repeat(depth)}${mark} ${body}\n`);
+          for (const ch of li.children) if (isSublist(ch)) walk(ch, depth + 1);
+        }
+        if (depth === 0) parts.push('\n');
+        return;
+      }
+      if (/^H[1-6]$/.test(tag)) {
+        parts.push(`\n${'#'.repeat(Number(tag[1]))} `);
+        for (const ch of node.childNodes) walk(ch, depth);
         parts.push('\n');
         return;
       }
       const isBlock = BLOCK_TAGS.has(tag);
       if (isBlock) parts.push('\n');
-      for (const ch of node.childNodes) walk(ch);
+      for (const ch of node.childNodes) walk(ch, depth);
       if (isBlock) parts.push('\n');
     };
     walk(clone);
@@ -469,9 +502,9 @@
     const visibleText = parts
       .join('')
       .replace(/\r\n/g, '\n')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
+      .split('\`\`\`')
+      .map((part, i) => i % 2 ? part : part.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n'))
+      .join('\`\`\`')
       .trim();
 
     if (visibleText) return visibleText;
@@ -770,7 +803,7 @@
       );
       if (btn) {
         reliableClick(btn);
-        await sleep(1000);
+        await sleepUnthrottled(1000);
       }
       return;
     }
@@ -790,7 +823,7 @@
       targetRow.getAttribute('aria-current') === 'page' || targetRow.getAttribute('aria-selected') === 'true';
     if (!alreadyActive) {
       reliableClick(targetRow);
-      await sleep(1000);
+      await sleepUnthrottled(1000);
     }
   }
 
@@ -891,6 +924,9 @@
     const ctrl = new AbortController();
     activeAbortController = ctrl;
     activeTaskId = taskId;
+    const receivedAt = Date.now();
+    const trace = (stage, fields = {}) => diagnoseTurn(taskId, stage, { elapsedMs: Date.now() - receivedAt, ...fields });
+    trace('content_received');
 
     const releaseLock = acquireActiveTurnLock();
     notifyPageKeepalive('__qq_hub_turn_start__');
@@ -914,7 +950,9 @@
 
     try {
       await openSidebarChatIfRequested(chat, newThread);
+      trace('chat_selected');
       const { input, authState } = await waitForPageHydrated(20_000);
+      trace('composer_checked', { inputReady: !!input, authState, historyReady: document.querySelector('[role="log"]')?.getAttribute('data-initial-history-motion') === 'complete' });
       if (authState === 'UNAUTHENTICATED') {
         return { ok: false, code: 'AUTH_REQUIRED', error: 'Meta Muse 尚未登录，请先在主浏览器打开 https://muse.ai/ 完成登录' };
       }
@@ -924,6 +962,7 @@
       if (!input) {
         return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Muse 页面找到输入框（请确认已打开 https://muse.ai/）' };
       }
+      if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
 
       const composerRoot = findComposerRoot();
       const beforeMsgs = collectMuseMessages();
@@ -939,9 +978,21 @@
         notifyPageKeepalive('__qq_hub_flush_raf__');
         await sleepUnthrottled(180, ctrl.signal);
       }
+      if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
+      const inputReady = !prompt || normalizePromptText(readInputValue(input)) === normalizePromptText(prompt);
+      trace('input_prepared', { inputReady });
+      if (!inputReady) throw Object.assign(new Error('Muse 输入框未完整收到消息，未点击发送'), { code: 'INPUT_NOT_READY' });
 
-      // Send: prefer explicit Send button in actionSlot, else Enter key, with verification + retry.
-      const sendBtn = findSendButton(composerRoot);
+      // Hidden React/Lexical tabs may need several SW ticks before the Send control appears.
+      let sendBtn = findSendButton(composerRoot);
+      const buttonDeadline = Date.now() + 2000;
+      while (!sendBtn && Date.now() < buttonDeadline && !ctrl.signal.aborted) {
+        notifyPageKeepalive('__qq_hub_flush_raf__');
+        await waitNextTick(250, ctrl.signal);
+        sendBtn = findSendButton(composerRoot);
+      }
+      if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
+      trace('submit_attempt', { sendButton: !!sendBtn });
       if (sendBtn) {
         reliableClick(sendBtn);
       } else {
@@ -949,30 +1000,30 @@
       }
 
       let sentConfirmed = false;
-      for (let i = 0; i < 8; i += 1) {
+      const submitDeadline = Date.now() + 10000;
+      while (Date.now() < submitDeadline) {
         await sleepUnthrottled(250, ctrl.signal);
+        if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
         const curInput = readInputValue(input).trim();
         const anchoredNow = resolveAnchoredTurn(collectMuseMessages(), snapshot, { prompt, hasFiles }).anchored;
-        if (!curInput || isMuseGenerating() || anchoredNow) {
+        const generating = isMuseGenerating();
+        if (!curInput || generating || anchoredNow) {
           sentConfirmed = true;
+          trace('submit_observed', { inputCleared: !curInput, generating, anchored: anchoredNow });
           break;
         }
-        if (i === 2) {
-          dispatchEnterKey(input);
-        } else if (i === 5) {
-          const retryBtn = findSendButton(composerRoot);
-          if (retryBtn) reliableClick(retryBtn);
-          else dispatchEnterKey(input, { ctrlKey: true });
-        }
       }
-      if (!sentConfirmed && prompt && readInputValue(input).trim()) {
-        throw Object.assign(new Error('向 Meta Muse 发送消息失败（输入框未清空），请检查页面状态'), { code: 'SEND_FAILED' });
+      if (!sentConfirmed) {
+        trace('submit_unconfirmed');
+        // An acknowledgement can be delayed while hidden; submitting again could duplicate the turn.
+        throw Object.assign(new Error('Muse 发送结果未确认，未自动重复发送'), { code: 'SEND_UNCONFIRMED' });
       }
 
       // Wait for anchored assistant completion: strictly AFTER our newly sent user message.
       const startAt = Date.now();
       let deadline = startAt + timeoutMs;
       let sawGeneration = false;
+      let sawAnchor = false;
       let sawNewContent = false;
       let lastCombinedText = '';
       let lastChangeAt = startAt;
@@ -987,6 +1038,7 @@
 
         const now = Date.now();
         const generating = isMuseGenerating();
+        if (generating && !sawGeneration) trace('generation_observed');
         if (generating) sawGeneration = true;
 
         if (now - lastApprovalCheck >= 800) {
@@ -1002,6 +1054,10 @@
 
         const msgs = collectMuseMessages();
         const resolved = resolveAnchoredTurn(msgs, snapshot, { prompt, hasFiles });
+        if (resolved.anchored && !sawAnchor) {
+          sawAnchor = true;
+          trace('anchor_observed');
+        }
         if (resolved.anchored && resolved.assistantMessages.length > 0) {
           latestAssistantEls = resolved.assistantMessages.map((m) => m.el);
           const combined = resolved.combinedText;
@@ -1059,11 +1115,13 @@
         tabUrl: location.href,
         authState: detectAuthStateSync(),
       };
+      trace('content_done', { anchored: finalResolved.anchored });
       try {
         chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });
       } catch {}
       return donePayload;
     } catch (err) {
+      trace('content_error', { code: err?.code || 'TASK_ERROR' });
       const errPayload = {
         ok: false,
         code: err?.code || 'TASK_ERROR',
@@ -1152,6 +1210,11 @@
     if (msg.type === 'TURN_TICK') {
       notifyPageKeepalive('__qq_hub_flush_raf__');
       wakeTurnWaiter();
+      sendResponse({ ok: true, hidden: document.hidden });
+      return false;
+    }
+
+    if (msg.type === 'BRIDGE_PING') {
       sendResponse({ ok: true });
       return false;
     }
@@ -1180,9 +1243,9 @@
     if (msg.type === 'CANCEL_TASK') {
       if (activeAbortController && (!msg.taskId || msg.taskId === activeTaskId)) {
         activeAbortController.abort();
+        const stopBtn = findStopButton();
+        if (stopBtn) reliableClick(stopBtn);
       }
-      const stopBtn = findStopButton();
-      if (stopBtn) reliableClick(stopBtn);
       sendResponse({ ok: true });
       return false;
     }

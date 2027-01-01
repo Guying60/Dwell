@@ -411,34 +411,59 @@
       clone.querySelectorAll(sel).forEach((n) => n.remove());
     }
 
-    clone.querySelectorAll('pre').forEach((pre) => {
-      const code = (pre.querySelector('code')?.textContent || pre.textContent || '').trimEnd();
-      const fenced = document.createTextNode(`\n\`\`\`\n${code}\n\`\`\`\n`);
-      pre.replaceWith(fenced);
-    });
-
     const parts = [];
     const BLOCK_TAGS = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'BLOCKQUOTE', 'TR']);
-    const walk = (node) => {
+    const walk = (node, depth = 0) => {
       if (node.nodeType === Node.TEXT_NODE) {
         parts.push(node.nodeValue || '');
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const tag = node.tagName;
+      if (tag === 'PRE') {
+        const code = (node.querySelector('code')?.textContent || node.textContent || '').trimEnd();
+        parts.push(`\n\`\`\`\n${code}\n\`\`\`\n`);
+        return;
+      }
+      if (tag === 'CODE') {
+        parts.push(`\`${node.textContent || ''}\``);
+        return;
+      }
+      if (tag === 'STRONG' || tag === 'B') {
+        parts.push('**');
+        for (const ch of node.childNodes) walk(ch, depth);
+        parts.push('**');
+        return;
+      }
       if (tag === 'BR') {
         parts.push('\n');
         return;
       }
-      if (tag === 'LI') {
-        parts.push('\n- ');
-        for (const ch of node.childNodes) walk(ch);
+      if (tag === 'UL' || tag === 'OL') {
+        if (depth === 0) parts.push('\n');
+        let number = Number(node.getAttribute('start') || 1);
+        for (const li of node.children) {
+          if (li.tagName !== 'LI') continue;
+          const isSublist = ch => ch.tagName === 'UL' || ch.tagName === 'OL';
+          const start = parts.length;
+          for (const ch of li.childNodes) if (!isSublist(ch)) walk(ch, depth);
+          const body = parts.splice(start).join('').trim();
+          const mark = tag === 'OL' ? `${number++}.` : '-';
+          if (body) parts.push(`${'  '.repeat(depth)}${mark} ${body}\n`);
+          for (const ch of li.children) if (isSublist(ch)) walk(ch, depth + 1);
+        }
+        if (depth === 0) parts.push('\n');
+        return;
+      }
+      if (/^H[1-6]$/.test(tag)) {
+        parts.push(`\n${'#'.repeat(Number(tag[1]))} `);
+        for (const ch of node.childNodes) walk(ch, depth);
         parts.push('\n');
         return;
       }
       const isBlock = BLOCK_TAGS.has(tag);
       if (isBlock) parts.push('\n');
-      for (const ch of node.childNodes) walk(ch);
+      for (const ch of node.childNodes) walk(ch, depth);
       if (isBlock) parts.push('\n');
     };
     walk(clone);
@@ -446,9 +471,9 @@
     return parts
       .join('')
       .replace(/\r\n/g, '\n')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
+      .split('\`\`\`')
+      .map((part, i) => i % 2 ? part : part.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n'))
+      .join('\`\`\`')
       .trim();
   }
 

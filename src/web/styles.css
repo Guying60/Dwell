@@ -411,6 +411,10 @@ button:disabled { cursor: default; }
   overflow-wrap: anywhere;
 }
 .bubble .txt { white-space: pre-wrap; }
+.bubble .txt :is(ul, ol) { margin: 0.25em 0; padding-inline-start: 1.5em; }
+.bubble .txt li { margin: 0.2em 0; }
+.bubble .txt li > :is(ul, ol) { margin: 0; }
+.bubble .txt .md-heading { font-weight: 700; margin: 0.4em 0 0.2em; }
 .mg.in .bubble {
   background: var(--panel); border: 1px solid var(--line);
   border-top-left-radius: 4px;

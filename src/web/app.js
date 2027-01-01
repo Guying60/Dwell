@@ -1,4 +1,5 @@
 /* Agent Hub · QQ 三人小群中枢 — Web UI（零依赖，原生 ES Module） */
+import { md } from './markdown.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -94,40 +95,6 @@ function fillIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach((n) => {
     n.outerHTML = icon(n.dataset.icon);
   });
-}
-
-/** Tiny, safe markdown: ```code```, `inline`, **bold**, links, @mentions. Escapes first. */
-function md(src) {
-  const parts = String(src ?? '').split('```');
-  const unclosed = parts.length % 2 === 0;
-  const isCodeAt = (idx) => idx >= 0 && idx < parts.length && idx % 2 === 1 && !(unclosed && idx === parts.length - 1);
-  return parts
-    .map((p, i) => {
-      if (isCodeAt(i)) {
-        const nl = p.indexOf('\n');
-        let lang = '';
-        let code = p;
-        if (nl > -1 && /^[\w+#.-]*$/.test(p.slice(0, nl).trim())) {
-          lang = p.slice(0, nl).trim();
-          code = p.slice(nl + 1);
-        }
-        const attr = lang ? ` data-lang="${esc(lang)}"` : '';
-        return `<pre class="code"${attr}><code>${esc(code.replace(/\r?\n$/, ''))}</code></pre>`;
-      }
-      let raw = i % 2 === 1 ? '```' + p : p;
-      if (isCodeAt(i - 1)) raw = raw.replace(/^\r?\n/, '');
-      if (isCodeAt(i + 1)) raw = raw.replace(/\r?\n$/, '');
-      let out = esc(raw);
-      out = out.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-      out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-      out = out.replace(
-        /(https?:\/\/[^\s<]+[^\s<.,;:!?)\]）。，！？])/g,
-        '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>',
-      );
-      out = out.replace(/(^|[\s(（])@([\p{L}\p{N}_-]+)/gu, '$1<span class="mention">@$2</span>');
-      return out;
-    })
-    .join('');
 }
 
 /* ─────────────────────────── Identity / colors ─────────────────────────── */

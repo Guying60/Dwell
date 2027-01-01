@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import vm from 'node:vm';
+import { formatTurnDiagnostic } from '../src/muse-agent-bridge/daemon.mjs';
+
+const source = await readFile(new URL('../src/muse-agent-bridge/extension/background.js', import.meta.url), 'utf8');
+const worker = source.slice(source.indexOf('const STORAGE_KEY'), source.indexOf('chrome.runtime.onMessage.addListener'));
+const taskId = 'turn_test_01234567';
+
+function fixture({ frozen = false, missingContent = false, oldContent = false } = {}) {
+  const calls = [], messages = [];
+  const tab = { id: 7, windowId: 1, url: 'https://muse.ai/', active: false, discarded: false, frozen };
+  let tick, tickResolve;
+  const sandbox = {
+    URL, setTimeout, clearTimeout, Date,
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() {},
+    DEFAULT_BRIDGE_CONFIG: {}, WebSocket: { OPEN: 1 },
+    mockSocket: { readyState: 1, send(s) { messages.push(JSON.parse(s)); } },
+    chrome: {
+      tabs: {
+        query: async () => [tab], get: async () => tab, update: async () => tab,
+        sendMessage: async (_, msg) => {
+          calls.push(msg.type);
+          if (missingContent && msg.type === 'BRIDGE_PING') {
+            missingContent = false;
+            throw new Error('Receiving end does not exist');
+          }
+          if (msg.type === 'BRIDGE_PING' && oldContent) return undefined;
+          if (msg.type === 'TURN_TICK') return new Promise(r => { tickResolve = r; });
+          return { ok: true, text: '' };
+        },
+      },
+      windows: { get: async () => ({ state: 'normal' }) },
+      scripting: { executeScript: async args => {
+        calls.push(args.files?.[0] || `probe:${args.world}`);
+        return [{ result: true }];
+      } },
+    },
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(`${worker}\nsocket = mockSocket;`, context);
+  const run = () => vm.runInContext(`handleDaemonMessage(${JSON.stringify(JSON.stringify({ type: 'RUN_TURN', taskId, prompt: 'fixture', timeoutMs: 30000 }))})`, context);
+  return { calls, messages, run, context, tick: () => tick(), ack: () => tickResolve({ ok: true }) };
+}
+
+test('existing hidden Muse tab receives MAIN shim & readiness probe before exactly one submission', async () => {
+  const f = fixture({ missingContent: true });
+  await f.run();
+  assert.deepEqual(f.calls, ['page-keepalive.js', 'probe:MAIN', 'BRIDGE_PING', 'page-keepalive.js', 'probe:MAIN', 'content-muse.js', 'BRIDGE_PING', 'RUN_TURN']);
+  assert.ok(f.messages.some(m => m.stage === 'keepalive_ready' && m.active === false));
+  assert.equal(f.messages.filter(m => m.type === 'TASK_DONE').length, 1);
+});
+
+test('frozen or incompatible existing tab fails before submission', async () => {
+  const frozen = fixture({ frozen: true });
+  await frozen.run();
+  assert.deepEqual(frozen.calls, []);
+  assert.ok(frozen.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'TAB_FROZEN'));
+  const stale = fixture({ oldContent: true });
+  await stale.run();
+  assert.ok(!stale.calls.includes('RUN_TURN'));
+  assert.ok(stale.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'CONTENT_NOT_READY'));
+});
+
+test('blocked TURN_TICK does not accumulate pending IPC requests', async () => {
+  const f = fixture();
+  vm.runInContext(`startTurnTicker('${taskId}', 7, 30000)`, f.context);
+  try {
+    f.tick(); f.tick(); f.tick();
+    assert.deepEqual(f.calls, ['TURN_TICK']);
+    f.ack();
+    await new Promise(r => setImmediate(r));
+    f.tick();
+    assert.deepEqual(f.calls, ['TURN_TICK', 'TURN_TICK']);
+    f.ack();
+  } finally { vm.runInContext(`stopTurnTicker('${taskId}')`, f.context); }
+});
+
+test('diagnostic formatter allows only structured stage metadata', () => {
+  const line = formatTurnDiagnostic({ taskId, stage: 'submit_observed', elapsedMs: 350, anchored: true, hidden: false,
+    prompt: 'private utterance', url: 'private URL', reply: 'private reply', code: 'secret-token', token: 'secret-token' });
+  assert.deepEqual(JSON.parse(line.slice('TURN_DIAG '.length)), { taskId, stage: 'submit_observed', elapsedMs: 350, hidden: false, anchored: true });
+  assert.equal(formatTurnDiagnostic({ taskId, stage: 'private-text' }), null);
+});

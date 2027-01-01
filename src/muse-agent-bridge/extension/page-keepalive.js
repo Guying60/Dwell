@@ -12,7 +12,8 @@
  * When the tab is foregrounded or idle, native requestAnimationFrame & visibility apply untouched.
  */
 (() => {
-  if (globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) return;
+  // Existing tabs may already have the document_start shim; don't wrap rAF twice.
+  if (globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) return true;
   globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ = true;
 
   const nativeRaf = window.requestAnimationFrame.bind(window);
@@ -56,7 +57,7 @@
     const item = { cb, nativeId: null };
     pending.set(id, item);
 
-    if (!isReallyHidden()) {
+    if (!isReallyHidden() || !turnActive) {
       item.nativeId = nativeRaf((ts) => {
         if (!pending.delete(id)) return;
         cb(ts);
@@ -111,14 +112,19 @@
   });
 
   window.addEventListener('__qq_hub_turn_end__', () => {
+    const wasActive = turnActive;
     turnActive = false;
     if (fallbackTimer) {
       clearTimeout(fallbackTimer);
       fallbackTimer = null;
+    }
+    if (wasActive && isReallyHidden()) {
+      try { document.dispatchEvent(new Event('visibilitychange')); } catch {}
     }
   });
 
   document.addEventListener('visibilitychange', () => {
     if (!isReallyHidden()) flushPendingRaf();
   });
+  return true;
 })();
