@@ -1,16 +1,19 @@
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs';
-import path from 'node:path';
+import { normalizeConfig } from './config-store.mjs';
 import { logger } from './logger.mjs';
+import { TranscriptStore } from './transcript-store.mjs';
 
 const PASS_REGEX =
   /^[\s"'`\[\]【】()（）.。!！,，~～-]*(PASS|SKIP|NO[_\s-]?REPLY|SILENCE|暂不回复|不回复|跳过|略过)[\s"'`\[\]【】()（）.。!！,，~～-]*$/i;
 
+const DEDUP_MSG_ID_TTL_MS = 5 * 60 * 1000;
+const DEDUP_FP_TTL_MS = 5000;
+const SELF_SENT_TTL_MS = 30000;
+
 export function isPassReply(text) {
   if (!text || typeof text !== 'string') return true;
   const cleaned = text.trim();
-  if (!cleaned) return true;
-  return PASS_REGEX.test(cleaned);
+  return !cleaned || PASS_REGEX.test(cleaned);
 }
 
 /**
@@ -18,13 +21,9 @@ export function isPassReply(text) {
  */
 export function cleanAgentReply(text, displayName) {
   let out = String(text || '').trim();
-  if (!out) return '';
-  if (displayName) {
-    const escaped = displayName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const prefixRe = new RegExp(`^(?:\\[?${escaped}\\]?\\s*[:：]\\s*)`, 'i');
-    out = out.replace(prefixRe, '').trim();
-  }
-  return out;
+  if (!out || !displayName) return out;
+  const escaped = displayName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return out.replace(new RegExp(`^(?:\\[?${escaped}\\]?\\s*[:：]\\s*)`, 'i'), '').trim();
 }
 
 /**
@@ -37,9 +36,8 @@ export function splitMessage(text, maxChars = 800) {
 
   const chunks = [];
   let current = '';
-  const paragraphs = clean.split(/\n{2,}/);
 
-  for (const para of paragraphs) {
+  for (const para of clean.split(/\n{2,}/)) {
     if (!para.trim()) continue;
     const candidate = current ? `${current}\n\n${para}` : para;
     if (candidate.length <= maxChars) {
@@ -54,7 +52,6 @@ export function splitMessage(text, maxChars = 800) {
       current = para;
       continue;
     }
-    // Hard-wrap an extra-long single paragraph cleanly by line or length
     let rest = para;
     while (rest.length > maxChars) {
       let cut = rest.lastIndexOf('\n', maxChars);
@@ -78,67 +75,86 @@ function sleep(ms) {
 export class GroupOrchestrator extends EventEmitter {
   constructor({ config, onebot, bridges, transcriptPath = null, mediaStore = null }) {
     super();
-    this.config = config;
+    this.config = normalizeConfig(config);
     this.onebot = onebot;
-    this.bridges = bridges; // { muse: OpenAIBridgeClient, gemini: OpenAIBridgeClient }
-    this._transcriptPath = transcriptPath;
+    this.bridges = bridges;
     this.mediaStore = mediaStore;
-    this._saveTimer = null;
+    this.transcriptStore = new TranscriptStore(transcriptPath);
 
     this.agentKeys = Object.keys(this.config.agents);
     this.unread = {};
     this.lastSeenPolledText = {};
+    this._turnQueues = {};
+    this._thinkingCounts = {};
     for (const k of this.agentKeys) {
       this.unread[k] = [];
       this.lastSeenPolledText[k] = null;
+      this._turnQueues[k] = Promise.resolve();
+      this._thinkingCounts[k] = 0;
     }
 
-    this.transcript = this._loadTranscript(); // Persisted recent 150 events for dashboard
+    this._unreadSeq = 0;
     this.botHops = 0;
     this.conversationEpoch = 0;
     this.alternateIdx = 0;
 
-    // Deduplication across the 2 NapCat bots in the same QQ group
+    // Cross-bot deduplication & self-echo suppression
     this.seenMessageIds = new Map();
-    this.seenFingerprints = new Map();
+    this.seenFingerprints = new Map(); // fp -> Array<{ viaBots: Set<string>, ts: number }>
     this.selfSentFingerprints = [];
+    this.selfSentMessageIds = new Map();
 
     // Human message debounce state
     this._debounceTimer = null;
     this._pendingHumanMentions = new Set();
-    this._pendingHumanTexts = [];
 
-    // Agents currently waiting on their bridge (drives the dashboard typing indicator)
-    this._thinking = new Set();
-
-    // Proactive polling timers
+    // Proactive polling state
     this._pollTimers = [];
+    this._pollGeneration = 0;
     this._stopped = false;
 
     this.onebot.on('group_message', (evt) => {
       this.handleIncomingGroupMessage(evt).catch((err) => {
-        this._logSystem(`处理 QQ 消息异常: ${err.message}`, 'error');
+        this.recordSystemNotice(`处理 QQ 消息异常: ${err.message}`, 'error');
       });
     });
+  }
+
+  get transcript() {
+    return this.transcriptStore.entries;
+  }
+
+  set transcript(list) {
+    this.transcriptStore.replace(list);
   }
 
   startProactivePollers() {
     for (const t of this._pollTimers) clearInterval(t);
     this._pollTimers = [];
+    const gen = ++this._pollGeneration;
+
     for (const agentKey of this.agentKeys) {
       const poll = this.config.agents[agentKey]?.proactive_poll;
       if (!poll?.enabled || !poll.endpoint) continue;
 
       const bridge = this.bridges[agentKey];
-      // Establish baseline once so existing history is not re-sent to QQ
-      bridge.fetchLatestAssistantMessage().then((initial) => {
-        this.lastSeenPolledText[agentKey] = initial;
-      });
+      if (!bridge) continue;
 
-      const intervalMs = Math.max(5000, Number(poll.interval_ms || 20000));
+      if (this.lastSeenPolledText[agentKey] === null) {
+        bridge.fetchLatestAssistantMessage().then((initial) => {
+          if (gen === this._pollGeneration && this.lastSeenPolledText[agentKey] === null) {
+            this.lastSeenPolledText[agentKey] = initial;
+          }
+        });
+      }
+
+      const intervalMs = Math.max(5000, poll.interval_ms || 20000);
       const timer = setInterval(() => {
-        this._pollAgentProactive(agentKey).catch(() => {});
+        this._pollAgentProactive(agentKey).catch((err) => {
+          logger.warn('orchestrator', `主动消息轮询异常 (${agentKey}): ${err.message}`);
+        });
       }, intervalMs);
+      timer.unref();
       this._pollTimers.push(timer);
     }
   }
@@ -156,65 +172,46 @@ export class GroupOrchestrator extends EventEmitter {
     }
     if (latest === this.lastSeenPolledText[agentKey]) return;
 
-    // Ignore if this text matches something we just sent as this agent
     if (this._matchesSelfSent(agentKey, latest)) {
       this.lastSeenPolledText[agentKey] = latest;
       return;
     }
 
     this.lastSeenPolledText[agentKey] = latest;
+    this.botHops = 0;
     const displayName = this.config.agents[agentKey].display_name;
-    this._logSystem(`捕获到 ${displayName} 的主动消息，准备转发到群里`, 'info');
-    await this._publishAgentReply(agentKey, latest, {
+    this.recordSystemNotice(`捕获到 ${displayName} 的主动消息，准备转发到群里`, 'info');
+    const epoch = this.conversationEpoch;
+    const result = await this._deliverAgentReply(agentKey, latest, {
       source: 'proactive_poll',
       allowFollowUp: true,
       isBotToBotTurn: false,
-      epoch: this.conversationEpoch,
+      epoch,
     });
+    if (result.followUpKey) {
+      await this._runAgentTurn(result.followUpKey, {
+        required: false,
+        allowFollowUp: true,
+        isBotToBotTurn: true,
+        epoch,
+      });
+    }
   }
 
   stop() {
     this._stopped = true;
-    if (this._debounceTimer) clearTimeout(this._debounceTimer);
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._flushTranscript();
+    this._pollGeneration += 1;
+    if (this._debounceTimer) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
     }
     for (const t of this._pollTimers) clearInterval(t);
     this._pollTimers = [];
-  }
-
-  _loadTranscript() {
-    if (!this._transcriptPath) return [];
-    try {
-      const data = JSON.parse(fs.readFileSync(this._transcriptPath, 'utf8'));
-      return Array.isArray(data) ? data.slice(-150) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  _scheduleSaveTranscript() {
-    if (!this._transcriptPath) return;
-    if (this._saveTimer) return;
-    this._saveTimer = setTimeout(() => {
-      this._saveTimer = null;
-      this._flushTranscript();
-    }, 600);
-    this._saveTimer.unref?.();
-  }
-
-  _flushTranscript() {
-    if (!this._transcriptPath) return;
-    try {
-      fs.mkdirSync(path.dirname(this._transcriptPath), { recursive: true });
-      fs.writeFileSync(this._transcriptPath, JSON.stringify(this.transcript.slice(-150), null, 2), 'utf8');
-    } catch {}
+    this.transcriptStore.flushSync();
   }
 
   clearTranscript() {
-    this.transcript = [];
-    this._flushTranscript();
+    this.transcriptStore.clear();
     this._emitEvent('state', this.getState());
   }
 
@@ -225,7 +222,7 @@ export class GroupOrchestrator extends EventEmitter {
         display_name: this.config.agents[k].display_name,
         qq: this.config.agents[k].qq,
         openai_base_url: this.config.agents[k].openai_base_url,
-        busy: Boolean(this.bridges[k]?.isBusy || this._thinking.has(k)),
+        busy: Boolean(this.bridges[k]?.isBusy || this._thinkingCounts[k] > 0),
         unread_count: this.unread[k]?.length || 0,
         health: this.bridges[k]?.lastHealth || { ok: false, detail: '未知' },
       };
@@ -244,42 +241,53 @@ export class GroupOrchestrator extends EventEmitter {
         bot_hops: this.botHops,
         conversation_epoch: this.conversationEpoch,
       },
-      transcript: this.transcript.slice(-80),
+      transcript: this.transcriptStore.recent(80),
     };
   }
 
   updateRouting(patch) {
     const r = this.config.routing;
+    const wasPaused = r.paused;
+    const validResponders = new Set(['alternate', ...this.agentKeys]);
+
     if (typeof patch.paused === 'boolean') r.paused = patch.paused;
     if (typeof patch.proactive_bot_to_bot === 'boolean') r.proactive_bot_to_bot = patch.proactive_bot_to_bot;
     if (patch.max_bot_hops != null && Number.isFinite(Number(patch.max_bot_hops))) {
       r.max_bot_hops = Math.max(0, Math.min(20, Math.floor(Number(patch.max_bot_hops))));
     }
-    if (['alternate', 'muse', 'gemini'].includes(patch.default_first_responder)) {
+    if (validResponders.has(patch.default_first_responder)) {
       r.default_first_responder = patch.default_first_responder;
     }
     if (patch.debounce_ms != null && Number.isFinite(Number(patch.debounce_ms))) {
       r.debounce_ms = Math.max(0, Math.min(15000, Math.floor(Number(patch.debounce_ms))));
     }
+
+    if (!wasPaused && r.paused) {
+      this._cancelPendingDispatch();
+      this.conversationEpoch += 1;
+    }
     this._emitEvent('state', this.getState());
   }
 
-  resetConversation() {
-    this.conversationEpoch += 1;
-    this.botHops = 0;
+  _cancelPendingDispatch() {
     if (this._debounceTimer) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
     this._pendingHumanMentions.clear();
-    this._pendingHumanTexts = [];
+  }
+
+  resetConversation() {
+    this.conversationEpoch += 1;
+    this.botHops = 0;
+    this._cancelPendingDispatch();
     for (const k of this.agentKeys) this.unread[k] = [];
-    this._logSystem('已重置互聊轮数与未读队列', 'info');
+    this.recordSystemNotice('已重置互聊轮数与未读队列', 'info');
     this._emitEvent('state', this.getState());
   }
 
   /**
-   * Entry point for simulated owner messages from the local Web Dashboard (works even without NapCat!).
+   * Entry point for simulated owner messages from the local Web Dashboard.
    */
   async handleSimulatedOwnerMessage(text, images = []) {
     const clean = String(text || '').trim();
@@ -287,10 +295,10 @@ export class GroupOrchestrator extends EventEmitter {
     if (!clean && imgList.length === 0) return;
     await this.handleIncomingGroupMessage({
       viaBot: 'simulator',
-      groupId: Number(this.config.qq.group_id),
-      userId: Number(this.config.qq.owner_qq),
+      groupId: this.config.qq.group_id,
+      userId: this.config.qq.owner_qq,
       messageId: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      senderName: this.config.qq.owner_name || '主人',
+      senderName: this.config.qq.owner_name,
       text: clean || '[图片]',
       atTargets: [],
       hasMedia: imgList.length > 0,
@@ -307,15 +315,12 @@ export class GroupOrchestrator extends EventEmitter {
     if (customHint && customHint.trim()) {
       this._pushUnread(agentKey, {
         senderRole: 'owner',
-        senderName: this.config.qq.owner_name || '主人',
+        senderName: this.config.qq.owner_name,
         text: customHint.trim(),
         timestamp: Date.now(),
       });
     } else if (this.unread[agentKey].length === 0) {
-      // Feed last 2 transcript items so the manually nudged agent has context
-      const recent = this.transcript
-        .filter((m) => m.role !== 'system')
-        .slice(-2);
+      const recent = this.transcriptStore.entries.filter((m) => m.role !== 'system').slice(-2);
       for (const item of recent) {
         this._pushUnread(agentKey, {
           senderRole: item.role,
@@ -328,18 +333,20 @@ export class GroupOrchestrator extends EventEmitter {
     if (this.unread[agentKey].length === 0) {
       this._pushUnread(agentKey, {
         senderRole: 'owner',
-        senderName: this.config.qq.owner_name || '主人',
+        senderName: this.config.qq.owner_name,
         text: '（点名让你在群里主动打个招呼或接一下话）',
         timestamp: Date.now(),
       });
     }
+
+    this._cancelPendingDispatch();
     this.botHops = 0;
-    const epoch = this.conversationEpoch;
+    this.conversationEpoch += 1;
     await this._runAgentTurn(agentKey, {
       required: true,
       allowFollowUp: true,
       isBotToBotTurn: false,
-      epoch,
+      epoch: this.conversationEpoch,
     });
   }
 
@@ -361,25 +368,24 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   async handleIncomingGroupMessage(evt) {
-    // 1. Strict group filter
-    if (Number(evt.groupId) !== Number(this.config.qq.group_id)) return;
+    if (Number(evt.groupId) !== this.config.qq.group_id) return;
     const rawImages = Array.isArray(evt.images) ? evt.images : [];
     const text = String(evt.text || '').trim() || (rawImages.length > 0 ? '[图片]' : '');
     if (!text) return;
 
-    // 2. Deduplicate events delivered by BOTH NapCat instances in the same group
     if (this._isDuplicateEvent({ ...evt, text })) return;
 
-    const images = await this._normalizeIncomingImages(rawImages);
     const senderRole = this._identifySenderRole(evt.userId);
+    // Suppress cross-echo of messages our own orchestrator just sent via NapCat
+    if (senderRole !== 'owner' && senderRole !== 'other') {
+      if (this._matchesSelfSent(senderRole, text, evt.messageId)) return;
+    }
+
+    const images = await this._normalizeIncomingImages(rawImages);
     const senderName = this._resolveSenderName(senderRole, evt.senderName);
 
-    // 3. Suppress cross-echo of messages our own orchestrator just sent as Muse / Gemini
+    // Alt QQ account sent a message externally (not via orchestrator)
     if (senderRole !== 'owner' && senderRole !== 'other') {
-      if (this._matchesSelfSent(senderRole, text)) {
-        return;
-      }
-      // If an alt QQ account sent a message externally (not via orchestrator), record and route to the other agent
       this._recordTranscript({
         role: senderRole,
         senderName,
@@ -403,19 +409,17 @@ export class GroupOrchestrator extends EventEmitter {
             allowFollowUp: true,
             isBotToBotTurn: true,
             epoch: this.conversationEpoch,
-          }).catch((err) => this._logSystem(err.message, 'error'));
+          }).catch((err) => this.recordSystemNotice(err.message, 'error'));
         }
       }
       return;
     }
 
-    // 4. Owner slash commands (execute immediately, never forwarded to AIs)
+    // Owner slash commands execute immediately and are never forwarded to agents
     if (senderRole === 'owner' && text.startsWith('/') && images.length === 0) {
-      const handled = await this._handleSlashCommand(text, evt.isSimulated);
-      if (handled) return;
+      if (await this._handleSlashCommand(text, evt.isSimulated)) return;
     }
 
-    // 5. Record human / guest message in transcript & both agents' unread buffers
     this._recordTranscript({
       role: senderRole,
       senderName,
@@ -436,26 +440,24 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     if (this.config.routing.paused) {
-      this._logSystem('当前处于暂停状态，消息已记录到未读缓冲但未触发回复', 'info');
+      this.recordSystemNotice('当前处于暂停状态，消息已记录到未读缓冲但未触发回复', 'info');
       return;
     }
 
-    // 6. Reset anti-loop hop counter & advance epoch when human speaks
     this.botHops = 0;
     this.conversationEpoch += 1;
 
-    const mentioned = this._detectMentions(evt.text, evt.atTargets);
-    for (const k of mentioned) this._pendingHumanMentions.add(k);
-    this._pendingHumanTexts.push(evt.text);
+    for (const k of this._detectMentions(text, evt.atTargets)) {
+      this._pendingHumanMentions.add(k);
+    }
 
-    // 7. Debounce rapid consecutive human messages into one clean dispatch
-    const debounceMs = Math.max(0, Number(this.config.routing.debounce_ms || 0));
+    const debounceMs = this.config.routing.debounce_ms;
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
     if (debounceMs === 0) {
       await this._flushHumanTurn();
     } else {
       this._debounceTimer = setTimeout(() => {
-        this._flushHumanTurn().catch((err) => this._logSystem(err.message, 'error'));
+        this._flushHumanTurn().catch((err) => this.recordSystemNotice(err.message, 'error'));
       }, debounceMs);
     }
   }
@@ -464,13 +466,11 @@ export class GroupOrchestrator extends EventEmitter {
     this._debounceTimer = null;
     const mentions = Array.from(this._pendingHumanMentions);
     this._pendingHumanMentions.clear();
-    this._pendingHumanTexts = [];
 
     if (this.config.routing.paused || this._stopped) return;
     const epoch = this.conversationEpoch;
 
     if (mentions.length === 1) {
-      // Directly addressed one agent -> that agent replies first, then optionally invites the other
       await this._runAgentTurn(mentions[0], {
         required: true,
         allowFollowUp: true,
@@ -480,16 +480,15 @@ export class GroupOrchestrator extends EventEmitter {
       return;
     }
 
+    const ordered = this._pickOrderedAgents();
     if (mentions.length >= 2) {
-      // Addressed BOTH agents -> reply sequentially so the second sees the first's reply
-      const ordered = this._pickOrderedAgents();
       await this._runAgentTurn(ordered[0], {
         required: true,
         allowFollowUp: false,
         isBotToBotTurn: false,
         epoch,
       });
-      if (epoch === this.conversationEpoch && !this.config.routing.paused) {
+      if (ordered[1] && epoch === this.conversationEpoch && !this.config.routing.paused) {
         await this._runAgentTurn(ordered[1], {
           required: true,
           allowFollowUp: true,
@@ -500,131 +499,165 @@ export class GroupOrchestrator extends EventEmitter {
       return;
     }
 
-    // Addressed the whole group without naming either -> pick default first responder,
-    // then let the second agent naturally see both owner's message & first reply and chime in!
-    const ordered = this._pickOrderedAgents();
-    await this._runAgentTurn(ordered[0], {
-      required: true,
-      allowFollowUp: true,
-      isBotToBotTurn: false,
-      epoch,
-    });
+    if (ordered[0]) {
+      await this._runAgentTurn(ordered[0], {
+        required: true,
+        allowFollowUp: true,
+        isBotToBotTurn: false,
+        epoch,
+      });
+    }
   }
 
-  async _runAgentTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch }) {
-    if (this._stopped || this.config.routing.paused) return false;
-    if (epoch !== this.conversationEpoch) return false;
+  async _runAgentTurn(agentKey, opts) {
+    const turnTask = this._turnQueues[agentKey].then(() => this._executeSingleTurn(agentKey, opts));
+    this._turnQueues[agentKey] = turnTask.catch(() => {});
+    const result = await turnTask;
 
-    const maxHops = Number(this.config.routing.max_bot_hops ?? 3);
+    if (result.followUpKey) {
+      await this._runAgentTurn(result.followUpKey, {
+        required: false,
+        allowFollowUp: true,
+        isBotToBotTurn: true,
+        epoch: opts.epoch,
+      });
+    }
+    return result.published;
+  }
+
+  async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch }) {
+    if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
+      return { published: false, followUpKey: null };
+    }
+
+    const maxHops = this.config.routing.max_bot_hops;
     if (isBotToBotTurn && this.botHops >= maxHops) {
-      this._logSystem(
-        `触发防死循环熔断（已连续互聊 ${this.botHops}/${maxHops} 轮），等待主人再次发言`,
-        'warn',
-      );
-      return false;
+      if (maxHops > 0) {
+        this.recordSystemNotice(
+          `触发防死循环熔断（已连续互聊 ${this.botHops}/${maxHops} 轮），等待主人再次发言`,
+          'warn',
+        );
+      }
+      return { published: false, followUpKey: null };
     }
 
     const items = this.unread[agentKey].slice();
-    if (items.length === 0) return false;
-    this.unread[agentKey] = [];
+    if (items.length === 0) return { published: false, followUpKey: null };
+    const lastSeq = items[items.length - 1]._seq;
 
     const agentCfg = this.config.agents[agentKey];
     const bridge = this.bridges[agentKey];
     const prompt = this.buildPrompt(agentKey, items, { required });
     const batchImages = items.flatMap((m) => m.images || []).slice(-4);
 
-    this._thinking.add(agentKey);
+    this._thinkingCounts[agentKey] += 1;
     this._emitEvent('state', this.getState());
+
     let turnResult;
     try {
-      turnResult = await (bridge.sendTurn ? bridge.sendTurn(prompt, batchImages) : bridge.sendPrompt(prompt).then((t) => ({ text: t, images: [] })));
+      turnResult = await bridge.sendTurn(prompt, batchImages);
     } catch (err) {
-      this._thinking.delete(agentKey);
-      // Put unread items back so context isn't lost on transient error
-      this.unread[agentKey] = [...items, ...this.unread[agentKey]].slice(
-        -Number(this.config.routing.max_unread_context || 12),
-      );
-      this._logSystem(`${agentCfg.display_name} 调用失败: ${err.message}`, 'error', { retryAgent: agentKey });
+      this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
+      // Unread items remain intact in chronological order for retry
+      this.recordSystemNotice(`${agentCfg.display_name} 调用失败: ${err.message}`, 'error', { retryAgent: agentKey });
       this._emitEvent('state', this.getState());
-      return false;
+      return { published: false, followUpKey: null };
     }
 
-    this._thinking.delete(agentKey);
+    this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
 
-    // Check if paused or superseded by a newer human message while waiting
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
-      this._logSystem(`${agentCfg.display_name} 回复完成，但期间群聊状态已切换，跳过发送`, 'info');
+      // Preserve unread items so a newer turn still has the unanswered messages
+      this.recordSystemNotice(`${agentCfg.display_name} 回复完成，但期间群聊状态已切换，跳过发送`, 'info');
       this._emitEvent('state', this.getState());
-      return false;
+      return { published: false, followUpKey: null };
     }
 
     const cleaned = cleanAgentReply(turnResult?.text, agentCfg.display_name);
     const replyImages = Array.isArray(turnResult?.images) ? turnResult.images : [];
     if (isPassReply(cleaned) && replyImages.length === 0) {
-      this._logSystem(`${agentCfg.display_name} 看完消息后选择静默 ([PASS])`, 'info');
+      this._consumeUnread(agentKey, lastSeq);
+      this.recordSystemNotice(`${agentCfg.display_name} 看完消息后选择静默 ([PASS])`, 'info');
       this._emitEvent('state', this.getState());
-      return false;
+      return { published: false, followUpKey: null };
     }
 
-    // Update poller baseline so proactive poller won't re-broadcast our own solicited reply
-    if (cleaned) this.lastSeenPolledText[agentKey] = cleaned;
-
-    return this._publishAgentReply(agentKey, cleaned, {
+    return this._deliverAgentReply(agentKey, cleaned, {
       source: 'orchestrator',
       allowFollowUp,
       isBotToBotTurn,
       epoch,
       images: replyImages,
+      consumeUpToSeq: lastSeq,
     });
   }
 
-  async _publishAgentReply(agentKey, replyText, { source, allowFollowUp, isBotToBotTurn, epoch, images = [] }) {
+  async _deliverAgentReply(
+    agentKey,
+    replyText,
+    { source, allowFollowUp, isBotToBotTurn, epoch, images = [], consumeUpToSeq = null },
+  ) {
     const agentCfg = this.config.agents[agentKey];
-    const chunks = splitMessage(replyText, Number(this.config.routing.max_chunk_chars || 800));
-    if (chunks.length === 0 && images.length === 0) return false;
+    const chunks = splitMessage(replyText, this.config.routing.max_chunk_chars);
+    if (chunks.length === 0 && images.length === 0) {
+      if (consumeUpToSeq != null) this._consumeUnread(agentKey, consumeUpToSeq);
+      return { published: false, followUpKey: null };
+    }
 
-    // Record self-sent fingerprints BEFORE calling NapCat so cross-bot echoes are immediately recognized
-    if (replyText) this._recordSelfSent(agentKey, replyText);
-    for (const c of chunks) this._recordSelfSent(agentKey, c);
-    if (images.length > 0) this._recordSelfSent(agentKey, '[图片]');
-
-    // Random human-like pacing delay before sending to QQ
-    const minD = Math.max(0, Number(this.config.routing.send_delay_min_ms ?? 1500));
-    const maxD = Math.max(minD, Number(this.config.routing.send_delay_max_ms ?? 3500));
+    const minD = this.config.routing.send_delay_min_ms;
+    const maxD = Math.max(minD, this.config.routing.send_delay_max_ms);
     const delayMs = maxD > 0 ? Math.floor(minD + Math.random() * (maxD - minD)) : 0;
     if (delayMs > 0) await sleep(delayMs);
 
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
-      return false;
+      return { published: false, followUpKey: null };
     }
 
-    if (isBotToBotTurn) {
-      this.botHops += 1;
+    if (consumeUpToSeq != null) this._consumeUnread(agentKey, consumeUpToSeq);
+    if (replyText) {
+      this.lastSeenPolledText[agentKey] = replyText;
+      this._recordSelfSent(agentKey, replyText);
     }
+    if (isBotToBotTurn) this.botHops += 1;
 
-    // Resolve image files for NapCat base64 sending
     const sendableImages = images
       .map((img) => (img?.id && this.mediaStore ? this.mediaStore.resolveFile(img.id) : null))
       .filter(Boolean);
 
-    // Send to QQ group if NapCat for this bot is connected
     let deliveredToQq = false;
     if (this.onebot.isConnected(agentKey)) {
       const sendList = chunks.length > 0 ? chunks : [''];
       for (let i = 0; i < sendList.length; i += 1) {
+        const chunkText = sendList[i];
         const imgsForChunk = i === sendList.length - 1 ? sendableImages : [];
+
+        // Record exact echo forms right before sending so multi-chunk & text+image echoes match
+        if (chunkText) this._recordSelfSent(agentKey, chunkText);
+        if (imgsForChunk.length > 0) {
+          this._recordSelfSent(agentKey, `${chunkText}${'[图片]'.repeat(imgsForChunk.length)}`);
+        }
+
         try {
-          await this.onebot.sendGroupMessage(agentKey, this.config.qq.group_id, sendList[i], null, imgsForChunk);
+          const res = await this.onebot.sendGroupMessage(
+            agentKey,
+            this.config.qq.group_id,
+            chunkText,
+            null,
+            imgsForChunk,
+          );
+          if (res?.message_id != null) {
+            this._recordSelfSentMessageId(String(res.message_id));
+          }
           deliveredToQq = true;
           if (i < sendList.length - 1) await sleep(1200);
         } catch (err) {
-          this._logSystem(`通过 NapCat(${agentKey}) 发送失败: ${err.message}`, 'error');
+          this.recordSystemNotice(`通过 NapCat(${agentKey}) 发送失败: ${err.message}`, 'error');
         }
       }
     }
 
     const now = Date.now();
-    const displayBody = replyText || (images.length > 0 ? '[图片]' : '');
+    const displayBody = replyText || '[图片]';
     this._recordTranscript({
       role: agentKey,
       senderName: agentCfg.display_name,
@@ -644,54 +677,50 @@ export class GroupOrchestrator extends EventEmitter {
 
     this._emitEvent('state', this.getState());
 
-    // Invite the other agent to optionally chime in
+    let followUpKey = null;
     if (allowFollowUp && this.config.routing.proactive_bot_to_bot && !this.config.routing.paused) {
       const otherKey = this._getOtherAgentKey(agentKey);
-      if (otherKey && this.botHops < Number(this.config.routing.max_bot_hops ?? 3)) {
-        await this._runAgentTurn(otherKey, {
-          required: false,
-          allowFollowUp: true,
-          isBotToBotTurn: true,
-          epoch,
-        });
-      } else if (otherKey) {
-        this._logSystem(
-          `已达本轮最大互聊次数 (${this.botHops}/${this.config.routing.max_bot_hops})，暂不再触发 ${this.config.agents[otherKey].display_name}`,
+      const maxHops = this.config.routing.max_bot_hops;
+      if (otherKey && this.botHops < maxHops) {
+        followUpKey = otherKey;
+      } else if (otherKey && maxHops > 0) {
+        this.recordSystemNotice(
+          `已达本轮最大互聊次数 (${this.botHops}/${maxHops})，暂不再触发 ${this.config.agents[otherKey].display_name}`,
           'warn',
         );
       }
     }
 
-    return true;
+    return { published: true, followUpKey };
   }
 
   /**
-   * Builds a natural-language Chinese message envelope that avoids triggering
-   * Meta Muse's anti-prompt-injection filters while clearly labeling every speaker.
+   * Builds a natural-language Chinese message envelope that labels every speaker clearly.
    */
   buildPrompt(agentKey, items, { required }) {
-    const ownerName = this.config.qq.owner_name || '主人';
+    const ownerName = this.config.qq.owner_name;
     const otherKey = this._getOtherAgentKey(agentKey);
     const otherName = otherKey ? this.config.agents[otherKey].display_name : '另一位AI';
+    const body = items.map((m) => `${m.senderName}：${m.text}`).join('\n');
 
-    const lines = items.map((m) => `${m.senderName}：${m.text}`);
-    const body = lines.join('\n');
+    const footer = required
+      ? `（上面是群里最新对话，请区分发言人不要把 ${otherName} 的观点当成 ${ownerName} 本人的记忆。直接用你平时的自然口吻回复群里即可，不需要加名字前缀。）`
+      : '（上面是群里刚发的新消息，没有强制要求你接话。如果你看到后有想插话、补充或互动吐槽的，直接自然回复即可，不要带名字前缀；如果觉得这句不需要接话，请只回复 [PASS] 即可。）';
 
-    if (required) {
-      return [
-        `【QQ三人小群消息同步（群成员：${ownerName}、你、${otherName}）】`,
-        body,
-        '',
-        `（上面是群里最新对话，请区分发言人不要把 ${otherName} 的观点当成 ${ownerName} 本人的记忆。直接用你平时的自然口吻回复群里即可，不需要加名字前缀。）`,
-      ].join('\n');
+    return [`【QQ三人小群消息同步（群成员：${ownerName}、你、${otherName}）】`, body, '', footer].join('\n');
+  }
+
+  _resolveAgentByQuery(query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return null;
+    for (const key of this.agentKeys) {
+      const cfg = this.config.agents[key];
+      const candidates = [key, cfg.display_name, ...cfg.aliases].map((s) => s.toLowerCase());
+      if (candidates.some((c) => c === q || c.includes(q) || q.includes(c))) {
+        return key;
+      }
     }
-
-    return [
-      `【QQ三人小群消息同步（群成员：${ownerName}、你、${otherName}）】`,
-      body,
-      '',
-      `（上面是群里刚发的新消息，没有强制要求你接话。如果你看到后有想插话、补充或互动吐槽的，直接自然回复即可，不要带名字前缀；如果觉得这句不需要接话，请只回复 [PASS] 即可。）`,
-    ].join('\n');
+    return null;
   }
 
   async _handleSlashCommand(cmdText, isSimulated) {
@@ -702,18 +731,18 @@ export class GroupOrchestrator extends EventEmitter {
 
     if (cmd === '/status') {
       const s = this.getState();
-      const mConn = s.qq.connections.muse?.connected ? '已连' : '未连';
-      const gConn = s.qq.connections.gemini?.connected ? '已连' : '未连';
+      const connSummary = this.agentKeys
+        .map((k) => `${this.config.agents[k].display_name}(${s.qq.connections[k]?.connected ? '已连' : '未连'})`)
+        .join(' / ');
       reply = [
-        `[中枢状态]`,
+        '[中枢状态]',
         `运行状态：${s.routing.paused ? '已暂停' : '运行中'}`,
-        `NapCat：八千代(${mConn}) / Gemini(${gConn})`,
+        `NapCat：${connSummary}`,
         `互聊熔断：${s.runtime.bot_hops} / ${s.routing.max_bot_hops} 轮`,
         `主动互聊：${s.routing.proactive_bot_to_bot ? '开启' : '关闭'}`,
       ].join('\n');
     } else if (cmd === '/pause') {
       this.updateRouting({ paused: true });
-      this.conversationEpoch += 1;
       reply = '[中枢] 已暂停自动回复与互聊，发送 /resume 恢复。';
     } else if (cmd === '/resume') {
       this.updateRouting({ paused: false });
@@ -726,23 +755,28 @@ export class GroupOrchestrator extends EventEmitter {
       this.updateRouting({ max_bot_hops: n });
       reply = `[中枢] 最大连续互聊轮数已设为 ${n}（设为 0 即禁止 AI 互聊）。`;
     } else if (cmd === '/call' && arg) {
-      const target = arg.toLowerCase().includes('gem') ? 'gemini' : arg.toLowerCase().includes('muse') || arg.includes('八千代') ? 'muse' : null;
+      const target = this._resolveAgentByQuery(arg);
       if (target) {
-        this._logSystem(`主人指令点名触发 ${this.config.agents[target].display_name}`, 'info');
-        this.manualTriggerAgent(target).catch((err) => this._logSystem(err.message, 'error'));
+        this.recordSystemNotice(`主人指令点名触发 ${this.config.agents[target].display_name}`, 'info');
+        this.manualTriggerAgent(target).catch((err) => this.recordSystemNotice(err.message, 'error'));
         return true;
       }
-      reply = '[中枢] 用法：/call muse 或 /call gemini';
+      reply = `[中枢] 用法：${this.agentKeys.map((k) => `/call ${k}`).join(' 或 ')}`;
     } else {
       return false;
     }
 
-    this._logSystem(reply, 'info');
+    this.recordSystemNotice(reply, 'info');
     if (!isSimulated) {
-      const senderKey = this.onebot.isConnected('muse') ? 'muse' : this.onebot.isConnected('gemini') ? 'gemini' : null;
+      const senderKey = this.agentKeys.find((k) => this.onebot.isConnected(k));
       if (senderKey) {
         this._recordSelfSent(senderKey, reply);
-        await this.onebot.sendGroupMessage(senderKey, this.config.qq.group_id, reply).catch(() => {});
+        await this.onebot
+          .sendGroupMessage(senderKey, this.config.qq.group_id, reply)
+          .then((res) => {
+            if (res?.message_id != null) this._recordSelfSentMessageId(String(res.message_id));
+          })
+          .catch(() => {});
       }
     }
     return true;
@@ -751,11 +785,8 @@ export class GroupOrchestrator extends EventEmitter {
   _pickOrderedAgents() {
     if (this.agentKeys.length < 2) return [...this.agentKeys];
     const mode = this.config.routing.default_first_responder;
-    if (mode === 'muse' && this.agentKeys.includes('muse')) {
-      return ['muse', ...this.agentKeys.filter((k) => k !== 'muse')];
-    }
-    if (mode === 'gemini' && this.agentKeys.includes('gemini')) {
-      return ['gemini', ...this.agentKeys.filter((k) => k !== 'gemini')];
+    if (mode !== 'alternate' && this.agentKeys.includes(mode)) {
+      return [mode, ...this.agentKeys.filter((k) => k !== mode)];
     }
     const first = this.agentKeys[this.alternateIdx % this.agentKeys.length];
     this.alternateIdx += 1;
@@ -767,20 +798,13 @@ export class GroupOrchestrator extends EventEmitter {
     const lower = String(text || '').toLowerCase();
     for (const key of this.agentKeys) {
       const cfg = this.config.agents[key];
-      if (atTargets.includes('all')) {
+      if (atTargets.includes('all') || (cfg.qq && atTargets.includes(String(cfg.qq)))) {
         hits.add(key);
         continue;
       }
-      if (cfg.qq && atTargets.includes(String(cfg.qq))) {
+      const aliases = [cfg.display_name, ...cfg.aliases];
+      if (aliases.some((alias) => lower.includes(alias.toLowerCase()))) {
         hits.add(key);
-        continue;
-      }
-      const aliases = [cfg.display_name, ...(cfg.aliases || [])].filter(Boolean);
-      for (const alias of aliases) {
-        if (lower.includes(String(alias).toLowerCase())) {
-          hits.add(key);
-          break;
-        }
       }
     }
     return Array.from(hits);
@@ -788,9 +812,9 @@ export class GroupOrchestrator extends EventEmitter {
 
   _identifySenderRole(userId) {
     const uid = Number(userId);
-    if (uid === Number(this.config.qq.owner_qq)) return 'owner';
+    if (uid === this.config.qq.owner_qq) return 'owner';
     for (const k of this.agentKeys) {
-      if (uid === Number(this.config.agents[k].qq)) return k;
+      if (uid === this.config.agents[k].qq) return k;
     }
     return 'other';
   }
@@ -806,11 +830,15 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   _pushUnread(agentKey, item) {
-    const maxLen = Number(this.config.routing.max_unread_context || 12);
-    this.unread[agentKey].push(item);
+    const maxLen = this.config.routing.max_unread_context;
+    this.unread[agentKey].push({ ...item, _seq: ++this._unreadSeq });
     if (this.unread[agentKey].length > maxLen) {
       this.unread[agentKey] = this.unread[agentKey].slice(-maxLen);
     }
+  }
+
+  _consumeUnread(agentKey, upToSeq) {
+    this.unread[agentKey] = this.unread[agentKey].filter((item) => item._seq > upToSeq);
   }
 
   _pushUnreadToOthers(senderKey, item) {
@@ -821,56 +849,73 @@ export class GroupOrchestrator extends EventEmitter {
 
   _isDuplicateEvent(evt) {
     const now = Date.now();
-    // Prune old entries
     for (const [id, ts] of this.seenMessageIds) {
-      if (now - ts > 5 * 60 * 1000) this.seenMessageIds.delete(id);
+      if (now - ts > DEDUP_MSG_ID_TTL_MS) this.seenMessageIds.delete(id);
     }
-    for (const [fp, ts] of this.seenFingerprints) {
-      if (now - ts > 5000) this.seenFingerprints.delete(fp);
+    for (const [fp, buckets] of this.seenFingerprints) {
+      const active = buckets.filter((b) => now - b.ts <= DEDUP_FP_TTL_MS);
+      if (active.length === 0) this.seenFingerprints.delete(fp);
+      else this.seenFingerprints.set(fp, active);
     }
 
     if (evt.messageId && this.seenMessageIds.has(evt.messageId)) {
       return true;
     }
-    const fp = `${evt.userId}:${evt.text.trim()}`;
-    if (this.seenFingerprints.has(fp)) {
-      return true;
+
+    // Cross-bot dedup only applies to non-simulated QQ events arriving via different NapCat bots
+    if (!evt.isSimulated && evt.viaBot) {
+      const fp = `${evt.userId}:${evt.text.trim()}`;
+      const buckets = this.seenFingerprints.get(fp) || [];
+      const crossMatch = buckets.find((b) => !b.viaBots.has(evt.viaBot));
+      if (crossMatch) {
+        crossMatch.viaBots.add(evt.viaBot);
+        if (evt.messageId) this.seenMessageIds.set(evt.messageId, now);
+        return true;
+      }
+      buckets.push({ viaBots: new Set([evt.viaBot]), ts: now });
+      this.seenFingerprints.set(fp, buckets);
     }
 
     if (evt.messageId) this.seenMessageIds.set(evt.messageId, now);
-    this.seenFingerprints.set(fp, now);
     return false;
   }
 
   _recordSelfSent(agentKey, text) {
     const now = Date.now();
-    this.selfSentFingerprints = this.selfSentFingerprints.filter((e) => now - e.ts < 20000);
-    this.selfSentFingerprints.push({
-      agentKey,
-      text: String(text || '').trim(),
-      ts: now,
-    });
+    const norm = String(text || '').trim();
+    if (!norm) return;
+    this.selfSentFingerprints = this.selfSentFingerprints.filter((e) => now - e.ts < SELF_SENT_TTL_MS);
+    this.selfSentFingerprints.push({ agentKey, text: norm, ts: now });
   }
 
-  _matchesSelfSent(agentKey, text) {
+  _recordSelfSentMessageId(messageId) {
     const now = Date.now();
+    for (const [id, ts] of this.selfSentMessageIds) {
+      if (now - ts > SELF_SENT_TTL_MS) this.selfSentMessageIds.delete(id);
+    }
+    this.selfSentMessageIds.set(messageId, now);
+  }
+
+  _matchesSelfSent(agentKey, text, messageId = null) {
+    const now = Date.now();
+    if (messageId && this.selfSentMessageIds.has(messageId)) {
+      const ts = this.selfSentMessageIds.get(messageId);
+      if (now - ts < SELF_SENT_TTL_MS) return true;
+      this.selfSentMessageIds.delete(messageId);
+    }
     const norm = String(text || '').trim();
-    this.selfSentFingerprints = this.selfSentFingerprints.filter((e) => now - e.ts < 20000);
+    this.selfSentFingerprints = this.selfSentFingerprints.filter((e) => now - e.ts < SELF_SENT_TTL_MS);
     return this.selfSentFingerprints.some((e) => e.agentKey === agentKey && e.text === norm);
   }
 
   _recordTranscript(entry) {
-    this.transcript.push(entry);
-    if (this.transcript.length > 150) {
-      this.transcript = this.transcript.slice(-150);
-    }
-    this._scheduleSaveTranscript();
+    this.transcriptStore.append(entry);
     this._emitEvent('message', entry);
   }
 
-  _logSystem(text, level = 'info', extra = {}) {
+  recordSystemNotice(text, level = 'info', extra = {}) {
     logger.log(level === 'error' || level === 'warn' ? level : 'info', 'orchestrator', text);
-    const entry = {
+    this._recordTranscript({
       role: 'system',
       senderName: level === 'error' ? '系统异常' : level === 'warn' ? '调度熔断' : '系统日志',
       level,
@@ -878,8 +923,7 @@ export class GroupOrchestrator extends EventEmitter {
       timestamp: Date.now(),
       source: 'hub',
       ...extra,
-    };
-    this._recordTranscript(entry);
+    });
   }
 
   _emitEvent(type, payload) {

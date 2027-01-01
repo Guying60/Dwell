@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB guard
+const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_CONTROL_BYTES = 125;
+
+function safeTokenEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
 
 /**
  * Minimal, zero-dependency RFC 6455 WebSocket connection wrapper.
@@ -16,52 +23,46 @@ export class SimpleWsConnection extends EventEmitter {
     this._buffer = Buffer.alloc(0);
     this._fragOpcode = null;
     this._fragChunks = [];
+    this._fragBytes = 0;
 
     socket.setNoDelay(true);
     socket.on('data', (chunk) => this._onData(chunk));
-    socket.on('close', () => this._cleanup('close'));
+    socket.on('close', () => this._cleanup());
     socket.on('error', (err) => {
-      this.emit('error', err);
-      this._cleanup('error');
+      this._cleanup();
+      if (this.listenerCount('error') > 0) this.emit('error', err);
     });
   }
 
   feedInitialData(head) {
-    if (head && head.length > 0) {
-      this._onData(head);
-    }
+    if (head && head.length > 0) this._onData(head);
   }
 
   send(data) {
     if (this.readyState !== 'OPEN') return false;
-    const payload = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
-    const opcode = typeof data === 'string' ? 0x1 : 0x2;
-    return this._writeFrame(opcode, payload);
+    const isText = typeof data === 'string';
+    const payload = isText ? Buffer.from(data, 'utf8') : Buffer.from(data);
+    return this._writeFrame(isText ? 0x1 : 0x2, payload);
   }
 
   ping(payload = Buffer.alloc(0)) {
     if (this.readyState !== 'OPEN') return false;
-    return this._writeFrame(0x9, Buffer.from(payload));
+    const buf = Buffer.from(payload).subarray(0, MAX_CONTROL_BYTES);
+    return this._writeFrame(0x9, buf);
   }
 
   close(code = 1000, reason = '') {
     if (this.readyState === 'CLOSED') return;
     this.readyState = 'CLOSING';
-    const reasonBuf = Buffer.from(reason, 'utf8');
+    const reasonBuf = Buffer.from(reason, 'utf8').subarray(0, MAX_CONTROL_BYTES - 2);
     const payload = Buffer.alloc(2 + reasonBuf.length);
     payload.writeUInt16BE(code, 0);
     reasonBuf.copy(payload, 2);
     try {
       this._writeFrame(0x8, payload);
-    } catch {
-      // Ignore write error on closing socket
-    }
-    try {
       this.socket.end();
-    } catch {
-      // Ignore
-    }
-    this._cleanup('close');
+    } catch {}
+    this._cleanup();
   }
 
   _writeFrame(opcode, payload) {
@@ -69,16 +70,16 @@ export class SimpleWsConnection extends EventEmitter {
     const len = payload.length;
     let header;
     if (len < 126) {
-      header = Buffer.alloc(2);
+      header = Buffer.allocUnsafe(2);
       header[0] = 0x80 | opcode;
       header[1] = len;
     } else if (len <= 0xffff) {
-      header = Buffer.alloc(4);
+      header = Buffer.allocUnsafe(4);
       header[0] = 0x80 | opcode;
       header[1] = 126;
       header.writeUInt16BE(len, 2);
     } else {
-      header = Buffer.alloc(10);
+      header = Buffer.allocUnsafe(10);
       header[0] = 0x80 | opcode;
       header[1] = 127;
       header.writeBigUInt64BE(BigInt(len), 2);
@@ -88,9 +89,10 @@ export class SimpleWsConnection extends EventEmitter {
   }
 
   _onData(chunk) {
+    if (this.readyState !== 'OPEN') return;
     this._buffer = this._buffer.length === 0 ? chunk : Buffer.concat([this._buffer, chunk]);
 
-    while (this._buffer.length >= 2) {
+    while (this.readyState === 'OPEN' && this._buffer.length >= 2) {
       const b0 = this._buffer[0];
       const b1 = this._buffer[1];
       const fin = (b0 & 0x80) !== 0;
@@ -114,6 +116,11 @@ export class SimpleWsConnection extends EventEmitter {
         offset += 8;
       }
 
+      const isControl = (opcode & 0x08) !== 0;
+      if (isControl && (!fin || payloadLen > MAX_CONTROL_BYTES)) {
+        this.close(1002, 'Invalid control frame');
+        return;
+      }
       if (payloadLen > MAX_PAYLOAD_BYTES) {
         this.close(1009, 'Message too big');
         return;
@@ -143,57 +150,59 @@ export class SimpleWsConnection extends EventEmitter {
   }
 
   _handleFrame(fin, opcode, payload) {
-    // Control frames
     if (opcode === 0x8) {
-      // Close frame
       this.close(1000);
       return;
     }
     if (opcode === 0x9) {
-      // Ping -> respond with Pong
       this._writeFrame(0xA, payload);
       return;
     }
     if (opcode === 0xA) {
-      // Pong
       this.emit('pong', payload);
       return;
     }
 
-    // Data frames (text=0x1, binary=0x2, continuation=0x0)
     if (opcode === 0x1 || opcode === 0x2) {
       if (fin) {
         this._emitMessage(opcode, payload);
       } else {
         this._fragOpcode = opcode;
         this._fragChunks = [payload];
+        this._fragBytes = payload.length;
       }
       return;
     }
 
     if (opcode === 0x0 && this._fragOpcode !== null) {
+      this._fragBytes += payload.length;
+      if (this._fragBytes > MAX_PAYLOAD_BYTES) {
+        this.close(1009, 'Message too big');
+        return;
+      }
       this._fragChunks.push(payload);
       if (fin) {
-        const full = Buffer.concat(this._fragChunks);
+        const full = Buffer.concat(this._fragChunks, this._fragBytes);
         const op = this._fragOpcode;
         this._fragOpcode = null;
         this._fragChunks = [];
+        this._fragBytes = 0;
         this._emitMessage(op, full);
       }
     }
   }
 
   _emitMessage(opcode, payload) {
-    if (opcode === 0x1) {
-      this.emit('message', payload.toString('utf8'));
-    } else {
-      this.emit('message', payload);
-    }
+    this.emit('message', opcode === 0x1 ? payload.toString('utf8') : payload);
   }
 
   _cleanup() {
     if (this.readyState === 'CLOSED') return;
     this.readyState = 'CLOSED';
+    this._buffer = Buffer.alloc(0);
+    this._fragOpcode = null;
+    this._fragChunks = [];
+    this._fragBytes = 0;
     this.emit('close');
   }
 }
@@ -202,8 +211,9 @@ export class SimpleWsConnection extends EventEmitter {
  * Accepts an HTTP upgrade request and returns a SimpleWsConnection.
  */
 export function acceptWebSocketUpgrade(req, socket, head) {
+  const upgrade = String(req.headers.upgrade || '').toLowerCase();
   const key = req.headers['sec-websocket-key'];
-  if (!key || typeof key !== 'string') {
+  if (upgrade !== 'websocket' || !key || typeof key !== 'string') {
     socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return null;
@@ -214,15 +224,16 @@ export function acceptWebSocketUpgrade(req, socket, head) {
     .update(key.trim() + WS_GUID)
     .digest('base64');
 
-  const headers = [
-    'HTTP/1.1 101 Switching Protocols',
-    'Upgrade: websocket',
-    'Connection: Upgrade',
-    `Sec-WebSocket-Accept: ${accept}`,
-    '\r\n',
-  ].join('\r\n');
+  socket.write(
+    [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+      '\r\n',
+    ].join('\r\n'),
+  );
 
-  socket.write(headers);
   const conn = new SimpleWsConnection(socket, req);
   conn.feedInitialData(head);
   return conn;
@@ -233,18 +244,15 @@ export function acceptWebSocketUpgrade(req, socket, head) {
  */
 export function verifyOneBotToken(req, expectedToken) {
   if (!expectedToken) return true;
-  const auth = req.headers['authorization'];
+  const auth = req.headers.authorization;
   if (typeof auth === 'string') {
-    const token = auth.replace(/^Bearer\s+/i, '').trim();
-    if (token === expectedToken) return true;
+    const token = auth.replace(/^(?:Bearer|Token)\s+/i, '').trim();
+    if (token && safeTokenEqual(token, expectedToken)) return true;
   }
   try {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
-    if (url.searchParams.get('access_token') === expectedToken) {
-      return true;
-    }
-  } catch {
-    // Ignore malformed URL
-  }
+    const queryToken = url.searchParams.get('access_token');
+    if (queryToken && safeTokenEqual(queryToken, expectedToken)) return true;
+  } catch {}
   return false;
 }

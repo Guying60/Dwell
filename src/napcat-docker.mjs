@@ -1,27 +1,46 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { logger } from './logger.mjs';
 
-function hasDockerCli() {
+const execFileAsync = promisify(execFile);
+
+const DOCKER_BOTS = [
+  { key: 'muse', webPort: 6099, envVar: 'MUSE_QQ' },
+  { key: 'gemini', webPort: 6100, envVar: 'GEMINI_QQ' },
+];
+
+async function hasDockerCli() {
   const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
-  return spawnSync(cmd, ['docker'], { stdio: 'ignore', windowsHide: true }).status === 0;
+  try {
+    await execFileAsync(cmd, ['docker'], { windowsHide: true, timeout: 3000 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-function isDockerRunning() {
-  return spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
-    stdio: 'ignore',
-    windowsHide: true,
-    timeout: 4000,
-  }).status === 0;
+async function isDockerRunning() {
+  try {
+    await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+      windowsHide: true,
+      timeout: 4000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function launchDockerDesktop() {
   if (process.platform !== 'win32') return false;
   const exe = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe');
   if (!fs.existsSync(exe)) return false;
-  spawn(exe, [], { detached: true, stdio: 'ignore' }).unref();
+  const child = spawn(exe, [], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
+  child.unref();
   return true;
 }
 
@@ -29,22 +48,20 @@ function readWebuiToken(cfgDir) {
   const file = path.join(cfgDir, 'webui.json');
   try {
     const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (j?.token) return String(j.token);
-  } catch {}
-  return '';
+    return j?.token ? String(j.token) : '';
+  } catch {
+    return '';
+  }
 }
 
 function ensureNapCatConfigs(napcatDir, config) {
   const port = Number(config.server?.port || 18765);
   const accessToken = String(config.qq?.onebot_access_token || '');
-  const bots = [
-    { key: 'muse', qq: config.agents?.muse?.qq, webPort: 6099 },
-    { key: 'gemini', qq: config.agents?.gemini?.qq, webPort: 6100 },
-  ];
-
   const webUrls = {};
-  for (const b of bots) {
-    const cfgDir = path.join(napcatDir, 'data', b.key, 'config');
+
+  for (const bot of DOCKER_BOTS) {
+    const qq = Number(config.agents?.[bot.key]?.qq || 0);
+    const cfgDir = path.join(napcatDir, 'data', bot.key, 'config');
     fs.mkdirSync(cfgDir, { recursive: true });
 
     const onebotCfg = {
@@ -55,9 +72,9 @@ function ensureNapCatConfigs(napcatDir, config) {
         websocketServers: [],
         websocketClients: [
           {
-            name: `qq-agent-hub-${b.key}`,
+            name: `qq-agent-hub-${bot.key}`,
             enable: true,
-            url: `ws://host.docker.internal:${port}/onebot/${b.key}`,
+            url: `ws://host.docker.internal:${port}/onebot/${bot.key}`,
             messagePostFormat: 'array',
             reportSelfMessage: false,
             reconnectInterval: 5000,
@@ -75,8 +92,8 @@ function ensureNapCatConfigs(napcatDir, config) {
 
     const json = JSON.stringify(onebotCfg, null, 2) + '\n';
     fs.writeFileSync(path.join(cfgDir, 'onebot11.json'), json, 'utf8');
-    if (b.qq && Number(b.qq) > 0) {
-      fs.writeFileSync(path.join(cfgDir, `onebot11_${Number(b.qq)}.json`), json, 'utf8');
+    if (qq > 0) {
+      fs.writeFileSync(path.join(cfgDir, `onebot11_${qq}.json`), json, 'utf8');
     }
 
     const webuiPath = path.join(cfgDir, 'webui.json');
@@ -89,8 +106,9 @@ function ensureNapCatConfigs(napcatDir, config) {
         'utf8',
       );
     }
-    webUrls[b.key] = `http://127.0.0.1:${b.webPort}/webui?token=${encodeURIComponent(webToken)}`;
+    webUrls[bot.key] = `http://127.0.0.1:${bot.webPort}/webui?token=${encodeURIComponent(webToken)}`;
   }
+
   return webUrls;
 }
 
@@ -103,12 +121,12 @@ function runDockerCompose(args, napcatDir, env) {
       windowsHide: true,
     });
     let errTail = '';
-    child.stdout?.on('data', (c) => {
+    child.stdout.on('data', (c) => {
       for (const l of c.toString('utf8').split(/\r?\n/)) {
         if (l.trim()) logger.debug('napcat', l.trim());
       }
     });
-    child.stderr?.on('data', (c) => {
+    child.stderr.on('data', (c) => {
       const s = c.toString('utf8');
       errTail = (errTail + s).slice(-500);
       for (const l of s.split(/\r?\n/)) {
@@ -126,34 +144,38 @@ function runDockerCompose(args, napcatDir, env) {
 export class NapCatDockerHelper {
   constructor(napcatDir) {
     this.napcatDir = napcatDir;
-    this.hasDocker = hasDockerCli();
-    this.state = 'idle'; // 'idle' | 'starting' | 'running' | 'error'
+    this.hasDocker = false;
+    this.state = 'idle'; // 'idle' | 'starting' | 'running' | 'stopping' | 'error'
     this.detail = '';
     this.webUrls = this._readExistingWebUrls();
-    if (this.hasDocker) this._detectRunningAsync();
+    this._busy = null;
+    this._probeInitialAsync();
   }
 
-  _detectRunningAsync() {
-    const child = spawn('docker', ['ps', '--filter', 'name=napcat-', '--format', '{{.Names}}'], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    });
-    let out = '';
-    child.stdout?.on('data', (c) => { out += c; });
-    child.on('close', (code) => {
-      if (code === 0 && /napcat-(muse|gemini)/.test(out) && this.state === 'idle') {
+  async _probeInitialAsync() {
+    this.hasDocker = await hasDockerCli();
+    if (!this.hasDocker) return;
+    try {
+      const { stdout } = await execFileAsync(
+        'docker',
+        ['ps', '--filter', 'name=napcat-', '--format', '{{.Names}}'],
+        { windowsHide: true, timeout: 4000 },
+      );
+      if (/napcat-(muse|gemini)/.test(stdout) && this.state === 'idle') {
         this.state = 'running';
         this.detail = 'Docker 双 NapCat 容器运行中';
         this.webUrls = this._readExistingWebUrls();
       }
-    });
+    } catch {}
   }
 
   _readExistingWebUrls() {
     const out = {};
-    for (const [key, webPort] of [['muse', 6099], ['gemini', 6100]]) {
-      const tok = readWebuiToken(path.join(this.napcatDir, 'data', key, 'config'));
-      out[key] = tok ? `http://127.0.0.1:${webPort}/webui?token=${encodeURIComponent(tok)}` : `http://127.0.0.1:${webPort}/webui`;
+    for (const bot of DOCKER_BOTS) {
+      const tok = readWebuiToken(path.join(this.napcatDir, 'data', bot.key, 'config'));
+      out[bot.key] = tok
+        ? `http://127.0.0.1:${bot.webPort}/webui?token=${encodeURIComponent(tok)}`
+        : `http://127.0.0.1:${bot.webPort}/webui`;
     }
     return out;
   }
@@ -167,11 +189,20 @@ export class NapCatDockerHelper {
     };
   }
 
-  async start(config, onUpdate) {
+  start(config, onUpdate) {
+    if (this._busy) return this._busy;
+    this._busy = this._startImpl(config, onUpdate).finally(() => {
+      this._busy = null;
+    });
+    return this._busy;
+  }
+
+  async _startImpl(config, onUpdate) {
+    if (!this.hasDocker) this.hasDocker = await hasDockerCli();
     if (!this.hasDocker) {
       throw new Error('本机未安装 Docker，请直接使用「方式一 · Windows 桌面版」');
     }
-    if (!isDockerRunning()) {
+    if (!(await isDockerRunning())) {
       const started = launchDockerDesktop();
       throw new Error(
         started
@@ -185,10 +216,9 @@ export class NapCatDockerHelper {
     onUpdate?.();
 
     this.webUrls = ensureNapCatConfigs(this.napcatDir, config);
-    const env = {
-      MUSE_QQ: String(config.agents?.muse?.qq || ''),
-      GEMINI_QQ: String(config.agents?.gemini?.qq || ''),
-    };
+    const env = Object.fromEntries(
+      DOCKER_BOTS.map((bot) => [bot.envVar, String(config.agents?.[bot.key]?.qq || '')]),
+    );
 
     try {
       await runDockerCompose(['up', '-d'], this.napcatDir, env);
@@ -206,17 +236,36 @@ export class NapCatDockerHelper {
     }
   }
 
-  async stop(onUpdate) {
-    if (!this.hasDocker || !isDockerRunning()) {
+  stop(onUpdate) {
+    if (this._busy) return this._busy;
+    this._busy = this._stopImpl(onUpdate).finally(() => {
+      this._busy = null;
+    });
+    return this._busy;
+  }
+
+  async _stopImpl(onUpdate) {
+    if (!this.hasDocker || !(await isDockerRunning())) {
       this.state = 'idle';
       this.detail = '';
       onUpdate?.();
       return;
     }
-    await runDockerCompose(['down'], this.napcatDir, {});
-    this.state = 'idle';
-    this.detail = '容器已停止';
-    logger.info('napcat', 'Docker 双 NapCat 容器已停止');
+    this.state = 'stopping';
+    this.detail = '正在停止 Docker 容器…';
     onUpdate?.();
+    try {
+      await runDockerCompose(['down'], this.napcatDir, {});
+      this.state = 'idle';
+      this.detail = '容器已停止';
+      logger.info('napcat', 'Docker 双 NapCat 容器已停止');
+    } catch (err) {
+      this.state = 'error';
+      this.detail = err.message;
+      logger.error('napcat', `Docker 停止 NapCat 失败: ${err.message}`);
+      throw err;
+    } finally {
+      onUpdate?.();
+    }
   }
 }
