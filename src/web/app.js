@@ -1,6 +1,7 @@
 /* Agent Hub · QQ 三人小群中枢 — Web UI（零依赖，原生 ES Module） */
 import { md } from './markdown.js';
 import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
+import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -158,7 +159,7 @@ function preference(key, value) {
   } catch { /* Storage can be disabled for local pages. */ }
 }
 
-const CHAT_LIMIT = 200;
+const CHAT_LIMIT = HISTORY_WINDOW_LIMIT;
 const LOG_LIMIT = 600;
 const S = {
   state: null,
@@ -186,6 +187,16 @@ const S = {
   draftError: false,
   pendingState: null,
   pendingChecks: 0,
+  historyScope: null,
+  historyVersion: null,
+  historyHasMore: false,
+  historyLoading: false,
+  historyGeneration: 0,
+  historyDetached: false,
+  historyEnabled: false,
+  historyFetchingLatest: false,
+  historyLiveBuffer: [],
+  historyHighWater: 0,
   transcript: [],
   incoming: [],
   matches: [],
@@ -273,17 +284,32 @@ function connect() {
     if (evt.type === 'state') {
       S.sse = 'open';
       const reconnected = !S.ready;
+      const historyScope = scopeKey(evt.payload.qq);
+      const changedScope = S.historyScope !== historyScope;
+      const changedVersion = S.historyVersion != null && evt.payload.historyVersion != null && S.historyVersion !== evt.payload.historyVersion;
+      S.historyEnabled = typeof evt.payload.historyHasMore === 'boolean';
       if (!S.ready) {
         S.ready = true;
         S.state = evt.payload;
-        renderTranscript(evt.payload.transcript || []);
+        if (!changedScope && !changedVersion && S.transcript.length && evt.payload.transcript?.length && S.historyEnabled) {
+          const viewingOlder = S.historyDetached || !nearBottom();
+          const merged = mergeReconnect(S.transcript, evt.payload.transcript, { reading: viewingOlder, detached: S.historyDetached });
+          S.historyHighWater = Math.max(S.historyHighWater, evt.payload.transcript.at(-1)?.historySeq || 0);
+          S.historyDetached = merged.detached;
+          if (!viewingOlder) S.historyHasMore = evt.payload.historyHasMore || merged.entries.length > evt.payload.transcript.length;
+          if (viewingOlder) redrawAtAnchor(merged.entries);
+          else renderTranscript(merged.entries);
+        } else resetHistory(evt.payload.transcript || [], evt.payload.historyHasMore);
         if (!S.healthChecked) {
           S.healthChecked = true;
           checkHealth(true);
         }
-      } else if (evt.payload.transcript?.length === 0 && (S.transcript.length || S.incoming.length)) {
-        renderTranscript([]);
+      } else if (changedScope || changedVersion || evt.payload.transcript?.length === 0 && (S.transcript.length || S.incoming.length)) {
+        resetHistory(evt.payload.transcript || [], evt.payload.historyHasMore);
+        if ((changedScope || changedVersion) && !Array.isArray(evt.payload.transcript) && S.historyEnabled) void loadLatestHistory(evt.payload.qq);
       }
+      S.historyScope = historyScope;
+      S.historyVersion = evt.payload.historyVersion ?? null;
       scheduleState(evt.payload);
       void ensureComposerScope(evt.payload.qq, reconnected);
     } else if (evt.type === 'message' && S.ready) {
@@ -307,21 +333,106 @@ function scrollBottom(smooth) {
   });
 }
 
-function renderTranscript(list) {
+function renderTranscript(list, { keepIncoming = false, keepPosition = false } = {}) {
   const fragment = document.createDocumentFragment();
-  S.incoming.length = 0;
+  if (!keepIncoming) S.incoming.length = 0;
   S.transcript = Array.isArray(list) ? list.slice(-CHAT_LIMIT) : [];
   S.last = null;
   S.lastDay = null;
   S.chatCount = 0;
-  S.unseen = 0;
+  if (!keepPosition) S.unseen = 0;
   for (const m of S.transcript) appendEntry(m, false, fragment);
   el.list.replaceChildren(fragment);
-  if (!el.search.hidden) findMessages();
+  if (!el.search.hidden) findMessages(keepPosition);
   el.list.classList.toggle('hide-logs', !S.showLogs);
   updateEmpty();
-  updateJump();
-  if (!S.matches.length) scrollBottom(false);
+  updateJump(keepPosition);
+  updateHistoryButton();
+  if (!keepPosition && !S.matches.length) scrollBottom(false);
+}
+
+function scopeKey(qq) { const s = composerScope(qq); return s ? `${s.ownerQq}:${s.groupId}` : null; }
+
+function resetHistory(entries, hasMore) {
+  ++S.historyGeneration;
+  S.historyLoading = false;
+  S.historyFetchingLatest = false;
+  S.historyLiveBuffer = [];
+  S.historyHighWater = entries.at(-1)?.historySeq || 0;
+  S.historyDetached = false;
+  S.historyHasMore = Boolean(hasMore);
+  renderTranscript(entries);
+}
+
+function updateHistoryButton() {
+  const button = $('#historyMore');
+  button.hidden = !S.historyEnabled || !S.historyHasMore;
+  button.disabled = S.historyLoading || S.sse !== 'open';
+  button.textContent = S.historyLoading ? '正在加载…' : '加载更早记录';
+}
+
+function visibleHistoryAnchor() {
+  const feedTop = el.feed.getBoundingClientRect().top;
+  for (const node of el.list.querySelectorAll('[data-history-seq]')) {
+    const r = node.getBoundingClientRect();
+    if (r.height && r.bottom > feedTop) return { seq: node.dataset.historySeq, offset: r.top - feedTop };
+  }
+  return null;
+}
+
+function redrawAtAnchor(entries) {
+  cancelAnimationFrame(scrollFrame);
+  const anchor = visibleHistoryAnchor();
+  const previousTop = el.feed.scrollTop;
+  renderTranscript(entries, { keepIncoming: true, keepPosition: true });
+  const node = anchor && el.list.querySelector(`[data-history-seq="${CSS.escape(anchor.seq)}"]`);
+  if (node) el.feed.scrollTop += node.getBoundingClientRect().top - el.feed.getBoundingClientRect().top - anchor.offset;
+  else el.feed.scrollTop = previousTop;
+}
+
+async function requestHistory(qq, before = null) {
+  const scope = composerScope(qq);
+  if (!scope) throw new Error('当前群聊未就绪');
+  const query = new URLSearchParams({ ownerQq: String(scope.ownerQq), groupId: String(scope.groupId), limit: String(HISTORY_PAGE_SIZE) });
+  if (before != null) query.set('before', String(before));
+  const res = await fetch(`/api/history?${query}`, { headers: { 'X-Qunxi-Action': 'history' }, cache: 'no-store' });
+  const data = await res.json();
+  if (!res.ok || data.ok !== true || !Array.isArray(data.entries)) throw new Error(data.error || '读取聊天记录失败');
+  return data;
+}
+
+async function loadOlderHistory() {
+  const before = S.transcript[0]?.historySeq;
+  if (!S.historyEnabled || !S.historyHasMore || S.historyLoading || S.sse !== 'open' || !Number.isSafeInteger(before)) return;
+  const generation = S.historyGeneration, scope = S.historyScope;
+  S.historyLoading = true; updateHistoryButton();
+  try {
+    const page = await requestHistory(S.state.qq, before);
+    if (generation !== S.historyGeneration || scope !== S.historyScope) return;
+    const merged = prependHistory(S.transcript, page.entries.filter(e => e.historySeq < before));
+    S.historyHasMore = Boolean(page.hasMore);
+    S.historyDetached ||= merged.detached;
+    redrawAtAnchor(merged.entries);
+  } catch (err) { if (generation === S.historyGeneration) toast(`加载历史失败：${err.message}`, 'err'); }
+  finally { if (generation === S.historyGeneration) { S.historyLoading = false; updateHistoryButton(); } }
+}
+
+async function loadLatestHistory(qq = S.state?.qq) {
+  const generation = ++S.historyGeneration, scope = scopeKey(qq);
+  S.historyLoading = true; S.historyFetchingLatest = true; S.historyLiveBuffer = []; updateHistoryButton();
+  try {
+    const page = await requestHistory(qq);
+    if (generation !== S.historyGeneration || scope !== S.historyScope) return;
+    // Include live messages received after the database page snapshot, without replaying overlaps.
+    const newest = page.entries.at(-1)?.historySeq ?? 0;
+    const later = S.historyLiveBuffer.filter(e => e.historySeq > newest);
+    const joined = mergeHistory(page.entries, later);
+    S.historyHighWater = Math.max(S.historyHighWater, joined.at(-1)?.historySeq || 0);
+    S.historyHasMore = Boolean(page.hasMore) || joined.length > CHAT_LIMIT;
+    S.historyDetached = false;
+    renderTranscript(joined.slice(-CHAT_LIMIT));
+  } catch (err) { if (generation === S.historyGeneration) toast(`读取最新消息失败：${err.message}`, 'err'); }
+  finally { if (generation === S.historyGeneration) { S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; updateHistoryButton(); } }
 }
 
 function deliveryMarkup(m) {
@@ -347,7 +458,7 @@ function deliveryMarkup(m) {
 }
 
 function onDeliveryUpdate(update) {
-  const m = S.transcript.find(e => e.id === update.id) || S.incoming.find(e => e.id === update.id);
+  const m = S.transcript.find(e => e.id === update.id) || S.incoming.find(e => e.id === update.id) || S.historyLiveBuffer.find(e => e.id === update.id);
   if (!m) return;
   m.deliveries = update.deliveries;
   const bubble = el.list.querySelector(`[data-message-id="${CSS.escape(update.id)}"]`);
@@ -369,7 +480,7 @@ function appendEntry(m, live, target = el.list) {
     const lvl = m.level === 'error' || m.level === 'warn' ? m.level : 'info';
     const ic = lvl === 'error' ? 'alert' : lvl === 'warn' ? 'shield' : 'info';
     target.append(
-      h(`<div class="sys ${lvl}${live ? ' anim' : ''}"><div>${icon(ic)}<span>${esc(m.text)}</span><time>${hm(m.timestamp, true)}</time></div></div>`),
+      h(`<div class="sys ${lvl}${live ? ' anim' : ''}"${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''}><div>${icon(ic)}<span>${esc(m.text)}</span><time>${hm(m.timestamp, true)}</time></div></div>`),
     );
     S.last = null;
     return;
@@ -406,7 +517,7 @@ function appendEntry(m, live, target = el.list) {
     : '';
   const showTxt = m.text && !(imgs && m.text.trim() === '[图片]');
   const bubble = h(
-    `<div class="bubble${live && grouped ? ' anim' : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
+    `<div class="bubble${live && grouped ? ' anim' : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
       showTxt ? `<div class="txt">${md(m.text)}</div>` : ''
     }${imgs}${m.deliveries ? `<div class="delivery-status">${deliveryMarkup(m)}</div>` : ''}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
   );
@@ -437,13 +548,37 @@ function retireEntry() {
 
 let messageFrame = 0;
 function onLiveMessage(m) {
-  S.incoming.push(m);
-  if (S.incoming.length > CHAT_LIMIT) S.incoming.shift();
-  if (!messageFrame) messageFrame = requestAnimationFrame(flushMessages);
+  if (S.historyEnabled && Number.isSafeInteger(m.historySeq)) {
+    if (m.historySeq <= S.historyHighWater) return;
+    S.historyHighWater = m.historySeq;
+  }
   if (document.hidden && m.role !== 'system' && m.role !== 'owner') {
     S.hiddenUnread += 1;
     document.title = `(${S.hiddenUnread}) ${m.senderName}：${String(m.text).slice(0, 24)}`;
   }
+  if (S.historyFetchingLatest) {
+    S.historyLiveBuffer.push(m);
+    if (S.historyLiveBuffer.length > CHAT_LIMIT) S.historyLiveBuffer.shift();
+  }
+  if (S.historyDetached) {
+    // Keep the historical window stable; return-to-latest fetches durable recent history.
+    S.unseen += m.role !== 'system' || S.showLogs ? 1 : 0;
+    updateJump(true);
+    return;
+  }
+  S.incoming.push(m);
+  if (S.incoming.length > CHAT_LIMIT) {
+    if (S.historyEnabled) {
+      // A throttled/background renderer must never silently splice a gap into history.
+      S.historyDetached = true;
+      S.unseen += S.incoming.filter(e => e.role !== 'system' || S.showLogs).length;
+      S.incoming = [];
+      updateJump(true);
+      return;
+    }
+    S.incoming.shift();
+  }
+  if (!messageFrame) messageFrame = requestAnimationFrame(flushMessages);
 }
 
 function flushMessages() {
@@ -451,15 +586,26 @@ function flushMessages() {
   if (!S.incoming.length) return;
   const batch = S.incoming;
   S.incoming = [];
-  const follow = !S.matches.length && (nearBottom() || batch.some(m => m.role === 'owner' && m.source === 'simulator'));
+  if (S.historyDetached) {
+    S.unseen += batch.filter(m => m.role !== 'system' || S.showLogs).length;
+    updateJump(true);
+    return;
+  }
+  const follow = !S.matches.length && !S.historyLoading && !S.historyDetached && nearBottom();
   let visible = 0;
   for (const m of batch) {
-    if (S.transcript.length >= CHAT_LIMIT) retireEntry();
+    if (S.historyEnabled && S.transcript.length >= CHAT_LIMIT && !follow) {
+      S.historyDetached = true;
+      if (m.role !== 'system' || S.showLogs) visible++;
+      continue;
+    }
+    if (S.transcript.length >= CHAT_LIMIT) { retireEntry(); S.historyHasMore = S.historyEnabled; }
     S.transcript.push(m);
     appendEntry(m, batch.length <= 4);
     if (m.role !== 'system' || S.showLogs) visible++;
   }
   updateEmpty();
+  updateHistoryButton();
   if (!el.search.hidden) findMessages(true);
   if (follow) {
     S.unseen = 0;
@@ -474,8 +620,8 @@ function updateEmpty() {
   el.empty.hidden = S.chatCount > 0;
 }
 function updateJump(away = false) {
-  el.jump.hidden = !away && !S.unseen;
-  setHTML(el.jump, `${icon('down')}${S.unseen ? S.unseen + ' 条新消息' : '回到底部'}`);
+  el.jump.hidden = !away && !S.unseen && !S.historyDetached;
+  setHTML(el.jump, `${icon('down')}${S.unseen ? S.unseen + ' 条新消息' : S.historyDetached ? '回到最新' : '回到底部'}`);
 }
 
 function toggleSearch(open) {
@@ -577,6 +723,7 @@ function renderState() {
     renderChips();
   }
   renderTyping();
+  updateHistoryButton();
   if (!$('#setupModal').hidden) renderSetupModal();
   if (!$('#avatarModal').hidden) renderAvatarModal();
 }
@@ -2352,9 +2499,9 @@ function bind() {
     toast(`已导出 ${rows.length} 条聊天记录`, 'ok');
   };
   $('#clearChatBtn').onclick = () => {
-    if (!confirm('确定清空当前展示和本地保存的聊天记录吗？')) return;
+    if (!confirm('确定清空当前群聊的历史记录吗？首次迁移时保留的旧版备份不会被删除。')) return;
     post('/api/setup/action', { action: 'clear_chat' })
-      .then(() => { renderTranscript([]); toast('已清空聊天记录', 'ok'); })
+      .then(() => { resetHistory([], false); toast('已清空聊天记录', 'ok'); })
       .catch((err) => toast(`清空失败：${err.message}`, 'err'));
   };
   $('#resetBtn').onclick = () =>
@@ -2446,7 +2593,7 @@ function bind() {
   // A reader looking through older messages keeps their place.
   let pinned = true;
   const keepPinned = () => {
-    if (pinned && !S.matches.length) scrollBottom(false);
+    if (pinned && !S.historyDetached && !S.historyLoading && !S.matches.length) scrollBottom(false);
   };
   new ResizeObserver(keepPinned).observe(el.feed);
   el.list.addEventListener('load', keepPinned, true);
@@ -2454,20 +2601,24 @@ function bind() {
   el.feed.addEventListener(
     'scroll',
     () => {
-      const away = !nearBottom();
+      const away = S.historyDetached || !nearBottom();
       pinned = !away;
       if (pinned) S.unseen = 0;
       if (away === el.jump.hidden) updateJump(away);
+      if (el.feed.scrollTop < 100 && !pinned && !S.matches.length) void loadOlderHistory();
     },
     { passive: true },
   );
   el.jump.onclick = () => {
     if (!el.search.hidden) toggleSearch(false);
     pinned = true;
+    if (S.historyDetached) { void loadLatestHistory(); return; }
+    if (S.historyLoading) { ++S.historyGeneration; S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; updateHistoryButton(); }
     S.unseen = 0;
     updateJump();
     scrollBottom(true);
   };
+  $('#historyMore').onclick = () => loadOlderHistory();
 
   // Global keys
   document.addEventListener('keydown', (e) => {

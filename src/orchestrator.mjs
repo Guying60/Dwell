@@ -98,13 +98,16 @@ function sleep(ms) {
 }
 
 export class GroupOrchestrator extends EventEmitter {
-  constructor({ config, onebot, bridges, transcriptPath = null, mediaStore = null, approvalManager = null }) {
+  constructor({ config, onebot, bridges, transcriptPath = null, mirrorLegacyTranscript = true, mediaStore = null, approvalManager = null }) {
     super();
     this.config = normalizeConfig(config);
     this.onebot = onebot;
     this.bridges = bridges;
     this.mediaStore = mediaStore;
-    this.transcriptStore = new TranscriptStore(transcriptPath);
+    this.transcriptStore = new TranscriptStore(transcriptPath, {
+      getScope: () => ({ ownerQq: this.config.qq.owner_qq, groupId: this.config.qq.group_id }),
+      mirrorLegacy: mirrorLegacyTranscript,
+    });
     this.approvals =
       approvalManager ||
       new ApprovalManager({
@@ -128,8 +131,8 @@ export class GroupOrchestrator extends EventEmitter {
 
     this._unreadSeq = 0;
     // No automatic replay after restart. A persisted in-flight send may already be on the native site.
-    let recovered = false;
-    for (const entry of this.transcriptStore.entries) {
+    for (const entry of this.transcriptStore.pendingEntries()) {
+      let recovered = false;
       for (const delivery of Object.values(entry.deliveries || {})) {
         if (delivery.state === 'queued' || delivery.state === 'sending') {
           delivery.code = 'HUB_RESTARTED';
@@ -138,8 +141,8 @@ export class GroupOrchestrator extends EventEmitter {
           recovered = true;
         }
       }
+      if (recovered) this.transcriptStore.update([entry], { strict: true });
     }
-    if (recovered) this.transcriptStore.flushSync();
     this.botHops = 0;
     this.conversationEpoch = 0;
     this.alternateIdx = 0;
@@ -160,6 +163,7 @@ export class GroupOrchestrator extends EventEmitter {
     this._stopped = false;
 
     this.onebot.on('group_message', (evt) => {
+      if (this._stopped) return;
       this.handleIncomingGroupMessage(evt).catch((err) => {
         this.recordSystemNotice(`处理 QQ 消息异常: ${err.message}`, 'error');
       });
@@ -176,10 +180,12 @@ export class GroupOrchestrator extends EventEmitter {
       });
     });
     this.approvals.on('cleared', (approval) => {
+      if (this._stopped) return;
       this.recordSystemNotice(`授权 #${approval.shortId}（${approval.agentName}）已在浏览器端完成或关闭`, 'info');
       this._emitEvent('state', this.getState());
     });
     this.approvals.on('change', () => {
+      if (this._stopped) return;
       this._emitEvent('state', this.getState());
     });
   }
@@ -338,10 +344,14 @@ export class GroupOrchestrator extends EventEmitter {
   // A model may have finished while its reply is still being sent to QQ. Track the
   // whole queued turn (and approval follow-up), not only the model thinking flag.
   async _withTurnWork(work) {
+    if (this._stopped) return;
     if (this._activeTurnWork++ === 0) this._emitEvent('state', this.getState());
     try { return await work(); }
     finally {
-      if (--this._activeTurnWork === 0 && !this._stopped) this._emitEvent('state', this.getState());
+      if (--this._activeTurnWork === 0) {
+        if (this._stopped) this.transcriptStore.close();
+        else this._emitEvent('state', this.getState());
+      }
     }
   }
 
@@ -365,6 +375,7 @@ export class GroupOrchestrator extends EventEmitter {
     for (const t of this._pollTimers) clearInterval(t);
     this._pollTimers = [];
     this.transcriptStore.flushSync();
+    if (!this._activeTurnWork) this.transcriptStore.close();
   }
 
   clearTranscript() {
@@ -372,7 +383,32 @@ export class GroupOrchestrator extends EventEmitter {
     this._emitEvent('state', this.getState());
   }
 
+  historyScopeChanged(previousScope) {
+    // The HTTP scope change is rejected while turns are active. Persist abandoned old
+    // queued rows as not-sent without modifying any unrelated historical scope.
+    for (const entry of this.transcriptStore.pendingEntries()) {
+      if (entry.historyScope?.ownerQq !== previousScope.ownerQq || entry.historyScope?.groupId !== previousScope.groupId) continue;
+      for (const d of Object.values(entry.deliveries || {})) {
+        if (d.state === 'queued' || d.state === 'sending') {
+          d.state = d.state === 'queued' ? 'not_sent' : 'unknown';
+          d.code = 'ROUTING_CHANGED';
+          d.updatedAt = Date.now();
+        }
+      }
+      this.transcriptStore.update([entry], { strict: true });
+    }
+    this._cancelPendingDispatch();
+    this.conversationEpoch += 1;
+    this.botHops = 0;
+    for (const k of this.agentKeys) this.unread[k] = [];
+    this.seenMessageIds.clear();
+    this.seenFingerprints.clear();
+    this.selfSentMessageIds.clear();
+    this.selfSentFingerprints = [];
+  }
+
   getState() {
+    const history = this.transcriptStore.page();
     const agents = {};
     for (const k of this.agentKeys) {
       agents[k] = {
@@ -401,7 +437,9 @@ export class GroupOrchestrator extends EventEmitter {
         extension_reload_blocker: this.extensionReloadBlocker(),
       },
       approvals: this.approvals.list(),
-      transcript: this.transcriptStore.recent(80),
+      transcript: history.entries,
+      historyHasMore: history.hasMore,
+      historyVersion: history.historyVersion,
     };
   }
 
@@ -534,7 +572,9 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   async handleIncomingGroupMessage(evt) {
-    if (Number(evt.groupId) !== this.config.qq.group_id) return;
+    if (this._stopped) return;
+    const originalOwner = this.config.qq.owner_qq, originalGroup = this.config.qq.group_id;
+    if (Number(evt.groupId) !== originalGroup) return;
     const rawImages = Array.isArray(evt.images) ? evt.images : [];
     const text = String(evt.text || '').trim() || (rawImages.length > 0 ? '[图片]' : '');
     if (!text) return;
@@ -548,6 +588,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     const images = await this._normalizeIncomingImages(rawImages);
+    if (this._stopped || originalGroup !== this.config.qq.group_id || originalOwner !== this.config.qq.owner_qq) return;
     const senderName = this._resolveSenderName(senderRole, evt.senderName);
 
     // Alt QQ account sent a message externally (not via orchestrator)
@@ -707,7 +748,7 @@ export class GroupOrchestrator extends EventEmitter {
 
   _deliveryEntries(agentKey, items) {
     const ids = new Set(items.map(m => m.deliveryId).filter(Boolean));
-    return this.transcriptStore.entries.filter(e => ids.has(e.id) && e.deliveries?.[agentKey]);
+    return [...ids].map(id => this.transcriptStore.findById(id)).filter(e => e?.deliveries?.[agentKey]);
   }
 
   _updateDeliveries(entries, agentKey, patch, { strict = false, requestId = null } = {}) {
@@ -721,16 +762,18 @@ export class GroupOrchestrator extends EventEmitter {
       changed.push(entry);
     }
     if (!changed.length) return;
-    this.transcriptStore.flushSync({ strict });
-    for (const entry of changed) this._emitEvent('delivery', { id: entry.id, deliveries: entry.deliveries });
+    this.transcriptStore.update(changed, { strict });
+    for (const entry of changed) this._emitEvent('delivery', { id: entry.id, historySeq: entry.historySeq, historyScope: entry.historyScope, deliveries: entry.deliveries });
   }
 
   retryOwnerMessage(id, agentKey, attempt) {
     if (!this.agentKeys.includes(agentKey)) throw new Error('未知 Agent');
-    const entry = this.transcriptStore.entries.find(e => e.id === id && e.role === 'owner' && Number(e.senderQq) === this.config.qq.owner_qq && e.groupId === this.config.qq.group_id);
+    const candidate = this.transcriptStore.findById(id);
+    const entry = candidate?.role === 'owner' && Number(candidate.senderQq) === this.config.qq.owner_qq && candidate.groupId === this.config.qq.group_id ? candidate : null;
     const d = entry?.deliveries?.[agentKey];
     if (!d || d.state !== 'not_sent' || d.attempt !== attempt) throw new Error('这条消息没有可安全重试的失败记录，或状态已经改变');
     if (this.config.routing.paused || this.extensionReloadBlocker()) throw new Error('请先恢复调度并等当前任务完成');
+    if (entry.images?.some(img => !img?.id || !this.mediaStore?.resolveFile(img.id))) throw new Error('原消息图片文件已不可用，不能发送不完整的重试');
     const old = { ...d };
     try { this._updateDeliveries([entry], agentKey, { state: 'queued', code: null, reply: null, requestId: null, taskId: null }, { strict: true }); }
     catch (err) { Object.assign(d, old); throw err; }
@@ -1216,6 +1259,7 @@ export class GroupOrchestrator extends EventEmitter {
 
   recordSystemNotice(text, level = 'info', extra = {}) {
     logger.log(level === 'error' || level === 'warn' ? level : 'info', 'orchestrator', text);
+    if (this._stopped) return;
     this._recordTranscript({
       role: 'system',
       senderName: level === 'error' ? '系统异常' : level === 'warn' ? '调度熔断' : '系统日志',

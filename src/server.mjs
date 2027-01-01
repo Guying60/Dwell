@@ -252,7 +252,10 @@ export function createHubServer({
     let compactFrame;
     for (const [res, meta] of sseClients) {
       try {
-        if (meta.compact && state?.transcript?.length) {
+        const scopeKey = state ? String(state.qq.owner_qq) + ':' + String(state.qq.group_id) : null;
+        const newScope = scopeKey !== null && meta.scopeKey !== scopeKey;
+        if (scopeKey !== null) meta.scopeKey = scopeKey;
+        if (meta.compact && state?.transcript?.length && !newScope) {
           compactFrame ??= sseFrame({ type: 'state', payload: { ...state, transcript: undefined } });
           res.write(compactFrame);
         } else {
@@ -464,7 +467,8 @@ export function createHubServer({
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
-      res.write(sseFrame({ type: 'state', payload: buildState() }));
+      const initial = buildState();
+      res.write(sseFrame({ type: 'state', payload: initial }));
       const keepAlive = setInterval(() => {
         try {
           res.write(': ping\n\n');
@@ -473,7 +477,8 @@ export function createHubServer({
         }
       }, 20000);
       keepAlive.unref();
-      sseClients.set(res, { compact: url.searchParams.get('compact') === '1', keepAlive });
+      sseClients.set(res, { compact: url.searchParams.get('compact') === '1', keepAlive,
+        scopeKey: String(initial.qq.owner_qq) + ':' + String(initial.qq.group_id) });
       req.on('close', () => removeSseClient(res));
       return;
     }
@@ -528,6 +533,21 @@ export function createHubServer({
         clickedLabel: result.clickedLabel,
         approvals: orchestrator.approvals.list(),
       });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/history') {
+      if (!isLocalReadRequest(req, 'history')) throw new HttpError(403, '仅允许本机同源控制台读取群聊历史');
+      const owner = url.searchParams.get('ownerQq'), group = url.searchParams.get('groupId');
+      if (!/^\d+$/.test(owner || '') || !/^\d+$/.test(group || '')) throw new HttpError(400, '缺少历史记录归属');
+      validateSimulationScope({ ownerQq: Number(owner), groupId: Number(group) }, cfg);
+      const rawBefore = url.searchParams.get('before'), rawLimit = url.searchParams.get('limit');
+      const before = rawBefore === null ? null : Number(rawBefore);
+      const limit = rawLimit === null ? 80 : Number(rawLimit);
+      if ((before !== null && (!Number.isSafeInteger(before) || before < 1)) ||
+          !Number.isSafeInteger(limit) || limit < 1) throw new HttpError(400, '无效历史分页参数');
+      const page = orchestrator.transcriptStore.page({ before, limit: Math.min(100, limit) });
+      sendJson(res, 200, { ok: true, ...page });
       return;
     }
 
@@ -684,7 +704,9 @@ export function createHubServer({
         await setAutoStartEnabled(body.autostart, rootDir);
         assertScopeIdle();
       }
+      const previousOwner = cfg.qq.owner_qq, previousGroup = cfg.qq.group_id;
       store.applyPatch(body);
+      if (cfg.qq.owner_qq !== previousOwner || cfg.qq.group_id !== previousGroup) orchestrator.historyScopeChanged({ ownerQq: previousOwner, groupId: previousGroup });
       store.save();
       bridgeManager?.refreshConfig(cfg);
       orchestrator.startProactivePollers();

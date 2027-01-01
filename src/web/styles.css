@@ -389,6 +389,9 @@ button:disabled { cursor: default; }
 .feed-wrap { position: relative; min-height: 0; flex: 1; }
 .feed { height: 100%; overflow-y: auto; overscroll-behavior: contain; }
 .feed-inner { max-width: 904px; min-height: 100%; margin: auto; padding: 22px 32px 26px; display: flex; flex-direction: column; }
+.history-more { align-self: center; border: 0; background: transparent; padding: 7px 12px; color: var(--text-3); font-size: 12px; cursor: pointer; }
+.history-more:hover { color: var(--text); }
+.history-more[hidden] { display: none; }
 .list.hide-logs .sys, .list.hide-logs:not(:has(.mg)) .day { display: none; }
 .day { display: flex; align-items: center; gap: 18px; margin: 14px 0 6px; font-size: 12px; color: var(--text-3); }
 .day:first-child { margin-top: 0; }

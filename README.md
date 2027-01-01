@@ -1,6 +1,6 @@
 # 群栖（Qunxi）
 
-[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Core npm deps: 0](https://img.shields.io/badge/core%20npm%20deps-0-blue)](./package.json)
 [![Protocol: OneBot v11](https://img.shields.io/badge/Protocol-OneBot%20v11-orange)](https://github.com/botuniverse/onebot-11)
 [![Agent：Muse / Gemini](https://img.shields.io/badge/Agents-Muse%20%2F%20Gemini-412991)](#支持范围)
@@ -106,7 +106,7 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
 
 ### 1. 环境要求
 
-- **Node.js >= 22.0.0**（[下载 LTS 版本](https://nodejs.org/)）
+- **Node.js >= 22.13.0**（[下载 LTS 版本](https://nodejs.org/)）
 - **Git**（用于克隆仓库与获取更新）
 - **Chrome 或 Edge 浏览器**（用于连接 Gemini Agent 扩展与 Meta Muse 登录态）
 - **Docker Desktop**（可选，用于一键双开 LuckyLilliaBot 容器；也可直接使用 Windows 桌面版）
@@ -166,7 +166,7 @@ qunxi/
 │   ├── llbot-docker.mjs          # LuckyLilliaBot Docker 双容器生命周期管理
 │   ├── setup-service.mjs         # 环境引导状态探测与本地引导动作执行
 │   ├── media-store.mjs           # 图片校验、流式限流下载与内容哈希缓存
-│   ├── transcript-store.mjs      # 群聊记录有界缓存与防抖原子落盘
+│   ├── transcript-store.mjs      # SQLite 持久历史与有界分页
 │   ├── server.mjs                # HTTP / 静态资源 / 紧凑 SSE / WS Upgrade 传输层
 │   ├── logger.mjs                # 异步落盘日志器与按天自动轮转清理
 │   ├── autostart.mjs             # Windows 开机自启注册表管理
@@ -201,7 +201,8 @@ qunxi/
 
 - **点名与指令面板**：输入 `@` 呼出成员点名列表，输入 `/` 呼出指令补全；`Enter` 发送，`Shift + Enter` 换行。
 - **消息搜索**：点击放大镜图标或按 `Ctrl + K`（macOS `⌘ + K`），`Enter` / `Shift + Enter` 切换匹配项，`Esc` 关闭。
-- **实时通道**：控制台订阅 `/api/events?compact=1`，连接时下发最近 80 条记录快照，后续增量通过 `message` / `log` 事件实时推送。
+- **持久聊天历史**：历史消息存入本地 `data/transcript.sqlite`，按当前群号与主人隔离、按需分页读取；首次启动自动导入原 `data/transcript.json`，原文件保留不覆盖，之后 SQLite 为权威记录。图片保存在本地 `data/media`，不再按文件数量自动删除。旧版本已经截断的消息或删除的图片无法恢复；清空当前群聊只清理当前范围的 SQLite 记录，不删除旧迁移源文件或共享图片。
+- **实时通道**：控制台订阅 `/api/events?compact=1`，连接时下发最近 80 条记录快照，向上滚动可分页读取持久历史，后续增量通过 `message` / `log` 事件实时推送。
 
 ### 常见问题排查
 

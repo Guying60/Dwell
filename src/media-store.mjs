@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { logger } from './logger.mjs';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_STORED_FILES = 200;
+const MAX_CACHED_METADATA = 200;
 const VALID_MEDIA_ID = /^[a-zA-Z0-9_-]+\.(png|jpg|gif|webp)$/;
 
 const MIME_TO_EXT = {
@@ -54,34 +53,6 @@ export class MediaStore {
     this._meta = new Map();
   }
 
-  _prune() {
-    let entries;
-    try {
-      entries = fs.readdirSync(this.dir);
-    } catch (err) {
-      logger.warn('media', `扫描媒体目录失败: ${err.message}`);
-      return;
-    }
-
-    const files = [];
-    for (const name of entries) {
-      const full = path.join(this.dir, name);
-      try {
-        files.push({ name, full, mtime: fs.statSync(full).mtimeMs });
-      } catch {}
-    }
-    files.sort((a, b) => a.mtime - b.mtime);
-
-    for (const old of files.slice(0, Math.max(0, files.length - MAX_STORED_FILES))) {
-      try {
-        fs.unlinkSync(old.full);
-        this._meta.delete(old.name);
-      } catch (err) {
-        logger.warn('media', `清理过期媒体失败 (${old.name}): ${err.message}`);
-      }
-    }
-  }
-
   saveBuffer(buf, origName = 'image') {
     if (!Buffer.isBuffer(buf) || buf.length === 0) throw new Error('图片内容为空');
     if (buf.length > MAX_IMAGE_BYTES) throw new Error('图片超过 10MB 限制');
@@ -99,7 +70,7 @@ export class MediaStore {
       try { fs.utimesSync(filePath, now, now); } catch {}
     } else {
       fs.writeFileSync(filePath, buf);
-      this._prune();
+      // Media is content-addressed durable history, not an evictable cache.
     }
 
     const base = path
@@ -114,7 +85,9 @@ export class MediaStore {
       filename: `${base}${ext}`,
       size: buf.length,
     };
+    this._meta.delete(id);
     this._meta.set(id, item);
+    while (this._meta.size > MAX_CACHED_METADATA) this._meta.delete(this._meta.keys().next().value);
     return item;
   }
 

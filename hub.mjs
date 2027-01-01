@@ -43,6 +43,7 @@ const orchestrator = new GroupOrchestrator({
   bridges,
   mediaStore,
   transcriptPath: path.join(__dirname, 'data', 'transcript.json'),
+  mirrorLegacyTranscript: false,
 });
 const bridgeManager = new BridgeManager({ rootDir: __dirname, config, bridges });
 const server = createHubServer({

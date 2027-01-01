@@ -74,9 +74,10 @@ test('per-target retry is explicit, exact and idempotent; leaves other agent que
   assert.throws(() => f.orch.retryOwnerMessage(m.id, 'muse', firstAttempt));
   while (!release) await new Promise(r => setImmediate(r));
   release(); await idle(f.orch);
-  assert.equal(m.deliveries.muse.state, 'delivered');
-  assert.equal(m.deliveries.muse.reply, 'completed');
-  assert.equal(m.deliveries.muse.attempt, firstAttempt + 1);
+  const completed = f.orch.transcriptStore.findById(m.id);
+  assert.equal(completed.deliveries.muse.state, 'delivered');
+  assert.equal(completed.deliveries.muse.reply, 'completed');
+  assert.equal(completed.deliveries.muse.attempt, firstAttempt + 1);
   assert.equal(f.calls.length, 2);
   assert.notEqual(f.calls[0].requestId, f.calls[1].requestId);
   assert.equal(f.calls[0].prompt, f.calls[1].prompt);

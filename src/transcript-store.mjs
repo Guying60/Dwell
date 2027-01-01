@@ -1,81 +1,196 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { writeJsonAtomicSync } from './config-store.mjs';
 import { logger } from './logger.mjs';
 
-const MAX_STORED = 150;
-const SAVE_DEBOUNCE_MS = 600;
+const RECENT_LIMIT = 150;
+const PAGE_LIMIT = 100;
+const validNum = n => Number.isSafeInteger(n) && n >= 0;
+const legacyNum = n => validNum(n) ? n : typeof n === 'string' && /^\d+$/.test(n) && validNum(Number(n)) ? Number(n) : null;
+const pending = entry => Object.values(entry.deliveries || {}).some(d => d?.state === 'queued' || d?.state === 'sending') ? 1 : 0;
 
-/**
- * Owns bounded in-memory chat transcript and debounced atomic persistence.
- */
+/** Durable, scope-isolated history. SQLite owns all history; reads are bounded. */
 export class TranscriptStore {
-  constructor(filePath = null) {
+  constructor(filePath = null, { getScope = () => ({ ownerQq: 0, groupId: 0 }), mirrorLegacy = true } = {}) {
     this._filePath = filePath;
-    this._saveTimer = null;
-    this._entries = this._load();
+    this._getScope = getScope;
+    this._mirrorLegacy = mirrorLegacy;
+    this._closed = false;
+    const sqlitePath = filePath ? path.join(path.dirname(filePath), path.basename(filePath, path.extname(filePath)) + '.sqlite') : ':memory:';
+    if (filePath) fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    this.db = new DatabaseSync(sqlitePath);
+    try {
+      this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = FULL;
+        CREATE TABLE IF NOT EXISTS history (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner INTEGER NOT NULL, group_id INTEGER NOT NULL,
+          delivery_id TEXT, pending INTEGER NOT NULL DEFAULT 0,
+          entry TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS history_scope ON history(owner, group_id, seq);
+        CREATE INDEX IF NOT EXISTS history_delivery ON history(owner, group_id, delivery_id) WHERE delivery_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS history_pending ON history(pending, seq) WHERE pending = 1;
+        CREATE TABLE IF NOT EXISTS history_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS history_versions (
+          owner INTEGER NOT NULL, group_id INTEGER NOT NULL, version INTEGER NOT NULL,
+          PRIMARY KEY(owner, group_id)
+        );
+      `);
+      this._insert = this.db.prepare('INSERT INTO history(owner, group_id, delivery_id, pending, entry) VALUES (?, ?, ?, ?, ?)');
+      this._update = this.db.prepare('UPDATE history SET entry = ?, pending = ? WHERE seq = ?');
+      this._latest = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? ORDER BY seq DESC LIMIT ?');
+      this._before = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?');
+      this._find = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND delivery_id = ?');
+      this._pending = this.db.prepare('SELECT seq, entry FROM history WHERE pending = 1 AND seq > ? ORDER BY seq ASC LIMIT 100');
+      this._version = this.db.prepare('SELECT version FROM history_versions WHERE owner = ? AND group_id = ?');
+      this._migrate();
+    } catch (err) { this.db.close(); this._closed = true; throw err; }
   }
 
-  get entries() {
-    return this._entries;
+  _scope() {
+    const scope = this._getScope();
+    if (!scope || !validNum(scope.ownerQq) || !validNum(scope.groupId)) throw new Error('Invalid transcript scope');
+    return scope;
   }
 
-  replace(list) {
-    this._entries = Array.isArray(list) ? list.slice(-MAX_STORED) : [];
+  _tx(work) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const out = work(); this.db.exec('COMMIT'); return out; }
+    catch (err) { this.db.exec('ROLLBACK'); throw err; }
   }
 
-  recent(limit = 80) {
-    return this._entries.slice(-limit);
+  _legacyScope(entry, knownGroups, knownOwners) {
+    const current = this._scope();
+    if (validNum(entry.historyScope?.ownerQq) && validNum(entry.historyScope?.groupId)) return entry.historyScope;
+    const singleGroup = [...knownGroups].every(g => g === current.groupId);
+    const singleOwner = [...knownOwners].every(q => q === current.ownerQq);
+    // Unscoped legacy rows belong to the current single group only when explicit historical
+    // evidence doesn't conflict. Ambiguous legacy rows are retained in an isolated scope.
+    const groupId = legacyNum(entry.groupId) ?? (singleGroup ? current.groupId : -1);
+    const ownerQq = legacyNum(entry.ownerQq)
+      ?? (entry.role === 'owner' ? legacyNum(entry.senderQq) : null)
+      ?? (groupId === current.groupId && singleOwner ? current.ownerQq : -1);
+    return { ownerQq, groupId };
   }
 
-  append(entry) {
-    this._entries.push(entry);
-    if (this._entries.length > MAX_STORED) {
-      this._entries = this._entries.slice(-MAX_STORED);
-    }
-    this._scheduleSave();
+  _migrate() {
+    this._tx(() => {
+      if (this.db.prepare("SELECT value FROM history_meta WHERE name = 'legacy_migrated'").get()) return;
+      if (this._filePath && fs.existsSync(this._filePath)) {
+        const rows = JSON.parse(fs.readFileSync(this._filePath, 'utf8').replace(/^\ufeff/, ''));
+        if (!Array.isArray(rows) || rows.some(e => !e || typeof e !== 'object' || Array.isArray(e))) {
+          throw new Error('Invalid legacy transcript; original file preserved');
+        }
+        const knownGroups = new Set(rows.map(e => legacyNum(e.historyScope?.groupId) ?? legacyNum(e.groupId)).filter(n => n !== null));
+        const knownOwners = new Set(rows.map(e => legacyNum(e.historyScope?.ownerQq) ?? legacyNum(e.ownerQq) ?? (e.role === 'owner' ? legacyNum(e.senderQq) : null)).filter(n => n !== null));
+        for (const entry of rows) this._append(entry, this._legacyScope(entry, knownGroups, knownOwners));
+      }
+      this.db.prepare("INSERT INTO history_meta(name, value) VALUES ('legacy_migrated', '1')").run();
+    });
+  }
+
+  _append(entry, scope) {
+    entry.historyScope = { ownerQq: scope.ownerQq, groupId: scope.groupId };
+    delete entry.historySeq;
+    const out = this._insert.run(scope.ownerQq, scope.groupId, entry.id || null, pending(entry), JSON.stringify(entry));
+    entry.historySeq = Number(out.lastInsertRowid);
     return entry;
   }
 
-  clear() {
-    this._entries = [];
-    this.flushSync();
+  _decode(row) {
+    return { ...JSON.parse(row.entry), historySeq: row.seq };
   }
 
-  _load() {
-    if (!this._filePath || !fs.existsSync(this._filePath)) return [];
-    try {
-      const data = JSON.parse(fs.readFileSync(this._filePath, 'utf8'));
-      return Array.isArray(data) ? data.slice(-MAX_STORED) : [];
-    } catch (err) {
-      logger.warn('transcript', `读取历史聊天记录失败，将以空记录启动: ${err.message}`);
-      return [];
+  get entries() { return this.recent(RECENT_LIMIT); }
+
+  get historyVersion() {
+    const { ownerQq, groupId } = this._scope();
+    return this._version.get(ownerQq, groupId)?.version ?? 0;
+  }
+
+  _read(limit, before = null) {
+    const { ownerQq, groupId } = this._scope();
+    const rows = before == null ? this._latest.all(ownerQq, groupId, limit + 1)
+      : this._before.all(ownerQq, groupId, before, limit + 1);
+    const entries = rows.slice(0, limit).reverse().map(row => this._decode(row));
+    return { entries, hasMore: rows.length > limit, before: entries[0]?.historySeq ?? null, historyVersion: this.historyVersion };
+  }
+
+  recent(limit = 80) { return this._read(Math.max(1, Math.min(RECENT_LIMIT, Number(limit) || 80))).entries; }
+
+  page({ before = null, limit = 80 } = {}) {
+    return this._read(Math.max(1, Math.min(PAGE_LIMIT, Number(limit) || 80)), before);
+  }
+
+  append(entry) {
+    if (this._closed) throw new Error('Transcript is closed');
+    return this._append(entry, this._scope());
+  }
+
+  findById(id) {
+    const { ownerQq, groupId } = this._scope();
+    const row = this._find.get(ownerQq, groupId, id);
+    return row ? this._decode(row) : undefined;
+  }
+
+  *pendingEntries() {
+    let after = 0;
+    for (;;) {
+      const rows = this._pending.all(after);
+      if (!rows.length) return;
+      for (const row of rows) { after = row.seq; yield this._decode(row); }
     }
   }
 
-  _scheduleSave() {
-    if (!this._filePath || this._saveTimer) return;
-    this._saveTimer = setTimeout(() => {
-      this._saveTimer = null;
-      this.flushSync();
-    }, SAVE_DEBOUNCE_MS);
-    this._saveTimer.unref();
-  }
-
-  // A delivery transition must reach disk before a potentially irreversible send.
-  // Use one atomic writer so an earlier deferred snapshot cannot overwrite a receipt.
-  flushSync({ strict = false } = {}) {
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
-    if (!this._filePath) return;
+  update(entries, { strict = false } = {}) {
+    if (!entries.length) return;
     try {
-      fs.mkdirSync(path.dirname(this._filePath), { recursive: true });
-      writeJsonAtomicSync(this._filePath, this._entries.slice(-MAX_STORED));
+      this._tx(() => {
+        for (const entry of entries) {
+          if (!validNum(entry.historySeq) || entry.historySeq < 1) throw new Error('Invalid history sequence');
+          this._update.run(JSON.stringify(entry), pending(entry), entry.historySeq);
+        }
+      });
+      this.flushSync({ strict });
     } catch (err) {
-      logger.warn('transcript', `同步保存聊天记录失败: ${err.message}`);
+      logger.warn('transcript', '更新历史送达记录失败: ' + err.message);
       if (strict) throw err;
     }
+  }
+
+  clear() {
+    const { ownerQq, groupId } = this._scope();
+    this._tx(() => {
+      this.db.prepare('DELETE FROM history WHERE owner = ? AND group_id = ?').run(ownerQq, groupId);
+      this.db.prepare('INSERT INTO history_versions(owner, group_id, version) VALUES (?, ?, 1) ON CONFLICT(owner, group_id) DO UPDATE SET version = version + 1').run(ownerQq, groupId);
+    });
+    this.flushSync({ strict: true });
+  }
+
+  replace(list) {
+    this.clear();
+    if (Array.isArray(list)) this._tx(() => { for (const entry of list) this._append(entry, this._scope()); });
+    this.flushSync({ strict: true });
+  }
+
+  // Legacy mirror supports existing standalone callers and tests. Production leaves the migrated
+  // transcript.json intact; synchronous SQLite commits already make the transcript durable.
+  flushSync({ strict = false } = {}) {
+    if (this._closed || !this._filePath || !this._mirrorLegacy) return;
+    try { writeJsonAtomicSync(this._filePath, this.entries); }
+    catch (err) {
+      logger.warn('transcript', '同步保存兼容历史记录失败: ' + err.message);
+      if (strict) throw err;
+    }
+  }
+
+  close() {
+    if (this._closed) return;
+    this.flushSync();
+    this._closed = true;
+    this.db.close();
   }
 }
