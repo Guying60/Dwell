@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.6';
+  const CONTENT_VERSION = '1.0.7';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -693,18 +693,18 @@
     try{const url=new URL(src);return url.protocol==='blob:'&&url.origin==='https://muse.ai'&&src.startsWith('blob:https://muse.ai/')&&src.length>'blob:https://muse.ai/'.length&&!url.hash&&!url.search;}catch{return false;}
   }
   function inspectMuseMedia(elements,{allowUndecodedLocal=false}={}) {
-    const images=new Set(),cardImages=new Set(),generatedCards=new Set();
+    const images=new Set(),cardImages=new Set(),generatedCards=new Set(),missingCardRoots=new Map();
     let placeholders=0,cardMissingSource=0,cardInViewport=0,cardZeroLayout=0;
     for(const root of elements){
       const cards=Array.from(root.querySelectorAll(MUSE_IMAGE_CARD));
       for(const card of cards){
-        if(generatedCards.has(card))continue;generatedCards.add(card);
+        if(generatedCards.has(card)){if(missingCardRoots.has(card)&&missingCardRoots.get(card)!==root)missingCardRoots.set(card,null);continue;}generatedCards.add(card);
         const rect=card.getBoundingClientRect?.();
         if(!rect||!Number.isFinite(rect.width)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0)cardZeroLayout++;
         else if(Number.isFinite(rect.top)&&Number.isFinite(rect.bottom)&&Number.isFinite(rect.left)&&Number.isFinite(rect.right)&&rect.bottom>0&&rect.right>0&&rect.top<(window.innerHeight||document.documentElement?.clientHeight||0)&&rect.left<(window.innerWidth||document.documentElement?.clientWidth||0))cardInViewport++;
         const imgs=Array.from(card.querySelectorAll('img')).filter(img=>!img.hidden&&img.getAttribute('aria-hidden')!=='true');
         if(!imgs.length)placeholders++;
-        if(!imgs.length||imgs.some(img=>!museImageSource(img)))cardMissingSource++;
+        if(!imgs.length||imgs.some(img=>!museImageSource(img))){cardMissingSource++;missingCardRoots.set(card,root);}
         for(const img of imgs){images.add(img);cardImages.add(img);}
       }
       for(const img of root.querySelectorAll('img')){
@@ -714,19 +714,60 @@
       }
     }
     const list=[...images],readableImages=new Set();let missingSource=placeholders,decodePending=0,localSourceReady=0;
+    let cardSourceBlob=0,cardSourceData=0,cardSourceSameOriginHttps=0,cardSourceOther=0;
     for(const img of list){
       const src=museImageSource(img),decoded=museImageReady(img);
       if(!src)missingSource++;else if(!decoded)decodePending++;
+      if(cardImages.has(img)&&src){
+        if(museCardLocalSource(src)&&src.startsWith('blob:'))cardSourceBlob++;
+        else if(museCardLocalSource(src)&&src.startsWith('data:'))cardSourceData++;
+        else {
+          let sameOriginHttps=false;
+          try{const u=new URL(src,location.href);sameOriginHttps=u.protocol==='https:'&&u.origin==='https://muse.ai'&&!u.username&&!u.password;}catch{}
+          if(sameOriginHttps)cardSourceSameOriginHttps++;else cardSourceOther++;
+        }
+      }
       const localCard=allowUndecodedLocal&&cardImages.has(img)&&museCardLocalSource(src);
       if(localCard)localSourceReady++;
       if(decoded||localCard)readableImages.add(img);
     }
-    return {images:list,readableImages,candidates:list.length+placeholders,pendingImages:list.length-readableImages.size+placeholders,ready:readableImages.size,missingSource,decodePending,localSourceReady,generatedCards:generatedCards.size,cardPlaceholders:placeholders,cardMissingSource,cardImageNodes:cardImages.size,cardInViewport,cardZeroLayout,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img),readableImages.has(img)])])};
+    return {images:list,readableImages,missingCardOwners:new Set([...missingCardRoots.values()].filter(Boolean)),candidates:list.length+placeholders,pendingImages:list.length-readableImages.size+placeholders,ready:readableImages.size,missingSource,decodePending,localSourceReady,generatedCards:generatedCards.size,cardPlaceholders:placeholders,cardMissingSource,cardImageNodes:cardImages.size,cardInViewport,cardZeroLayout,cardSourceBlob,cardSourceData,cardSourceSameOriginHttps,cardSourceOther,readableCount:readableImages.size,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img),readableImages.has(img)])])};
   }
   function museMediaCounters(media){
     const counters={};
-    for(const key of ['candidates','pendingImages','missingSource','decodePending','localSourceReady','generatedCards','cardPlaceholders','cardMissingSource','cardImageNodes','cardInViewport','cardZeroLayout'])counters[key]=Math.min(10000,Math.max(0,media[key]||0));
+    for(const key of ['candidates','pendingImages','missingSource','decodePending','localSourceReady','generatedCards','cardPlaceholders','cardMissingSource','cardImageNodes','cardInViewport','cardZeroLayout','cardSourceBlob','cardSourceData','cardSourceSameOriginHttps','cardSourceOther','readableCount'])counters[key]=Math.min(10000,Math.max(0,media[key]||0));
     return counters;
+  }
+  function museImageWakeIdentity(messages,snapshot,resolved,media) {
+    const anchorId=snapshot.anchorUserId;
+    const matches=anchorId?messages.filter(m=>m.role==='user'&&m.id===anchorId):[];
+    const user=matches.length===1?matches[0]:null;
+    const freshUsers=messages.filter(m=>m.role==='user'&&m.id&&!snapshot.knownUserIds.has(m.id));
+    const wakeUserFound=Boolean(user),wakeUserKnown=Boolean(anchorId&&snapshot.knownUserIds.has(anchorId));
+    const wakeUserFresh=Boolean(user&&anchorId&&!wakeUserKnown);
+    // Earlier hydrated rows can introduce additional IDs; only the current anchor
+    // must be the unique, fresh last user. Never wake across a later user row.
+    const wakeUserUnique=Boolean(user&&messages.filter(m=>m.id===anchorId).length===1&&messages.filter(m=>m.role==='user').at(-1)===user);
+    const assistantGroupKnown=Boolean(snapshot.assistantTurnId);
+    const freshCards=resolved.mediaMessages.filter(m=>assistantGroupKnown&&m.id&&!snapshot.knownAssistantIds.has(m.id)&&m.turnId===snapshot.assistantTurnId&&media.missingCardOwners.has(m.el)&&messages.filter(row=>row.id===m.id).length===1);
+    return {wakeUserFound,wakeUserKnown,wakeUserFresh,wakeUserUnique,wakeUserReused:Boolean(user&&snapshot.knownUserEls.has(user.el)),freshUserCount:Math.min(10000,freshUsers.length),anchorUserMatches:Math.min(10000,matches.length),assistantGroupKnown,wakeCardFresh:freshCards.length>0,freshCardCount:Math.min(10000,freshCards.length),nativePending:user?.sendState==='pending',nativeStateValid:['sent','unknown'].includes(user?.sendState)};
+  }
+  function notifyImageSourceWake() {
+    // Correlation only; no trust or delivery proof is derived from the page's ACK.
+    const ticket=1+Math.floor(Math.random()*0x7ffffffe);
+    const result={wakeDispatched:false,wakeAck:false};
+    const listener=event=>{
+      const detail=event.detail;
+      if(result.wakeAck||detail?.imageWakeTicket!==ticket)return;
+      for(const key of ['handled','applied','realHidden','turnActive','pageVisible','pageFocused'])if(typeof detail[key]!=='boolean')return;
+      Object.assign(result,{wakeAck:true,wakeHandled:detail.handled,wakeApplied:detail.applied,mainHidden:detail.realHidden,mainTurnActive:detail.turnActive,mainVisible:detail.pageVisible,mainFocused:detail.pageFocused});
+    };
+    try{
+      window.addEventListener('__qq_hub_pending_wake_ack__',listener);
+      window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake__',{detail:{imageWakeTicket:ticket}}));
+      result.wakeDispatched=true;
+    }catch{}finally{window.removeEventListener('__qq_hub_pending_wake_ack__',listener);}
+    return result;
   }
   function museMediaWait({resolved,media,prompt,firstAt,now,deadline}) {
     const pass=PURE_PASS_BUBBLE_RE.test(resolved.combinedText||'');
@@ -1216,6 +1257,14 @@
       let turnError = null;
       let mediaSignature='',firstMediaOrTextAt=null,observedImages=0,lateMediaLogged=false,imageExpected=false;
       let imageSourceSince=null,lastImageSourceState='',imageSourceTraceCount=0;
+      let lastWakeBlockSignature='',wakeBlockedTraces=0,lastWakeGate=null,lastWakeCounters=null,lastWakeBlockCode='';
+      const traceWakeBlocked=(code,gates,counters,final=false)=>{
+        const signature=JSON.stringify([code,{...gates,cooldownMs:undefined},counters]);
+        if(signature!==lastWakeBlockSignature&&(final?wakeBlockedTraces<12:wakeBlockedTraces<11)){
+          lastWakeBlockSignature=signature;wakeBlockedTraces++;
+          trace('image_source_wake_blocked',{code,...gates,...counters});
+        }
+      };
 
       while (Date.now() < deadline) {
         if (ctrl.signal.aborted) {
@@ -1236,6 +1285,7 @@
             if (!approvalWaiting) trace('approval_wait', { approvalCount: approvals.length });
             approvalWaiting = true;
             imageSourceSince=null;
+            if(lastWakeGate&&lastWakeCounters?.cardMissingSource){lastWakeGate={...lastWakeGate,approvalPending:true,sourceWaitActive:false};lastWakeBlockCode='WAKE_APPROVAL';traceWakeBlocked(lastWakeBlockCode,lastWakeGate,lastWakeCounters);}
             lastChangeAt = now;
             deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
             await waitNextTick(400, ctrl.signal);
@@ -1279,26 +1329,51 @@
         imageExpected=mediaWait.expected;
         const counters=museMediaCounters(media);
         if(resolved.anchored&&(media.generatedCards>0||lastImageSourceState)){
-          const sourceState=JSON.stringify([document.hidden,document.hasFocus(),counters]);
+          const pageVisible=typeof document.visibilityState==='string'?document.visibilityState==='visible':!document.hidden;
+          const sourceState=JSON.stringify([document.hidden,pageVisible,document.hasFocus(),counters]);
           if(sourceState!==lastImageSourceState){
             lastImageSourceState=sourceState;
-            if(imageSourceTraceCount<12){imageSourceTraceCount++;trace('image_source_state',counters);}
+            if(imageSourceTraceCount<12){imageSourceTraceCount++;trace('image_source_state',{...counters,pageVisible});}
           }
         }
-        // Existing MAIN-world wake only, shared with the native send recovery budget.
-        // This does not activate the tab, click a card, scroll or invoke a download.
-        const waitingForCardSource=deliveryAnchored&&resolved.anchored&&!resolved.nextUser&&document.hidden&&mediaWait.waiting&&media.cardMissingSource>0&&!generating&&!approvalWaiting&&activeTaskId===taskId&&!ctrl.signal.aborted;
+        // Native user/card ownership is visual and independent of the stronger delivery receipt.
+        // A wake never changes deliveryAnchored or retries/submits a message.
+        const identity=museImageWakeIdentity(msgs,snapshot,resolved,media);
+        const currentTask=activeTaskId===taskId&&!ctrl.signal.aborted;
+        const cooldownMs=wakeCount?Math.max(0,10000-(now-lastWakeAt)):0;
+        const gates={...identity,anchored:resolved.anchored,nativeConfirmed:deliveryAnchored,wakeTaskCurrent:currentTask,nextUser:resolved.nextUser,approvalPending:approvalWaiting,generating,pass:PURE_PASS_BUBBLE_RE.test(resolved.combinedText||''),sourceWaitActive:mediaWait.waiting,pageVisible:typeof document.visibilityState==='string'?document.visibilityState==='visible':!document.hidden,wakeCount,cooldownMs};
+        gates.wakeNativeStateValid=identity.nativeStateValid;
+        delete gates.nativeStateValid;
+        const hasPendingCard=media.cardMissingSource>0;
+        let blocker=null;
+        if(!currentTask)blocker='WAKE_INACTIVE';
+        else if(resolved.nextUser)blocker='WAKE_NEXT_USER';
+        else if(!resolved.anchored||!identity.wakeUserFresh||!identity.wakeUserUnique)blocker='WAKE_NO_NEW_USER';
+        else if(identity.nativePending)blocker='WAKE_USER_PENDING';
+        else if(!identity.nativeStateValid)blocker='WAKE_USER_STATE_UNAVAILABLE';
+        else if(!identity.wakeCardFresh)blocker='WAKE_NO_FRESH_CARD';
+        else if(!document.hidden)blocker='WAKE_FOREGROUND';
+        else if(approvalWaiting)blocker='WAKE_APPROVAL';
+        else if(generating)blocker='WAKE_GENERATING';
+        else if(!mediaWait.waiting)blocker='WAKE_PASS_OR_DEADLINE';
+        const waitingForCardSource=hasPendingCard&&!blocker;
         if(waitingForCardSource)imageSourceSince??=now;else imageSourceSince=null;
         const idleMs=now-lastChangeAt,quietThreshold=sawGeneration?1400:2200;
+        if(!blocker){if(wakeCount>=2)blocker='WAKE_BUDGET';else if(cooldownMs>0)blocker='WAKE_COOLDOWN';else if(!sawNewContent||idleMs<quietThreshold||imageSourceSince==null||now-imageSourceSince<1500)blocker='WAKE_SETTLING';}
+        if(hasPendingCard){
+          lastWakeGate=gates;lastWakeCounters=counters;lastWakeBlockCode=blocker||'';
+          if(blocker)traceWakeBlocked(blocker,gates,counters);
+        }
         if(resolved.nextUser)break;
         if(!generating&&sawNewContent&&idleMs>=quietThreshold){
           if(!mediaWait.waiting)break;
           if(firstMediaOrTextAt==null)firstMediaOrTextAt=now;
           if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{...counters,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
-          if(waitingForCardSource&&imageSourceSince!=null&&now-imageSourceSince>=1500&&wakeCount<2&&(!wakeCount||now-lastWakeAt>=10000)){
+          if(waitingForCardSource&&!blocker){
             wakeCount++;lastWakeAt=now;
-            trace('image_source_wake',{...counters,attempt:wakeCount});
-            notifyPageKeepalive('__qq_hub_pending_wake__');
+            trace('image_source_wake',{...counters,...gates,wakeCount,attempt:wakeCount});
+            const result=notifyImageSourceWake();
+            trace('image_source_wake_result',{...result,attempt:wakeCount});
           }
         }
 
@@ -1315,6 +1390,15 @@
       }
 
       const stats={};
+      if(lastWakeGate&&lastWakeCounters?.cardMissingSource){
+        const finalMedia=inspectMuseMedia(latestAssistantEls,{allowUndecodedLocal:finalResolved.anchored});
+        const expired=firstMediaOrTextAt!=null&&Date.now()>=Math.min(firstMediaOrTextAt+MUSE_IMAGE_WAIT_MS,deadline);
+        const code=finalResolved.nextUser?'WAKE_NEXT_USER':!finalResolved.anchored?'WAKE_NO_NEW_USER':
+          !finalMedia.generatedCards?'WAKE_CARD_REMOVED':!finalMedia.cardMissingSource?(finalMedia.readableCount>0?'WAKE_SOURCE_READY':'WAKE_SOURCE_NOT_READABLE'):
+          expired?'WAKE_WAIT_EXPIRED':lastWakeBlockCode||'WAKE_PASS_OR_DEADLINE';
+        trace('image_source_wait_finished',{code,...museMediaCounters(finalMedia),anchored:finalResolved.anchored,nativeConfirmed:deliveryAnchored,nextUser:finalResolved.nextUser,pageVisible:typeof document.visibilityState==='string'?document.visibilityState==='visible':!document.hidden,sourceWaitActive:false,wakeCount});
+        if(finalMedia.cardMissingSource)traceWakeBlocked(code,{...lastWakeGate,sourceWaitActive:false,wakeCount},museMediaCounters(finalMedia),true);
+      }
       const attachments=await extractImagesFromElements(latestAssistantEls,{stats,signal:ctrl.signal,deadline,trace,allowUndecodedLocal:finalResolved.anchored});
       const approvals = pushApprovalsIfChanged(false);
       trace('media_captured',{attachmentCount:attachments.length,...stats,observedImages,imageExpected:Number(imageExpected),lateMediaWait:Number(lateMediaLogged)});

@@ -36,3 +36,35 @@ test('Muse card-source wake metadata is bounded and private content is dropped',
   assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(report,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage:'image_source_wake',attempt:2,generatedCards:1,cardImageNodes:0});
   assert.deepEqual(JSON.parse(formatTurnDiagnostic({taskId,stage:'image_source_wake',attempt:3,generatedCards:10001,cardPlaceholders:-1,cardMissingSource:'private',cardInViewport:NaN,cardZeroLayout:Infinity,cardImageNodes:1.5,...privateFixture}).slice('TURN_DIAG '.length)),{taskId,stage:'image_source_wake'});
 });
+
+ test('Muse wake gate and page outcome preserve booleans and bounded counts, never tickets or DOM', ()=>{
+   const flags={wakeUserFound:true,wakeUserFresh:true,wakeUserUnique:false,wakeUserReused:false,wakeCardFresh:true,wakeTaskCurrent:true,nextUser:false,approvalPending:false,sourceWaitActive:true,pageVisible:false,wakeDispatched:true,wakeAck:true,wakeHandled:true,wakeApplied:false,mainHidden:true,mainTurnActive:false,mainVisible:false,mainFocused:false,wakeUserKnown:true,assistantGroupKnown:true,pass:false};
+   const counts={freshUserCount:1,anchorUserMatches:1,freshCardCount:2,wakeCount:1,attempt:2,cooldownMs:1000};
+   for(const [stage,code] of [['image_source_wake_blocked','WAKE_COOLDOWN'],['image_source_wake_result','OK']]) {
+     const report=formatTurnDiagnostic({taskId,stage,code,...flags,...counts,...privateFixture,ticket:'fixture',domId:'fixture',prompt:'private'});
+     assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(report,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage,reasonCode:code,...flags,...counts});
+   }
+   const bad=formatTurnDiagnostic({taskId,stage:'image_source_wake_result',wakeAck:'private',freshUserCount:10001,anchorUserMatches:-1,freshCardCount:1.5,wakeCount:3,attempt:3,cooldownMs:60001,ticket:'fixture'});
+   assert.deepEqual(JSON.parse(bad.slice('TURN_DIAG '.length)),{taskId,stage:'image_source_wake_result'});
+ });
+
+
+test('keepalive probe distinguishes MAIN ACK support without exposing page state',()=>{
+  for(const wakeAckSupported of [true,false]){
+    const line=formatTurnDiagnostic({taskId,stage:'keepalive_ready',wakeAckSupported,url:'https://private.invalid',ticket:2});
+    assert.deepEqual(JSON.parse(line.slice('TURN_DIAG '.length)),{taskId,stage:'keepalive_ready',wakeAckSupported});
+    assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(line,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage:'keepalive_ready',wakeAckSupported});
+  }
+  const rejected=formatTurnDiagnostic({taskId,stage:'image_fetch',wakeAckSupported:true});
+  assert.equal(JSON.parse(rejected.slice('TURN_DIAG '.length)).wakeAckSupported,undefined);
+});
+
+
+test('source category counts and final wait outcome remain finite and metadata-only', ()=>{
+  const counts={generatedCards:1,cardPlaceholders:1,cardMissingSource:1,cardSourceBlob:0,cardSourceData:0,cardSourceSameOriginHttps:0,cardSourceOther:0,readableCount:0,wakeCount:2};
+  const state={pageVisible:false,sourceWaitActive:false,nativeConfirmed:false,nextUser:false};
+  const line=formatTurnDiagnostic({taskId,stage:'image_source_wait_finished',code:'WAKE_WAIT_EXPIRED',...counts,...state,...privateFixture});
+  assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(line,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage:'image_source_wait_finished',reasonCode:'WAKE_WAIT_EXPIRED',...counts,...state});
+  const bad=formatTurnDiagnostic({taskId,stage:'image_source_wait_finished',readableCount:10001,cardSourceBlob:-1,cardSourceData:'private',cardSourceOther:1.5});
+  assert.deepEqual(JSON.parse(bad.slice('TURN_DIAG '.length)),{taskId,stage:'image_source_wait_finished'});
+});

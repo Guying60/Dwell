@@ -34,6 +34,12 @@ Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送，无�
 
 1.0.6 会区分“已有生成图卡但没有图片源”与“尚无卡片”。`image_source_state` 仅在状态变化时记录当前助手回合的 `generatedCards`、`cardPlaceholders`、`cardImageNodes`、`cardMissingSource`、`cardInViewport`、`cardZeroLayout` 等计数以及页面可见性；不记录图片 URL 或网页内容。若当前已确认送达的回合在后台、非生成/审批状态中，图片卡持续缺源，扩展可复用现有页面保活通知（`image_source_wake`），整轮包括文字发送唤醒在内最多两次、间隔至少 10 秒，不切换标签页、不滚动或再次点击发送，不延长原有媒体等待上限。通知后观察 `image_source_state` 是否变为已有本地源，再检查 `image_fetch`、`media_captured` 及下游存储和 QQ 日志。若仍 `missingSource>0`，表示 Muse 页面没有提供可读图片源；不可将通知本身当作修复成功，也不应猜测私有接口或扩大浏览器权限。用户可在一轮有界等待内自行切回原标签页做对照，检查是否随后出现图片源。
 
+1.0.7 将媒体唤醒与严格文字投递凭证分开：已锚定的当前新用户消息 ID 唯一且不是 pending、当前助手同回合中确有新生成图卡时，可以在文字送达状态未知的情况下使用已有的有界通知；仍禁止跨下一用户消息、历史卡、无真实消息 ID、PASS、审批或生成中的非安全场景。不会因此更新文字投递凭证或重发消息。
+
+- `image_source_wake_blocked` 按固定原因记录每项约束状态（新用户 ID/唯一性/复用、助手组及新卡、原生 pending、当前任务、下一用户、审批、生成、可见性、等待窗口、冷却/预算）。仅状态变化且限量写日志；不输出原始 ID 或消息文字。
+- `keepalive_ready.wakeAckSupported` 为新 MAIN 页面脚本的回执支持。`image_source_wake_result` 的 `wakeDispatched`、`wakeAck`、`wakeHandled`、`wakeApplied` 与 `mainHidden`、`mainTurnActive`、`mainVisible`、`mainFocused` 区分通知发出、页面脚本收到、执行生命周期通知以及当时的页面状态。该回执仅是本地页面脚本诊断，不能证明网站收到真实图片、图片生成完成或文字已送达。旧页面脚本仍可运行，但需刷新原 Muse 页面才支持回执。
+- `image_source_state`、`image_source_wait_finished` 和 `media_captured` 分别标识源状态变化、最终停止等待原因和实际捕获结果；新增同页 Blob/Data/HTTPS 或其他来源类别计数、待解码与可尝试读取的候选数量，不输出任何图片网址。对照 `hidden/pageVisible/focused` 和唤醒结果可区分用户手动切回页面与程序发出的通知。实际传图仍需 `image_fetch` 成功及后续存储、QQ 发送等证据。
+
 ## 日志隐私
 
 结构化事件只记录必要的内部编号、时间、阶段、计数、耗时与固定错误分类，不记录消息正文、原始网页内容、图片数据、账号号码、密钥、签名 URL 或一次性确认凭证。不会上传诊断数据。旧版本已产生的日志不因本次修改重写；分享日志时仍应避免暴露私人信息。心跳、正常轮询及网页状态未变化时不会逐次输出诊断。

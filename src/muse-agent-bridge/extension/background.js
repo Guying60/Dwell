@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.6';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.7';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -135,12 +135,17 @@ async function ensurePageKeepalive(tabId) {
   const results = await bounded(chrome.scripting.executeScript({
     target: { tabId }, world: 'MAIN', injectImmediately: true,
     // 1.0.2 shipped the same keepalive protocol under its build number.
-    func: () => [2, '1.0.2'].includes(globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) &&
-      window.requestAnimationFrame.name === 'qqHubRaf' && window.cancelAnimationFrame.name === 'qqHubCaf',
+    func: () => ({
+      ready: [2, '1.0.2'].includes(globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) &&
+        window.requestAnimationFrame.name === 'qqHubRaf' && window.cancelAnimationFrame.name === 'qqHubCaf',
+      wakeAckSupported: globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1,
+    }),
   }), 3000, 'KEEPALIVE_INJECTION_TIMEOUT');
-  if (!results?.some(r => r.result === true)) {
+  const probe = results?.find(r => r.result === true || r.result?.ready === true);
+  if (!probe) {
     throw Object.assign(new Error('Muse 页面保活脚本未更新或未加载，请刷新原 Muse 标签页'), { code: 'KEEPALIVE_NOT_READY' });
   }
+  return { wakeAckSupported: probe.result?.wakeAckSupported === true };
 }
 
 function stopTurnTicker(taskId) {
@@ -566,8 +571,8 @@ async function handleDaemonMessage(raw) {
       diagnose(taskId, 'tab_selected', state);
       if (state.frozen) throw Object.assign(new Error('Muse 标签页被浏览器冻结；请将 muse.ai 加入不休眠的网站'), { code: 'TAB_FROZEN' });
       // Manifest document_start only covers navigation; an already-open tab may lack the MAIN shim.
-      await ensurePageKeepalive(tab.id);
-      diagnose(taskId, 'keepalive_ready', { ...state, shim: true });
+      const keepalive = await ensurePageKeepalive(tab.id);
+      diagnose(taskId, 'keepalive_ready', { ...state, shim: true, wakeAckSupported: keepalive.wakeAckSupported });
       const ready = await bounded(sendToTabContent(tab.id, { type: 'BRIDGE_PING' }), 7000, 'CONTENT_PING_TIMEOUT');
       observeContentVersion(tab, ready?.ok ? ready : null);
       if (!ready?.ok) throw Object.assign(new Error('Muse 页面仍运行旧版扩展脚本，请刷新 Muse 页面'), { code: 'CONTENT_NOT_READY' });

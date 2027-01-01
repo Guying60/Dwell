@@ -54,6 +54,19 @@ test('existing hidden Muse tab receives MAIN shim & readiness probe before exact
   assert.equal(f.messages.filter(m => m.type === 'TASK_DONE').length, 1);
 });
 
+test('worker keepalive readiness reports exact ACK support and preserves legacy fallback',async()=>{
+  for(const wakeAckSupported of [false,true]){
+    const f=fixture();
+    f.context.chrome.scripting.executeScript=async args=>{
+      f.calls.push(args.files?.[0]||`probe:${args.world}`);
+      return [{result:args.func?{ready:true,wakeAckSupported}:true}];
+    };
+    await f.run();
+    assert.ok(f.messages.some(m=>m.stage==='keepalive_ready'&&m.wakeAckSupported===wakeAckSupported));
+    assert.equal(f.messages.filter(m=>m.type==='TASK_DONE').length,1);
+  }
+});
+
 test('frozen or incompatible existing tab fails before submission', async () => {
   const frozen = fixture({ frozen: true });
   await frozen.run();
@@ -150,6 +163,44 @@ for (const installed of [true, '1.0.2']) {
     assert.equal(document.hasFocus(), false);
   });
 }
+
+test('MAIN image-wake ACK distinguishes received versus actually applied, without claiming delivery', () => {
+  const window = new EventTarget();
+  window.requestAnimationFrame = () => 1;
+  window.cancelAnimationFrame = () => {};
+  let hidden=true, focuses=0;
+  class Document extends EventTarget {
+    get hidden(){ return hidden; }
+    get visibilityState(){ return hidden?'hidden':'visible'; }
+    hasFocus(){ return !hidden; }
+  }
+  const document=new Document(), originalFocus=document.hasFocus;
+  const context=vm.createContext({window,document,Document,Event,CustomEvent,FocusEvent:Event,performance,setTimeout,clearTimeout});
+  assert.equal(vm.runInContext(pageScript,context),true);
+  assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK__',context),1);
+  const replies=[];
+  window.addEventListener('focus',()=>focuses++);
+  window.addEventListener('__qq_hub_pending_wake_ack__',event=>replies.push(JSON.parse(JSON.stringify(event.detail))));
+  const wake=imageWakeTicket=>window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake__',{detail:{imageWakeTicket}}));
+  wake(1);
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:1,handled:true,applied:false,realHidden:true,turnActive:false,pageVisible:false,pageFocused:false});
+  window.dispatchEvent(new Event('__qq_hub_turn_start__'));
+  wake(2);
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:2,handled:true,applied:true,realHidden:true,turnActive:true,pageVisible:true,pageFocused:true});
+  assert.equal(focuses,1);
+  hidden=false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  wake(3);
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:3,handled:true,applied:false,realHidden:false,turnActive:true,pageVisible:true,pageFocused:true});
+  assert.equal(focuses,1);
+  window.dispatchEvent(new Event('__qq_hub_pending_wake__'));
+  assert.equal(replies.length,3,'legacy text wake does not request an ACK');
+  window.dispatchEvent(new Event('__qq_hub_turn_end__'));
+  assert.equal(document.hasFocus,originalFocus);
+  const old=vm.createContext({__QQ_HUB_PAGE_KEEPALIVE_LOADED__:2});
+  assert.equal(vm.runInContext(pageScript,old),true);
+  assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK__',old),undefined,'old injected page has no ACK support until refresh');
+});
 
 test('blocked TURN_TICK does not accumulate pending IPC requests', async () => {
   const f = fixture();

@@ -8,24 +8,27 @@ const fixture=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQ
 const source='blob:https://muse.ai/current-generated-image';
 const image=(src=source,ready=true)=>({currentSrc:src,src:src||'https://muse.ai/thread',complete:ready,naturalWidth:ready?498:0,naturalHeight:ready?498:0,hidden:false,getAttribute:key=>key==='src'?src:null,getBoundingClientRect:()=>({width:498,height:498})});
 const root=(images=[],placeholder=false,explicitCard=true)=>({querySelectorAll(sel){if(sel==='img')return images;if(explicitCard&&sel.includes('hatch-chat-attachment-presentation-image')&&(images.length||placeholder))return [{querySelectorAll:()=>images,getBoundingClientRect:()=>({width:498,height:743,top:20,left:10,bottom:763,right:508})}];return [];}});
-async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Infinity,nextAt=Infinity,reply='Here is your image',mediaSource=source,fail=false,timeoutMs=45000,wrongTurn=false,missingTurn=false,decoded=true,explicitCard=true,hidden=false,sourceOnWake=false,textAt=1500,userPendingUntil=0,approvalUntil=0,generatingUntil=0}={}){
+async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Infinity,nextAt=Infinity,reply='Here is your image',mediaSource=source,fail=false,timeoutMs=45000,wrongTurn=false,missingTurn=false,decoded=true,explicitCard=true,hidden=false,sourceOnWake=false,textAt=1500,userPendingUntil=0,approvalUntil=0,generatingUntil=0,userText=prompt,userState='sent',userId='u1',cardId='a2',duplicateUser=false,placeholderOnWake=false,ack=false,hydratedOlder=false,foregroundAt=Infinity,sourceOnForeground=false}={}){
   let now=0,clickedAt=null,clicks=0,fetches=0;
+  const hiddenNow=()=>hidden&&(clickedAt==null||now-clickedAt<foregroundAt);
   const window=new EventTarget(),wakeTimes=[];window.innerWidth=1200;window.innerHeight=900;
-  window.addEventListener('__qq_hub_pending_wake__',()=>wakeTimes.push(now-clickedAt));
+  window.addEventListener('__qq_hub_pending_wake__',event=>{wakeTimes.push(now-clickedAt);if(ack&&event.detail?.imageWakeTicket)window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__',{detail:{imageWakeTicket:event.detail.imageWakeTicket+(ack==='wrong'?1:0),handled:true,applied:true,realHidden:hiddenNow(),turnActive:true,pageVisible:true,pageFocused:true}}));});
   const events=[],input={tagName:'TEXTAREA',value:''};
-  const page={hidden,hasFocus:()=>!hidden,querySelector:()=>null,addEventListener:()=>{},removeEventListener:()=>{}};
-  const user={role:'user',id:'u1',turnId:'user-t1',text:prompt,sendState:'sent',el:root()};
+  const page={get hidden(){return hiddenNow();},get visibilityState(){return hiddenNow()?'hidden':'visible';},hasFocus:()=>!hiddenNow(),querySelector:()=>null,addEventListener:()=>{},removeEventListener:()=>{}};
+  const user={role:'user',id:userId,turnId:'user-t1',text:userText,sendState:userState,el:root()};
   const text={role:'assistant',id:'a1',turnId:'t1',text:reply,el:root()};
   const prior={role:'assistant',id:'a0',turnId:'old',text:'old',el:root([image('blob:https://muse.ai/old')])};
   const messages=()=>{
     if(!clicks)return [prior];const age=now-clickedAt;
-    const rows=[prior,{...user,sendState:age<userPendingUntil?'pending':'sent'}];if(age>=textAt)rows.push(text);
-    if(age>=lateAt)rows.push({role:'assistant',id:'a2',turnId:missingTurn?'':wrongTurn?'other':'t1',text:'',hasMedia:true,el:root([image(sourceOnWake&&wakeTimes.length?source:mediaSource,decoded)],false,explicitCard)});
+    const historical=hydratedOlder?[{role:'user',id:'older-hydrated',turnId:'old-user-turn',text:'old hydrated history',sendState:'sent',el:root()}]:[];
+    const rows=[...historical,prior,{...user,sendState:age<userPendingUntil?'pending':userState}];if(duplicateUser)rows.push({...user});if(age>=textAt)rows.push(text);
+    const sourceMaterialized=(sourceOnWake&&wakeTimes.length)||(sourceOnForeground&&!hiddenNow());
+    if(age>=lateAt)rows.push({role:'assistant',id:cardId,turnId:missingTurn?'':wrongTurn?'other':'t1',text:'',hasMedia:true,el:placeholderOnWake&&!sourceMaterialized&&!wakeTimes.length?root([],true,explicitCard):root([image(sourceMaterialized?source:mediaSource,decoded)],false,explicitCard)});
     else if(age>=placeholderAt)rows.push({role:'assistant',id:'a2',turnId:'t1',text:'',hasMedia:false,el:root([],true)});
     if(age>=nextAt)rows.push({role:'user',id:'u2',turnId:'user-t2',text:'next',el:root()}, {role:'assistant',id:'a3',turnId:'t2',text:'',hasMedia:true,el:root([image('blob:https://muse.ai/next')])});
     return rows;
   };
-  const context=vm.createContext({window,document:page,Event,AbortController,AbortSignal,Date:{now:()=>now},location:{href:'https://muse.ai/thread'},MutationObserver:class{disconnect(){}},URL,Uint8Array,atob,btoa,
+  const context=vm.createContext({window,document:page,Event,CustomEvent,AbortController,AbortSignal,Date:{now:()=>now},location:{href:'https://muse.ai/thread'},MutationObserver:class{disconnect(){}},URL,Uint8Array,atob,btoa,
     chrome:{runtime:{sendMessage:async msg=>{events.push(msg);}}},next(ms){now+=ms},input,isGenerating(){return clickedAt!=null&&now-clickedAt<generatingUntil},approvals(){return clickedAt!=null&&now-clickedAt<approvalUntil?[{id:'approval'}]:[]},click(){clicks++;clickedAt=now;input.value=''},messages,
     fetch:async(url,opts)=>{fetches++;assert.equal(url,source);assert.equal(opts.redirect,'manual');if(fail)throw new Error('fixture failure');return new Response(fixture,{headers:{'content-type':'image/png'}});}});
   vm.runInContext(code+`
@@ -71,12 +74,12 @@ test('hidden current known card missing source uses existing wake and captures e
   const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true,sourceOnWake:true});
   assert.equal(r.wakeTimes.length,1);assert.ok(r.wakeTimes[0]>=3000);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.ok(r.elapsed<10000);
   const wake=r.events.find(e=>e.stage==='image_source_wake');assert.equal(wake.fields.attempt,1);assert.equal(wake.fields.generatedCards,1);assert.equal(wake.fields.cardImageNodes,1);assert.equal(wake.fields.cardMissingSource,1);assert.equal(wake.fields.cardInViewport,1);assert.equal(wake.fields.cardZeroLayout,0);
-  const states=r.events.filter(e=>e.stage==='image_source_state');assert.equal(states.length,2);assert.equal(states[0].fields.cardMissingSource,1);assert.equal(states[1].fields.cardMissingSource,0);assert.equal(states[1].fields.localSourceReady,1);
+  const states=r.events.filter(e=>e.stage==='image_source_state');assert.equal(states.length,2);assert.equal(states[0].fields.cardMissingSource,1);assert.equal(states[1].fields.cardMissingSource,0);assert.equal(states[1].fields.localSourceReady,1);assert.equal(states[1].fields.cardSourceBlob,1);assert.equal(states[1].fields.readableCount,1);assert.ok(r.events.some(e=>e.stage==='image_source_wait_finished'&&e.fields.code==='WAKE_SOURCE_READY'));
 });
 
 test('persistent missing source hidden wake uses same two-attempt budget and fixed image wait',async()=>{
   const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true});
-  assert.equal(r.wakeTimes.length,2);assert.ok(r.wakeTimes[1]-r.wakeTimes[0]>=10000);assert.equal(r.fetches,0);assert.equal(r.result.attachments.length,0);assert.ok(r.elapsed>=35000&&r.elapsed<42000);assert.equal(r.events.filter(e=>e.stage==='image_source_state').length,1);
+  assert.equal(r.wakeTimes.length,2);assert.ok(r.wakeTimes[1]-r.wakeTimes[0]>=10000);assert.equal(r.fetches,0);assert.equal(r.result.attachments.length,0);assert.ok(r.elapsed>=35000&&r.elapsed<42000);assert.equal(r.events.filter(e=>e.stage==='image_source_state').length,1);assert.ok(r.events.some(e=>e.stage==='image_source_wait_finished'&&e.fields.code==='WAKE_WAIT_EXPIRED'));
   const shared=await replay({lateAt:7000,textAt:7000,userPendingUntil:7000,mediaSource:'',decoded:false,hidden:true});
   assert.equal(shared.wakeTimes.length,2);assert.ok(shared.wakeTimes[1]-shared.wakeTimes[0]>=10000);assert.equal(shared.events.filter(e=>e.stage==='pending_wake').length,1);assert.equal(shared.events.filter(e=>e.stage==='image_source_wake').length,1);
 });
@@ -91,4 +94,43 @@ test('foreground, next user, foreign turn, non-card, ordinary or PASS, approval 
 test('implicit repeated-image request has no keyword intent but actual card still authorizes one missing-source wake',async()=>{
   const r=await replay({prompt:'你再发一个',reply:'好，试试',lateAt:1500,mediaSource:'',decoded:false,hidden:true,sourceOnWake:true});
   assert.equal(r.wakeTimes.length,1);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.equal(r.events.find(e=>e.stage==='image_settle_wait').fields.imageExpected,0);
+});
+
+
+test('actual implicit prompt fingerprint with punctuation and unknown receipt wakes fresh placeholder and captures without falsely acknowledging delivery',async()=>{
+  const r=await replay({prompt:'你再发一个',userText:'你再发一个。',userState:'unknown',reply:'好，试试',lateAt:1500,mediaSource:'',decoded:false,hidden:true,sourceOnWake:true,placeholderOnWake:true,ack:true});
+  assert.equal(r.wakeTimes.length,1);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.equal(r.result.deliveryState,'unknown');
+  assert.equal(r.events.filter(e=>e.type==='CONTENT_TURN_DELIVERY').length,0);
+  const wake=r.events.find(e=>e.stage==='image_source_wake').fields;assert.equal(wake.nativeConfirmed,false);assert.equal(wake.nativePending,false);assert.equal(wake.wakeUserFresh,true);assert.equal(wake.wakeUserUnique,true);assert.equal(wake.wakeCardFresh,true);assert.equal(wake.cardPlaceholders,1);assert.equal(wake.cardImageNodes,0);
+  const ack=r.events.find(e=>e.stage==='image_source_wake_result').fields;assert.equal(ack.wakeDispatched,true);assert.equal(ack.wakeAck,true);assert.equal(ack.wakeApplied,true);assert.equal(ack.mainHidden,true);assert.equal(ack.mainTurnActive,true);
+});
+
+test('newly hydrated earlier history cannot block the unique last current anchored user or leak old cards',async()=>{
+  const r=await replay({prompt:'你再发一个',userText:'你再发一个。',userState:'unknown',reply:'好，试试',lateAt:1500,mediaSource:'',decoded:false,hidden:true,sourceOnWake:true,placeholderOnWake:true,ack:true,hydratedOlder:true});
+  assert.equal(r.wakeTimes.length,1);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.equal(r.result.deliveryState,'unknown');
+  const wake=r.events.find(e=>e.stage==='image_source_wake').fields;assert.equal(wake.freshUserCount,2);assert.equal(wake.wakeUserUnique,true);assert.equal(wake.wakeCardFresh,true);
+});
+
+test('image wake rejects unknown/no or duplicate fresh user ID, native pending, old or missing assistant IDs, and wrong group',async()=>{
+  for(const options of [{userId:''},{duplicateUser:true},{userState:'pending'},{cardId:'a0'},{cardId:''},{wrongTurn:true}]){
+    const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true,placeholderOnWake:true,...options});
+    assert.equal(r.wakeTimes.length,0,JSON.stringify(options));assert.equal(r.fetches,0);assert.ok(r.events.filter(e=>e.stage==='image_source_wake_blocked').length<=12);
+    const expected=options.userId===''?'WAKE_NO_NEW_USER':options.userState==='pending'?'WAKE_USER_PENDING':options.cardId===''?'WAKE_NO_FRESH_CARD':null;
+    if(expected)assert.ok(r.events.some(e=>e.stage==='image_source_wake_blocked'&&e.fields.code===expected),expected+' '+JSON.stringify(options)+' '+JSON.stringify(r.events.filter(e=>e.stage==='image_source_wake_blocked').map(e=>e.fields.code)));
+  }
+});
+
+test('manual foreground state change is separately recorded when only that event materializes the image',async()=>{
+  const r=await replay({prompt:'你再发一个',userText:'你再发一个。',userState:'unknown',reply:'好，试试',lateAt:1500,mediaSource:'',decoded:false,hidden:true,placeholderOnWake:true,ack:true,foregroundAt:6500,sourceOnForeground:true});
+  assert.equal(r.wakeTimes.length,1);assert.equal(r.fetches,1);assert.equal(r.result.deliveryState,'unknown');
+  const ack=r.events.find(e=>e.stage==='image_source_wake_result');assert.equal(ack.fields.wakeApplied,true);
+  const states=r.events.filter(e=>e.stage==='image_source_state');assert.ok(states.some(e=>e.fields.hidden===true&&e.fields.cardMissingSource===1));assert.ok(states.some(e=>e.fields.hidden===false&&e.fields.pageVisible===true&&e.fields.localSourceReady===1));
+});
+
+test('missing or mismatched shim ACK is explicitly reported without assuming delivery or source materialization',async()=>{
+  for(const ack of [false,'wrong']){
+    const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true,placeholderOnWake:true,ack});
+    assert.equal(r.wakeTimes.length,2);assert.equal(r.fetches,0);assert.equal(r.events.filter(e=>e.stage==='image_source_wake_result').length,2);
+    for(const e of r.events.filter(e=>e.stage==='image_source_wake_result')){assert.equal(e.fields.wakeDispatched,true);assert.equal(e.fields.wakeAck,false);assert.equal(e.fields.wakeApplied,undefined);}
+  }
 });

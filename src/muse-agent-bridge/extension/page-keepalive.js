@@ -121,25 +121,50 @@
     else document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
   }
 
-  window.addEventListener('__qq_hub_pending_wake__', () => {
-    if (!turnActive || !isReallyHidden()) return;
-    if (!restoreFocus) {
-      const previous = Object.getOwnPropertyDescriptor(document, 'hasFocus');
-      const nativeHasFocus = document.hasFocus.bind(document);
-      const hasFocus = () => (turnActive && isReallyHidden() && !document.hidden) || nativeHasFocus();
-      try {
-        Object.defineProperty(document, 'hasFocus', { configurable: true, value: hasFocus });
-        restoreFocus = () => {
-          if (document.hasFocus !== hasFocus) return;
-          if (previous) Object.defineProperty(document, 'hasFocus', previous);
-          else delete document.hasFocus;
-        };
-      } catch {}
+  window.addEventListener('__qq_hub_pending_wake__', event => {
+    // An image wake can request a diagnostic ACK. It is not a send receipt or
+    // authorization; it only reports whether this installed MAIN handler ran.
+    let imageWakeTicket;
+    try {
+      const ticket = event.detail?.imageWakeTicket;
+      if (Number.isSafeInteger(ticket) && ticket > 0) imageWakeTicket = ticket;
+    } catch {}
+    const realHidden = isReallyHidden();
+    const wasActive = turnActive;
+    let applied = false;
+    try {
+      if (!wasActive || !realHidden) return;
+      if (!restoreFocus) {
+        const previous = Object.getOwnPropertyDescriptor(document, 'hasFocus');
+        const nativeHasFocus = document.hasFocus.bind(document);
+        const hasFocus = () => (turnActive && isReallyHidden() && !document.hidden) || nativeHasFocus();
+        try {
+          Object.defineProperty(document, 'hasFocus', { configurable: true, value: hasFocus });
+          restoreFocus = () => {
+            if (document.hasFocus !== hasFocus) return;
+            if (previous) Object.defineProperty(document, 'hasFocus', previous);
+            else delete document.hasFocus;
+          };
+        } catch {}
+      }
+      notifyVisibility();
+      window.dispatchEvent(new FocusEvent('focus'));
+      window.dispatchEvent(new Event('__qq_hub_flush_raf__'));
+      applied = true;
+    } finally {
+      if (imageWakeTicket !== undefined) {
+        try {
+          window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__', {detail:{
+            imageWakeTicket, handled:true, applied, realHidden, turnActive:wasActive,
+            pageVisible:document.visibilityState === 'visible', pageFocused:document.hasFocus() === true,
+          }}));
+        } catch {}
+      }
     }
-    notifyVisibility();
-    window.dispatchEvent(new FocusEvent('focus'));
-    window.dispatchEvent(new Event('__qq_hub_flush_raf__'));
   });
+  // Older already-injected protocol-2 pages remain usable, but cannot report
+  // this new diagnostic ACK until the original page is refreshed.
+  globalThis.__QQ_HUB_PAGE_WAKE_ACK__ = 1;
 
   window.addEventListener('__qq_hub_turn_start__', () => {
     const wasActive = turnActive;
