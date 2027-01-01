@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { writeJsonAtomicSync } from './config-store.mjs';
+import { diagnostic, logger } from './logger.mjs';
 
 export const SIMULATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 10000;
@@ -24,8 +25,12 @@ export class SimulationLedger {
             this.records.has(r.clientMessageId)) throw new Error('Invalid simulation record');
         this.records.set(r.clientMessageId, r);
       }
+      logger.info('simulation', diagnostic('LEDGER_LOAD', { result: 'ready', count: this.records.size }));
     } catch (err) {
-      if (err?.code !== 'ENOENT') this.available = false;
+      if (err?.code !== 'ENOENT') {
+        this.available = false;
+        logger.error('simulation', diagnostic('LEDGER_LOAD', { result: 'failed', reasonCode: 'INVALID_OR_UNAVAILABLE' }));
+      }
     }
   }
 
@@ -42,7 +47,7 @@ export class SimulationLedger {
   _persist() {
     if (!this.filePath) return;
     try { writeJsonAtomicSync(this.filePath, [...this.records.values()]); }
-    catch { this.available = false; throw Object.assign(new Error('无法持久保存消息接收记录，请勿重复发送'), { statusCode: 503 }); }
+    catch { this.available = false; logger.error('simulation', diagnostic('LEDGER_PERSIST', { result: 'failed', reasonCode: 'WRITE_FAILED' })); throw Object.assign(new Error('无法持久保存消息接收记录，请勿重复发送'), { statusCode: 503 }); }
   }
 
   get(id) {
@@ -59,6 +64,7 @@ export class SimulationLedger {
     const record = { clientMessageId, createdAt, ownerQq, groupId, fingerprint, state: 'reserved' };
     this.records.set(clientMessageId, record);
     this._persist();
+    logger.debug('simulation', diagnostic('LEDGER_RESERVE', { result: 'reserved', clientMessageId }));
     return record;
   }
 
@@ -68,5 +74,6 @@ export class SimulationLedger {
     record.id = id ?? null;
     record.images = images;
     this._persist();
+    logger.debug('simulation', diagnostic('LEDGER_ACCEPT', { result: 'accepted', clientMessageId: record.clientMessageId }));
   }
 }

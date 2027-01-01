@@ -1184,7 +1184,7 @@
     let diagCount = 0;
     const trace = (stage, fields = {}) => {
       if (diagCount++ >= 80 && !['reply_finished','reply_timeout','reply_deadline','content_done','content_error'].includes(stage)) return;
-      try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, ...fields }).catch(() => {}); } catch {}
+      try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, hidden: document.hidden, focused: document.hasFocus(), ...fields }).catch(() => {}); } catch {}
     };
     trace('content_received');
     let submitAttempted = false;
@@ -1304,7 +1304,7 @@
         pageMode: getPageMode(),
         authState: detectAuthState(),
       };
-      trace('content_done', { anchored: deliveryAnchored, pass: CONTROL_PASS_RE.test(result.text || ''), approval: donePayload.needsApproval });
+      trace('content_done', { anchored: deliveryAnchored, pass: CONTROL_PASS_RE.test(result.text || ''), approval: donePayload.needsApproval, attachmentCount: result.attachments?.length || 0, replyChars: String(result.text || '').length, approvalCount: approvals.length });
       // Also push directly to background so completion survives an MV3 service-worker restart
       try {
         chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });

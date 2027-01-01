@@ -49,15 +49,20 @@ async function subscribe(t, url) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
   return async () => {
-    while (!buffer.includes('\n\n')) {
-      const { done, value } = await reader.read();
-      assert.equal(done, false);
-      buffer += value;
+    // Diagnostic log events may interleave with compact state and message events.
+    for (let i = 0; i < 50; i++) {
+      while (!buffer.includes('\n\n')) {
+        const { done, value } = await reader.read();
+        assert.equal(done, false);
+        buffer += value;
+      }
+      const index = buffer.indexOf('\n\n');
+      const frame = buffer.slice(0, index);
+      buffer = buffer.slice(index + 2);
+      const event = JSON.parse(frame.slice('data: '.length));
+      if (event.type !== 'log') return event;
     }
-    const index = buffer.indexOf('\n\n');
-    const frame = buffer.slice(0, index);
-    buffer = buffer.slice(index + 2);
-    return JSON.parse(frame.slice('data: '.length));
+    assert.fail('SSE log traffic starved state or message events');
   };
 }
 

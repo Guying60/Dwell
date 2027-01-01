@@ -5,6 +5,36 @@ import path from 'node:path';
 const MAX_BUFFER = 600;
 const KEEP_DAYS = 7;
 
+// Diagnostics are metadata only. Keep an explicit schema rather than serializing
+// arbitrary request, error, DOM, config or message objects into the log.
+const diagnosticIds = new Set(['messageId','turnId','requestId','taskId','attemptId','clientMessageId','connectionId','httpRequestId']);
+const diagnosticNumbers = new Set(['attempt','count','elapsedMs','statusCode','rows','bytes','pageSize','imageCount','textLength','queueDepth','historySeq','chunkIndex','chunkCount','pendingCount','replying','targetCount','timeoutMs','port','shortId','optionIndex','retryCount','clientCount',
+  'at','workerStartedAt','tabId','stableMs','pendingImages','candidates','captured','unready','fetch','limit','unanchored','observedImages','observedPlaceholders','lazyFetched','imageExpected','lateMediaWait','stored','sourceFailures','queueWaitMs','queuedTurns','inputChars','replyChars','attachmentCount','approvalCount','pendingApprovals','pendingRpc']);
+const diagnosticCodes = new Set(['stage','reasonCode','mode','status','result','source','operation','kind','action','method','route','decision','errorCode','authState','reason']);
+const diagnosticFlags = new Set(['hasMore','compact','connected','online','busy','reloading','available','accepted','success','delivered','hasImage','scopeChanged','retryable','enabled',
+  'active','frozen','discarded','minimized','shim','hidden','focused','inputReady','historyReady','sendButton','inputCleared','generating','anchored','pass','stalePass','approval','stop','progress','historicalStop','historicalProgress','currentProgress','ready','tabBound','reloadPending','reloadCompleted','activeTurn','preserveActiveTurn','ok','nativePending','nativeConfirmed']);
+const idPattern = /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:turn|rpc)_[a-z0-9]{1,12}_[a-f0-9]{8})$/i;
+const codePattern = /^[a-z][a-z0-9_-]{0,47}$/i;
+export function diagnostic(code, fields = {}) {
+  const safe = {};
+  for (const [key, value] of Object.entries(fields || {})) {
+    if (diagnosticIds.has(key) && typeof value === 'string' && idPattern.test(value)) safe[key] = value;
+    else if (diagnosticNumbers.has(key) && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
+    else if (diagnosticFlags.has(key) && typeof value === 'boolean') safe[key] = value;
+    else if (key === 'agent' && ['muse','gemini'].includes(value)) safe[key] = value;
+    else if (key === 'version' && typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value)) safe[key] = value;
+    else if (diagnosticCodes.has(key) && typeof value === 'string' && codePattern.test(value)) safe[key] = value;
+  }
+  return `${/^[A-Z][A-Z0-9_]{0,47}$/.test(code) ? code : 'DIAGNOSTIC'} ${JSON.stringify(safe)}`;
+}
+
+export function diagnosticError(err) {
+  const allowed = ['EACCES','EPERM','ENOENT','ENOSPC','EIO','EISDIR','EADDRINUSE','ECONNREFUSED','ECONNRESET','ETIMEDOUT','EPIPE','SQLITE_BUSY','SQLITE_FULL','SQLITE_IOERR','ERR_SQLITE_ERROR'];
+  if (allowed.includes(err?.code)) return err.code;
+  if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return 'ABORTED_OR_TIMEOUT';
+  return 'UNCLASSIFIED_ERROR';
+}
+
 function pad(n, len = 2) {
   return String(n).padStart(len, '0');
 }
@@ -72,7 +102,7 @@ export class HubLogger extends EventEmitter {
         );
       })
       .catch((err) => {
-        console.error(`[logger] 清理旧日志失败: ${err.message}`);
+        console.error(`[logger] ${diagnostic('LOG_ROTATION', { result: 'failed', errorCode: diagnosticError(err) })}`);
       });
   }
 
@@ -86,7 +116,7 @@ export class HubLogger extends EventEmitter {
       .catch((err) => {
         if (!this._writeErrReported) {
           this._writeErrReported = true;
-          console.error(`[logger] 写入日志文件失败 (${filePath}): ${err.message}`);
+          console.error(`[logger] ${diagnostic('LOG_WRITE', { result: 'failed', errorCode: diagnosticError(err) })}`);
         }
       });
   }

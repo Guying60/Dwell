@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findChromiumExe, prepareGeminiExtension, prepareMuseExtension } from './bridge-manager.mjs';
 import { LlbotDockerHelper } from './llbot-docker.mjs';
-import { logger } from './logger.mjs';
+import { diagnostic, logger } from './logger.mjs';
 import { QqRecovery } from './qq-recovery.mjs';
 
 /**
@@ -234,7 +234,7 @@ export class SetupService {
       this._requireGeminiExtReady();
       const exe = findChromiumExe();
       const isEdge = /msedge/i.test(exe || '');
-      logger.info('setup', '已预配置主浏览器 Gemini 扩展并开启连通监听', this.paths.geminiExtDir);
+      logger.info('setup', diagnostic('EXTENSION_PREPARE', { agent: 'gemini', result: 'ready' }));
 
       clearInterval(this._geminiPollTimer);
       let polls = 0;
@@ -284,10 +284,10 @@ export class SetupService {
         ],
         { detached: true, stdio: 'ignore' },
       );
-      child.on('error', (err) => logger.warn('setup', `启动 Gemini 浏览器失败: ${err.message}`));
+      child.on('error', () => logger.warn('setup', diagnostic('BROWSER_LAUNCH', { agent: 'gemini', result: 'failed', reasonCode: 'SPAWN_FAILED' })));
       child.unref();
 
-      logger.info('setup', '已一键启动预装扩展的 Gemini 浏览器', `${path.basename(exe)} -> :${geminiPort}`);
+      logger.info('setup', diagnostic('BROWSER_LAUNCH', { agent: 'gemini', result: 'started' }));
       for (const ms of [2500, 5000, 8500]) {
         this._scheduleTimer(async () => {
           await this.bridges.gemini?.checkHealth();
@@ -301,7 +301,7 @@ export class SetupService {
       this._requireMuseExtReady();
       const exe = findChromiumExe();
       const isEdge = /msedge/i.test(exe || '');
-      logger.info('setup', '已预配置主浏览器 Meta Muse 扩展并开启连通监听', this.paths.museExtDir);
+      logger.info('setup', diagnostic('EXTENSION_PREPARE', { agent: 'muse', result: 'ready' }));
 
       clearInterval(this._musePollTimer);
       let polls = 0;
@@ -351,10 +351,10 @@ export class SetupService {
         ],
         { detached: true, stdio: 'ignore' },
       );
-      child.on('error', (err) => logger.warn('setup', `启动 Meta Muse 浏览器失败: ${err.message}`));
+      child.on('error', () => logger.warn('setup', diagnostic('BROWSER_LAUNCH', { agent: 'muse', result: 'failed', reasonCode: 'SPAWN_FAILED' })));
       child.unref();
 
-      logger.info('setup', '已一键启动预装扩展的 Meta Muse 浏览器', `${path.basename(exe)} -> :${musePort}`);
+      logger.info('setup', diagnostic('BROWSER_LAUNCH', { agent: 'muse', result: 'started' }));
       for (const ms of [2500, 5000, 8500]) {
         this._scheduleTimer(async () => {
           await this.bridges.muse?.checkHealth();

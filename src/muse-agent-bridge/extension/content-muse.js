@@ -1113,6 +1113,7 @@
       let lastCombinedText = '';
       let lastChangeAt = startAt;
       let lastApprovalCheck = 0;
+      let approvalWaiting = false;
       let latestAssistantEls = [];
       let turnError = null;
 
@@ -1132,11 +1133,14 @@
           lastApprovalCheck = now;
           const approvals = pushApprovalsIfChanged(false);
           if (approvals.length > 0) {
+            if (!approvalWaiting) trace('approval_wait', { approvalCount: approvals.length });
+            approvalWaiting = true;
             lastChangeAt = now;
             deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
             await waitNextTick(400, ctrl.signal);
             continue;
           }
+          if (approvalWaiting) { approvalWaiting = false; trace('approval_resumed'); }
         }
 
         const resolved = resolveAnchoredTurn(msgs, snapshot, { prompt, hasFiles });
@@ -1186,11 +1190,13 @@
 
       const attachments = await extractImagesFromElements(latestAssistantEls);
       const approvals = pushApprovalsIfChanged(false);
+      trace('media_captured', { attachmentCount: attachments.length });
 
       if (turnError && !lastCombinedText && attachments.length === 0) {
         throw Object.assign(new Error(turnError), { code: 'MUSE_ERROR' });
       }
       if (!lastCombinedText && attachments.length === 0 && approvals.length === 0) {
+        trace('reply_deadline', { anchored: finalResolved.anchored, nativeConfirmed: deliveryAnchored });
         throw Object.assign(new Error(`Meta Muse 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'TIMEOUT' });
       }
 
@@ -1204,7 +1210,7 @@
         tabUrl: location.href,
         authState: detectAuthStateSync(),
       };
-      trace('content_done', { anchored: finalResolved.anchored });
+      trace('content_done', { anchored: finalResolved.anchored, nativeConfirmed: deliveryAnchored, replyChars: lastCombinedText.length, attachmentCount: attachments.length, approvalCount: approvals.length });
       try {
         chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });
       } catch {}

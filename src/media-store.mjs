@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { logger, diagnostic } from './logger.mjs';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_CACHED_METADATA = 200;
@@ -53,11 +54,12 @@ export class MediaStore {
     this._meta = new Map();
   }
 
-  saveBuffer(buf, origName = 'image') {
-    if (!Buffer.isBuffer(buf) || buf.length === 0) throw new Error('图片内容为空');
-    if (buf.length > MAX_IMAGE_BYTES) throw new Error('图片超过 10MB 限制');
+  saveBuffer(buf, origName = 'image', context = {}) {
+    const rejectMedia = (reasonCode,message) => { logger.warn('media',diagnostic('MEDIA_STORE',{...context,result:'rejected',reasonCode})); throw new Error(message); };
+    if (!Buffer.isBuffer(buf) || buf.length === 0) rejectMedia('EMPTY_IMAGE','图片内容为空');
+    if (buf.length > MAX_IMAGE_BYTES) rejectMedia('IMAGE_LIMIT','图片超过 10MB 限制');
     const mime = detectImageMime(buf);
-    if (!mime) throw new Error('仅支持 PNG / JPG / GIF / WebP 图片');
+    if (!mime) rejectMedia('INVALID_MIME','仅支持 PNG / JPG / GIF / WebP 图片');
 
     const ext = MIME_TO_EXT[mime];
     const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
@@ -65,7 +67,8 @@ export class MediaStore {
     fs.mkdirSync(this.dir, { recursive: true });
     const filePath = path.join(this.dir, id);
 
-    if (fs.existsSync(filePath)) {
+    const alreadyStored = fs.existsSync(filePath);
+    if (alreadyStored) {
       const now = new Date();
       try { fs.utimesSync(filePath, now, now); } catch {}
     } else {
@@ -88,6 +91,7 @@ export class MediaStore {
     this._meta.delete(id);
     this._meta.set(id, item);
     while (this._meta.size > MAX_CACHED_METADATA) this._meta.delete(this._meta.keys().next().value);
+    logger.debug('media',diagnostic('MEDIA_STORE',{...context,result:alreadyStored?'deduplicated':'stored',bytes:buf.length}));
     return item;
   }
 
@@ -101,18 +105,26 @@ export class MediaStore {
     return this.saveBuffer(Buffer.from(b64, 'base64'), origName);
   }
 
-  async saveFromUrl(remoteUrl, { headers = {}, timeoutMs = 15000, redirect = 'follow' } = {}) {
+  async saveFromUrl(remoteUrl, { headers = {}, timeoutMs = 15000, redirect = 'follow', diagnosticContext = {} } = {}) {
+    const startedAt=Date.now();
+    logger.debug('media',diagnostic('MEDIA_FETCH',{...diagnosticContext,stage:'started',timeoutMs}));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(remoteUrl, { headers, signal: controller.signal, redirect });
+      logger.debug('media',diagnostic('MEDIA_FETCH',{...diagnosticContext,stage:'response',statusCode:res.status,elapsedMs:Date.now()-startedAt}));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = await readResponseWithLimit(res, MAX_IMAGE_BYTES);
       let urlName = 'image';
       try {
         urlName = path.basename(new URL(remoteUrl).pathname) || 'image';
       } catch {}
-      return this.saveBuffer(buf, urlName);
+      const stored=this.saveBuffer(buf,urlName,diagnosticContext);
+      logger.debug('media',diagnostic('MEDIA_FETCH',{...diagnosticContext,result:'stored',bytes:buf.length,elapsedMs:Date.now()-startedAt}));
+      return stored;
+    } catch (err) {
+      logger.warn('media',diagnostic('MEDIA_FETCH',{...diagnosticContext,result:'error',reasonCode:err?.name==='AbortError'?'TIMEOUT':'FETCH_OR_VALIDATION_FAILED',elapsedMs:Date.now()-startedAt}));
+      throw err;
     } finally {
       clearTimeout(timer);
     }

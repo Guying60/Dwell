@@ -269,23 +269,37 @@ function toast(text, type = 'info', ms = 2600) {
   }, ms);
 }
 
+// Local console only. Fixed transition codes, no payloads, URLs or IDs; bound
+// both duplicate transitions and total diagnostic output for long-lived tabs.
+const webDiagnosticStates = new Map();
+let webDiagnosticCount = 0;
+function webDiagnostic(channel, result) {
+  if (webDiagnosticCount >= 100 || webDiagnosticStates.get(channel) === result) return;
+  webDiagnosticStates.set(channel, result);
+  webDiagnosticCount++;
+  console.debug('[qunxi]', channel, result);
+}
+
 function connect() {
   const es = new EventSource('/api/events?compact=1');
   es.onopen = () => {
+    webDiagnostic('SSE', 'connected');
     S.sse = 'open';
     if (S.state) scheduleState(S.state);
   };
   es.onerror = () => {
+    webDiagnostic('SSE', 'reconnecting');
     S.sse = 'reconnecting';
     S.ready = false; // re-render full transcript when the stream comes back
     if (S.state) scheduleState(S.state);
   };
   es.onmessage = (e) => {
     let evt;
-    try { evt = JSON.parse(e.data); } catch { return; }
+    try { evt = JSON.parse(e.data); } catch { webDiagnostic('SSE_FRAME', 'invalid_json'); return; }
     if (evt.type === 'state') {
       S.sse = 'open';
       const reconnected = !S.ready;
+      if (reconnected) webDiagnostic('SSE', 'state_restored');
       const historyScope = scopeKey(evt.payload.qq);
       const changedScope = S.historyScope !== historyScope;
       const changedVersion = S.historyVersion != null && evt.payload.historyVersion != null && S.historyVersion !== evt.payload.historyVersion;
@@ -1462,11 +1476,13 @@ async function ensureComposerScope(qq, reconnected = false) {
     el.input.value = draft.meta.text;
     S.pendingImgs = previews;
     S.draftReady = true;
+    webDiagnostic('DRAFT_RESTORE', draft.meta.pending ? 'pending' : 'ready');
     renderAttachments(); autosize(); syncSend();
     if (draft.meta.pending) void checkPending();
   } catch (err) {
     if (generation !== scopeGeneration) return;
     S.draftError = true;
+    webDiagnostic('DRAFT_RESTORE', 'failed');
     toast(`草稿恢复失败：${err.message}`, 'err', 6500);
     syncSend();
   } finally { if (generation === scopeGeneration) loadingScope = null; }
@@ -1474,8 +1490,8 @@ async function ensureComposerScope(qq, reconnected = false) {
 
 function saveDraftText() {
   if (!S.draftReady || !S.draft || S.draft.meta.pending) return;
-  try { S.draft.text(el.input.value); S.draftError = false; }
-  catch { S.draftError = true; }
+  try { S.draft.text(el.input.value); if (S.draftError) webDiagnostic('DRAFT_SAVE', 'recovered'); S.draftError = false; }
+  catch { S.draftError = true; webDiagnostic('DRAFT_SAVE', 'failed'); }
 }
 
 async function checkPending() {
@@ -1488,11 +1504,13 @@ async function checkPending() {
     if (!res.ok || !status.ok || status.clientMessageId !== pending.id) throw new Error(status.error || '无法读取提交记录');
     if (status.accepted) {
       await draft.accept(pending.id);
+      webDiagnostic('DRAFT_RECONCILE', 'accepted');
       if (S.draft === draft) { el.input.value = draft.meta.text; if (pending.useDraft) S.pendingImgs = []; S.pendingState = null; S.draftError = false; }
     } else if (S.draft === draft) {
       S.pendingState = Date.now() - pending.createdAt > DRAFT_TTL ? 'unknown' : (['not_found', 'pending', 'unknown'].includes(status.state) ? status.state : 'unknown');
+      webDiagnostic('DRAFT_RECONCILE', S.pendingState);
     }
-  } catch { if (S.draft === draft) S.pendingState = 'unknown'; }
+  } catch { if (S.draft === draft) { S.pendingState = 'unknown'; webDiagnostic('DRAFT_RECONCILE', 'request_failed'); } }
   finally {
     if (S.draft === draft) {
       S.draftBusy = false; renderAttachments(); autosize(); syncSend();

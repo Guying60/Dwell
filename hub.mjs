@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { AvatarStore } from './src/avatar-store.mjs';
 import { BridgeManager } from './src/bridge-manager.mjs';
 import { ConfigStore } from './src/config-store.mjs';
-import { logger } from './src/logger.mjs';
+import { logger, diagnostic, diagnosticError } from './src/logger.mjs';
 import { MediaStore } from './src/media-store.mjs';
 import { OneBotManager } from './src/onebot.mjs';
 import { OpenAIBridgeClient } from './src/openai-bridge.mjs';
@@ -112,16 +112,16 @@ function startTray() {
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE' && !rebinding) {
-    logger.warn('hub', `端口 ${port} 已被占用，直接打开已有控制台`, uiUrl);
+    logger.warn('hub', diagnostic('HUB_STARTUP', { result: 'existing_instance', port, errorCode: 'EADDRINUSE' }));
     if (shouldOpen) openBrowser(uiUrl);
     process.exit(0);
   }
-  logger.error('hub', `中枢启动失败: ${err.message}`, err);
+  logger.error('hub', diagnostic('HUB_STARTUP', { result: 'failed', port, errorCode: diagnosticError(err) }));
   process.exit(1);
 });
 
 server.listen(port, host, () => {
-  logger.info('hub', `QQ 三人 Agent 小群中枢已启动 (${uiUrl})`, `日志目录: ${path.join(__dirname, 'logs')}`);
+  logger.info('hub', diagnostic('HUB_STARTUP', { result: 'listening', port }));
   console.log('======================================================');
   console.log('  QQ 三人 Agent 小群中枢已启动 (零第三方依赖)');
   console.log(`  本地控制台:     ${uiUrl}`);
@@ -159,9 +159,9 @@ function shutdown(exitCode = 0) {
 process.on('SIGINT', () => shutdown(0));
 process.on('SIGTERM', () => shutdown(0));
 process.on('uncaughtException', (err) => {
-  logger.error('hub', `未捕获异常，准备退出: ${err.message}`, err);
+  logger.error('hub', diagnostic('HUB_FATAL', { operation: 'uncaught_exception', errorCode: diagnosticError(err) }));
   shutdown(1);
 });
 process.on('unhandledRejection', (err) => {
-  logger.error('hub', `未处理 Promise 拒绝: ${err?.message || err}`, err);
+  logger.error('hub', diagnostic('HUB_FATAL', { operation: 'unhandled_rejection', errorCode: diagnosticError(err) }));
 });

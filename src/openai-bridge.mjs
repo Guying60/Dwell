@@ -1,4 +1,5 @@
-import { logger } from './logger.mjs';
+import { logger, diagnostic } from './logger.mjs';
+import { randomUUID } from 'node:crypto';
 
 const MAX_REPLY_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -54,10 +55,11 @@ export class OpenAIBridgeClient {
   /**
    * Serializes calls per agent so browser-backed bridges never suffer concurrent tab collisions.
    */
-  sendTurn(promptText, images = [], { requestId = null, onDeliveryStatus = () => {} } = {}) {
+  sendTurn(promptText, images = [], { requestId = null, turnId = requestId || randomUUID(), onDeliveryStatus = () => {} } = {}) {
     if (this._reloadingExtension) return Promise.reject(Object.assign(new Error('浏览器扩展正在重载，请稍后再试'), { deliveryStatus: requestId ? { request_id: requestId, state: 'not_sent', code: 'RELOAD_BUSY' } : null }));
     this._pendingCount += 1;
-    const task = this._queue.then(() => this._doChatCompletion(promptText, images, { requestId, onDeliveryStatus }));
+    logger.debug('bridge',diagnostic('BRIDGE_QUEUE',{agent:this.agentKey,turnId,requestId,stage:'queued',pendingCount:this._pendingCount,imageCount:images.length}));
+    const task = this._queue.then(() => this._doChatCompletion(promptText, images, { requestId, turnId, onDeliveryStatus }));
     this._queue = task.catch(() => {});
     return task.finally(() => {
       this._pendingCount = Math.max(0, this._pendingCount - 1);
@@ -119,9 +121,11 @@ export class OpenAIBridgeClient {
     return out;
   }
 
-  async _uploadViaV1Uploads(baseUrl, resolvedImages, signal) {
+  async _uploadViaV1Uploads(baseUrl, resolvedImages, signal, context = {}) {
     const ids = [];
     for (const img of resolvedImages) {
+      const uploadAt=Date.now();
+      logger.debug('bridge',diagnostic('BRIDGE_MEDIA',{...context,operation:'upload',stage:'started',bytes:img.buf.length}));
       const res = await fetch(`${baseUrl}/uploads`, {
         method: 'POST',
         headers: {
@@ -133,6 +137,7 @@ export class OpenAIBridgeClient {
         body: img.buf,
         signal,
       });
+      logger.debug('bridge',diagnostic('BRIDGE_MEDIA',{...context,operation:'upload',stage:'response',statusCode:res.status,elapsedMs:Date.now()-uploadAt}));
       if (res.status === 404 || res.status === 405) return null;
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
@@ -145,7 +150,7 @@ export class OpenAIBridgeClient {
     return ids.length > 0 ? ids : null;
   }
 
-  async _extractReplyImages(data, replyText, baseUrl) {
+  async _extractReplyImages(data, replyText, baseUrl, context = {}) {
     if (!this.mediaStore) return [];
     const out = [];
     const authHeaders = this._authHeaders();
@@ -181,9 +186,9 @@ export class OpenAIBridgeClient {
         if (seenDescriptors.has(dl.href) || (idKey && seenDescriptors.has(idKey))) continue;
         seenDescriptors.add(dl.href);
         if (idKey) seenDescriptors.add(idKey);
-        add(await this.mediaStore.saveFromUrl(dl.href, { headers: authHeaders, redirect: 'error' }));
+        add(await this.mediaStore.saveFromUrl(dl.href, { headers: authHeaders, redirect: 'error', diagnosticContext:context }));
       } catch (err) {
-        logger.warn('bridge', `[${this.agentKey}] 回传图片提取失败: ${err.message}`);
+        logger.warn('bridge', diagnostic('BRIDGE_MEDIA',{...context,operation:'reply_attachment',result:'error',reasonCode:'ATTACHMENT_FETCH_FAILED'}));
       }
     }
 
@@ -194,17 +199,18 @@ export class OpenAIBridgeClient {
         if (seenDescriptors.has(imgUrl)) continue;
         seenDescriptors.add(imgUrl);
         const headers = isSameOrigin(imgUrl, origin) ? authHeaders : {};
-        add(await this.mediaStore.saveFromUrl(imgUrl, { headers }));
+        add(await this.mediaStore.saveFromUrl(imgUrl, { headers, diagnosticContext:context }));
       } catch (err) {
-        logger.debug('bridge', `[${this.agentKey}] Markdown 图片拉取失败: ${err.message}`);
+        logger.debug('bridge', diagnostic('BRIDGE_MEDIA',{...context,operation:'markdown_image',result:'error',reasonCode:'IMAGE_FETCH_FAILED'}));
       }
     }
 
     return out;
   }
 
-  async _doChatCompletion(promptText, images = [], { requestId = null, onDeliveryStatus = () => {} } = {}) {
+  async _doChatCompletion(promptText, images = [], { requestId = null, turnId = requestId || randomUUID(), onDeliveryStatus = () => {} } = {}) {
     const t0 = Date.now();
+    const trace = {agent:this.agentKey,turnId,requestId};
     const baseUrl = this._baseUrl();
     if (!baseUrl) throw Object.assign(new Error(`[${this.agentKey}] 未配置 openai_base_url`), { deliveryStatus: requestId ? { request_id: requestId, state: 'not_sent', code: 'BRIDGE_NOT_CONFIGURED' } : null });
 
@@ -213,7 +219,7 @@ export class OpenAIBridgeClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const resolvedImages = this._resolveImages(images);
-    logger.debug('bridge', `[${this.agentKey}] 发送请求`, `${url} (${promptText.length} chars, ${resolvedImages.length} imgs)`);
+    logger.debug('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'prepared',textLength:promptText.length,imageCount:resolvedImages.length,count:images.length,timeoutMs}));
 
     // Receipts are supported only by the two authenticated, native loopback bridges.
     let receiptEndpoint = null;
@@ -231,7 +237,7 @@ export class OpenAIBridgeClient {
       const next = { request_id: requestId, state: raw.state };
       if (/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(raw.task_id || '')) next.task_id = raw.task_id;
       if (/^[A-Z0-9_]{1,64}$/.test(raw.code || '')) next.code = raw.code;
-      if (JSON.stringify(next) !== JSON.stringify(receipt)) { receipt = next; onDeliveryStatus(receipt); }
+      if (JSON.stringify(next) !== JSON.stringify(receipt)) { receipt = next; logger.debug('bridge',diagnostic('BRIDGE_RECEIPT',{...trace,taskId:receipt.task_id,status:receipt.state,reasonCode:receipt.code,elapsedMs:Date.now()-t0})); onDeliveryStatus(receipt); }
     };
     const readReceipt = async () => {
       if (!receiptEndpoint || polling) return;
@@ -253,7 +259,7 @@ export class OpenAIBridgeClient {
 
       if (resolvedImages.length > 0) {
         if (this._uploadMode() === 'v1_uploads') {
-          fileIds = await this._uploadViaV1Uploads(baseUrl, resolvedImages, controller.signal);
+          fileIds = await this._uploadViaV1Uploads(baseUrl, resolvedImages, controller.signal, trace);
         }
         if (!fileIds) {
           userContent = [
@@ -295,7 +301,7 @@ export class OpenAIBridgeClient {
       else delete body.delivery_request_id;
       if (receiptEndpoint) receiptPoll = setInterval(() => { void readReceipt(); }, 700);
       dispatched = true;
-
+      logger.debug('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'dispatched',mode:fileIds?'v1_uploads':resolvedImages.length?'image_url':'text',imageCount:resolvedImages.length}));
       const res = await fetch(url, {
         method: 'POST',
         headers,
@@ -303,6 +309,7 @@ export class OpenAIBridgeClient {
         signal: controller.signal,
       });
 
+      logger.debug('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'http_response',statusCode:res.status,elapsedMs:Date.now()-t0}));
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         if (receiptEndpoint) { try { const data = JSON.parse(errText); report(data.delivery_status || data.error?.delivery_status); } catch {} }
@@ -312,7 +319,7 @@ export class OpenAIBridgeClient {
       const data = await res.json();
       if (receiptEndpoint) { report(data.delivery_status); await readReceipt(); }
       const content = extractReplyText(data);
-      const replyImages = await this._extractReplyImages(data, content, baseUrl);
+      const replyImages = await this._extractReplyImages(data, content, baseUrl, trace);
       const needsApproval = Boolean(data?.needs_approval || data?.needsApproval);
       const probe = this._healthProbe();
       this._lastHealth = {
@@ -328,10 +335,7 @@ export class OpenAIBridgeClient {
           : {}),
         ...(probe === 'gemini_bridge' ? { extensionConnected: true } : {}),
       };
-      logger.info(
-        'bridge',
-        `[${this.agentKey}] 回复完成 (${Date.now() - t0}ms, ${content.length} 字${replyImages.length ? `, ${replyImages.length} 图` : ''}${needsApproval ? ', 等待授权' : ''})`,
-      );
+      logger.info('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'terminal',result:needsApproval?'approval':'completed',elapsedMs:Date.now()-t0,textLength:content.length,imageCount:replyImages.length}));
       return { text: content, images: replyImages, needsApproval, ...(requestId ? { deliveryStatus: receipt || { request_id: requestId, state: 'unknown', code: 'NO_NATIVE_RECEIPT' } } : {}) };
     } catch (err) {
       if (requestId) {
@@ -340,7 +344,7 @@ export class OpenAIBridgeClient {
       }
       const msg = err?.name === 'AbortError' ? `请求超时 (${Math.round(timeoutMs / 1000)}s)` : err?.message || String(err);
       this._lastHealth = { ...this._lastHealth, ok: false, checkedAt: Date.now(), detail: msg };
-      logger.error('bridge', `[${this.agentKey}] 调用失败 (${Date.now() - t0}ms)`, msg);
+      logger.error('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'terminal',result:'error',elapsedMs:Date.now()-t0,reasonCode:err?.name==='AbortError'?'TIMEOUT':(receipt?.code||(!dispatched?'PRE_SUBMIT_FAILED':'HTTP_OR_TRANSPORT_ERROR'))}));
       throw Object.assign(new Error(`[${this.agentKey}] ${msg}`), { deliveryStatus: receipt });
     } finally {
       if (receiptPoll) clearInterval(receiptPoll);
@@ -531,7 +535,7 @@ export class OpenAIBridgeClient {
       }
       return null;
     } catch (err) {
-      logger.debug('bridge', `[${this.agentKey}] 主动消息拉取失败: ${err.message}`);
+      // Routine proactive poll failures are not logged to avoid heartbeat noise.
       return null;
     } finally {
       clearTimeout(timer);

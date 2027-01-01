@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { ApprovalManager } from './approval-manager.mjs';
 import { normalizeConfig } from './config-store.mjs';
-import { logger } from './logger.mjs';
+import { logger, diagnostic } from './logger.mjs';
+const routeDiag = (code, fields) => logger.debug('orchestrator', diagnostic(code, fields));
 import { TranscriptStore } from './transcript-store.mjs';
 
 const PASS_REGEX =
@@ -174,12 +175,12 @@ export class GroupOrchestrator extends EventEmitter {
 
     this.approvals.on('added', (approval) => {
       this._withTurnWork(() => this._handleApprovalAdded(approval)).catch((err) => {
-        logger.warn('approval', `广播审批提醒异常: ${err.message}`);
+        logger.warn('approval', diagnostic('APPROVAL_NOTICE', { result:'error', reasonCode:'NOTICE_FAILED' }));
       });
     });
     this.approvals.on('resolved', (payload) => {
       this._withTurnWork(() => this._handleApprovalResolved(payload)).catch((err) => {
-        logger.warn('approval', `广播审批结果异常: ${err.message}`);
+        logger.warn('approval', diagnostic('APPROVAL_NOTICE', { result:'error', reasonCode:'RESULT_NOTICE_FAILED' }));
       });
     });
     this.approvals.on('cleared', (approval) => {
@@ -231,7 +232,7 @@ export class GroupOrchestrator extends EventEmitter {
       }
       return true;
     } catch (err) {
-      logger.warn('approval', `发送 QQ 授权通知失败: ${err.message}`);
+      logger.warn('approval', diagnostic('QQ_FORWARD', { agent: senderKey, result:'error', reasonCode:'APPROVAL_NOTICE_FAILED' }));
       return false;
     }
   }
@@ -295,7 +296,7 @@ export class GroupOrchestrator extends EventEmitter {
       const intervalMs = Math.max(5000, poll.interval_ms || 20000);
       const timer = setInterval(() => {
         this._pollAgentProactive(agentKey).catch((err) => {
-          logger.warn('orchestrator', `主动消息轮询异常 (${agentKey}): ${err.message}`);
+          /* Poll failures are reflected in health; avoid repeated per-poll diagnostic noise. */
         });
       }, intervalMs);
       timer.unref();
@@ -595,7 +596,7 @@ export class GroupOrchestrator extends EventEmitter {
         try {
           out.push(await this.mediaStore.saveFromUrl(item));
         } catch (err) {
-          logger.warn('orchestrator', `下载 QQ 图片失败: ${err.message}`, item.slice(0, 120));
+          logger.warn('orchestrator', diagnostic('MEDIA_INBOUND', { result:'error', reasonCode:'FETCH_FAILED' }));
         }
       }
     }
@@ -615,20 +616,22 @@ export class GroupOrchestrator extends EventEmitter {
   async _handleIncomingGroupMessage(evt) {
     if (this._stopped || this._controlShutdownPending) return;
     const originalOwner = this.config.qq.owner_qq, originalGroup = this.config.qq.group_id;
-    if (Number(evt.groupId) !== originalGroup) return;
+    const source = evt.isSimulated ? 'simulator' : 'qq';
+    if (Number(evt.groupId) !== originalGroup) { routeDiag('MESSAGE_INGRESS',{source,result:'ignored',reasonCode:'GROUP_MISMATCH'}); return; }
     const rawImages = Array.isArray(evt.images) ? evt.images : [];
     const text = String(evt.text || '').trim() || (rawImages.length > 0 ? '[图片]' : '');
-    if (!text) return;
-
-    if (this._isDuplicateEvent({ ...evt, text })) return;
+    if (!text) { routeDiag('MESSAGE_INGRESS',{source,result:'ignored',reasonCode:'EMPTY'}); return; }
+    routeDiag('MESSAGE_INGRESS',{source,stage:'received',imageCount:rawImages.length,textLength:text.length});
+    if (this._isDuplicateEvent({ ...evt, text })) { routeDiag('MESSAGE_INGRESS',{source,result:'ignored',reasonCode:'DUPLICATE'}); return; }
 
     const senderRole = this._identifySenderRole(evt.userId);
     // Suppress cross-echo of messages our own orchestrator just sent via NapCat
     if (senderRole !== 'owner' && senderRole !== 'other') {
-      if (this._matchesSelfSent(senderRole, text, evt.messageId)) return;
+      if (this._matchesSelfSent(senderRole, text, evt.messageId)) { routeDiag('MESSAGE_INGRESS',{source,agent:senderRole,result:'ignored',reasonCode:'SELF_ECHO'}); return; }
     }
 
     const images = await this._normalizeIncomingImages(rawImages);
+    if (rawImages.length) routeDiag('MEDIA_INBOUND',{source,stage:'normalized',count:rawImages.length,imageCount:images.length});
     if (this._stopped || this._controlShutdownPending || originalGroup !== this.config.qq.group_id || originalOwner !== this.config.qq.owner_qq) return;
     const senderName = this._resolveSenderName(senderRole, evt.senderName);
 
@@ -666,7 +669,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     // Owner slash commands execute immediately and are never forwarded to agents
     if (senderRole === 'owner' && text.startsWith('/') && images.length === 0) {
-      if (await this._handleSlashCommand(text, evt.isSimulated)) { evt.onAccepted?.(null); return; }
+      if (await this._handleSlashCommand(text, evt.isSimulated)) { routeDiag('MESSAGE_INGRESS',{source,result:'handled',reasonCode:'OWNER_COMMAND'}); evt.onAccepted?.(null); return; }
     }
 
     const deliveryId = senderRole === 'owner' ? randomUUID() : null;
@@ -684,6 +687,7 @@ export class GroupOrchestrator extends EventEmitter {
       this.transcriptStore.append(entry);
       // The web acknowledgement and any later native submission are contingent on a durable record.
       this.transcriptStore.flushSync({ strict: true });
+      routeDiag('MESSAGE_STORED',{messageId:deliveryId,historySeq:entry.historySeq,source,imageCount:images.length,textLength:text.length});
       this._emitEvent('message', entry);
     } else this._recordTranscript(entry);
     evt.onAccepted?.(deliveryId);
@@ -700,6 +704,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     if (this.config.routing.paused) {
+      routeDiag('ROUTE_DECISION',{messageId:deliveryId,source,result:'queued',reasonCode:'PAUSED'});
       this.recordSystemNotice('当前处于暂停状态，消息已记录到未读缓冲但未触发回复', 'info');
       return;
     }
@@ -712,6 +717,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     const debounceMs = this.config.routing.debounce_ms;
+    routeDiag('ROUTE_DECISION',{messageId:deliveryId,source,stage:'scheduled',targetCount:this._pendingHumanMentions.size,elapsedMs:debounceMs});
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
     if (debounceMs === 0) {
       await this._flushHumanTurn();
@@ -731,6 +737,7 @@ export class GroupOrchestrator extends EventEmitter {
     const epoch = this.conversationEpoch;
 
     if (mentions.length === 1) {
+      routeDiag('ROUTE_DECISION',{agent:mentions[0],stage:'selected',reasonCode:'MENTION'});
       await this._runAgentTurn(mentions[0], {
         required: true,
         allowFollowUp: true,
@@ -741,6 +748,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     const ordered = this._pickOrderedAgents();
+    if (ordered[0]) routeDiag('ROUTE_DECISION',{agent:ordered[0],stage:'selected',reasonCode:mentions.length>=2?'BOTH_MENTIONED':'DEFAULT',targetCount:mentions.length>=2?2:1});
     if (mentions.length >= 2) {
       await this._runAgentTurn(ordered[0], {
         required: true,
@@ -771,6 +779,7 @@ export class GroupOrchestrator extends EventEmitter {
 
   async _runAgentTurn(agentKey, opts) {
     return this._withTurnWork(async () => {
+    routeDiag('TURN_QUEUE',{agent:agentKey,stage:'queued',mode:opts.retryEntry?'retry':opts.isBotToBotTurn?'bot_to_bot':'human',queueDepth:this.unread[agentKey]?.length||0});
     const turnTask = this._turnQueues[agentKey].then(() => this._executeSingleTurn(agentKey, opts));
     this._turnQueues[agentKey] = turnTask.catch(() => {});
     const result = await turnTask;
@@ -804,7 +813,11 @@ export class GroupOrchestrator extends EventEmitter {
     }
     if (!changed.length) return;
     this.transcriptStore.update(changed, { strict });
-    for (const entry of changed) this._emitEvent('delivery', { id: entry.id, historySeq: entry.historySeq, historyScope: entry.historyScope, deliveries: entry.deliveries });
+    for (const entry of changed) {
+      const d=entry.deliveries[agentKey];
+      routeDiag('DELIVERY_STATE',{messageId:entry.id,historySeq:entry.historySeq,agent:agentKey,attempt:d.attempt,requestId:d.requestId,taskId:d.taskId,status:d.state,result:d.reply,reasonCode:d.code});
+      this._emitEvent('delivery', { id: entry.id, historySeq: entry.historySeq, historyScope: entry.historyScope, deliveries: entry.deliveries });
+    }
   }
 
   retryOwnerMessage(id, agentKey, attempt) {
@@ -820,6 +833,7 @@ export class GroupOrchestrator extends EventEmitter {
     catch (err) { Object.assign(d, old); throw err; }
     // Retry just this original owner message and its attachments. No new transcript entry,
     // no automatic inter-agent follow-up, no global epoch/round reset.
+    routeDiag('MESSAGE_RETRY',{messageId:entry.id,agent:agentKey,attempt,stage:'accepted',imageCount:entry.images?.length||0});
     const pending = this._runAgentTurn(agentKey, { required: true, allowFollowUp: false, isBotToBotTurn: false, epoch: this.conversationEpoch, retryEntry: entry });
     pending.catch(err => this.recordSystemNotice(`重试失败: ${err.message}`, 'error'));
     return { ok: true };
@@ -827,12 +841,14 @@ export class GroupOrchestrator extends EventEmitter {
 
   async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch, retryEntry = null }) {
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
+      routeDiag('TURN_QUEUE',{agent:agentKey,result:'skipped',reasonCode:'ROUTING_CHANGED'});
       if (retryEntry) this._updateDeliveries([retryEntry], agentKey, { state: 'not_sent', code: 'ROUTING_CHANGED' });
       return { published: false, followUpKey: null };
     }
 
     const maxHops = this.config.routing.max_bot_hops;
     if (isBotToBotTurn && this.botHops >= maxHops) {
+      routeDiag('TURN_QUEUE',{agent:agentKey,result:'skipped',reasonCode:'HOP_LIMIT',count:this.botHops});
       if (maxHops > 0) {
         this.recordSystemNotice(
           `触发防死循环熔断（已连续互聊 ${this.botHops}/${maxHops} 轮），等待主人再次发言`,
@@ -843,7 +859,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     const items = retryEntry ? [{ senderRole: 'owner', senderName: retryEntry.senderName, text: retryEntry.text, images: retryEntry.images, deliveryId: retryEntry.id }] : this.unread[agentKey].filter(m => !m.deliveryId || this._deliveryEntries(agentKey, [m])[0]?.deliveries[agentKey].state === 'queued');
-    if (items.length === 0) return { published: false, followUpKey: null };
+    if (items.length === 0) { routeDiag('TURN_QUEUE',{agent:agentKey,result:'skipped',reasonCode:'EMPTY_QUEUE'}); return { published: false, followUpKey: null }; }
     const lastSeq = retryEntry ? null : items[items.length - 1]._seq;
 
     const agentCfg = this.config.agents[agentKey];
@@ -868,14 +884,14 @@ export class GroupOrchestrator extends EventEmitter {
     this._thinkingCounts[agentKey] += 1;
     let turnResult, bridgeCalled = false, failure = null;
     try {
-      logger.debug('orchestrator', 'REPLY_STATE', JSON.stringify({ agent: agentKey, turnId, stage: 'started', replying: this._thinkingCounts[agentKey] }));
+      routeDiag('REPLY_STATE',{agent:agentKey,turnId,requestId,stage:'started',replying:this._thinkingCounts[agentKey],count:items.length,imageCount:batchImages.length});
       this._emitEvent('state', this.getState());
       this.approvals.poke(agentKey);
       for (const entry of tracked) {
         this._updateDeliveries([entry], agentKey, { state: 'sending', attempt: entry.deliveries[agentKey].attempt + 1, requestId, taskId: null, code: null, reply: 'pending' }, { strict: true });
       }
       bridgeCalled = true;
-      turnResult = await bridge.sendTurn(prompt, batchImages, { requestId, onDeliveryStatus: applyReceipt });
+      turnResult = await bridge.sendTurn(prompt, batchImages, { requestId, turnId, onDeliveryStatus: applyReceipt });
       applyReceipt(turnResult?.deliveryStatus);
     } catch (err) {
       failure = err instanceof Error ? err : new Error(String(err || '桥接调用异常'));
@@ -884,7 +900,7 @@ export class GroupOrchestrator extends EventEmitter {
       // receipt/store operation or an approval poll fails. QQ forwarding is separate.
       this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
       const pass = !failure && isPassReply(cleanAgentReply(turnResult?.text, agentCfg.display_name)) && !turnResult?.images?.length;
-      logger.debug('orchestrator', 'REPLY_STATE', JSON.stringify({ agent: agentKey, turnId, stage: 'terminal', result: failure ? (bridgeCalled ? 'error' : 'not_started') : turnResult?.needsApproval ? 'approval' : pass ? 'pass' : 'reply', elapsedMs: Date.now() - startedAt, replying: this._thinkingCounts[agentKey] }));
+      routeDiag('REPLY_STATE',{agent:agentKey,turnId,requestId,stage:'terminal',result:failure?(bridgeCalled?'error':'not_started'):turnResult?.needsApproval?'approval':pass?'pass':'reply',elapsedMs:Date.now()-startedAt,replying:this._thinkingCounts[agentKey],imageCount:turnResult?.images?.length||0});
       if (!this._stopped) this._emitEvent('state', this.getState());
     }
 
@@ -939,13 +955,14 @@ export class GroupOrchestrator extends EventEmitter {
       epoch,
       images: replyImages,
       consumeUpToSeq: lastSeq,
+      turnId,
     });
   }
 
   async _deliverAgentReply(
     agentKey,
     replyText,
-    { source, allowFollowUp, isBotToBotTurn, epoch, images = [], consumeUpToSeq = null },
+    { source, allowFollowUp, isBotToBotTurn, epoch, images = [], consumeUpToSeq = null, turnId = randomUUID() },
   ) {
     const agentCfg = this.config.agents[agentKey];
     const chunks = splitMessage(replyText, this.config.routing.max_chunk_chars);
@@ -975,6 +992,7 @@ export class GroupOrchestrator extends EventEmitter {
       .filter(Boolean);
 
     let deliveredToQq = false;
+    routeDiag('QQ_FORWARD',{agent:agentKey,turnId,stage:'prepared',imageCount:sendableImages.length,count:images.length,chunkCount:chunks.length});
     if (this._canTryQq(agentKey)) {
       const sendList = chunks.length > 0 ? chunks : [''];
       for (let i = 0; i < sendList.length; i += 1) {
@@ -987,6 +1005,8 @@ export class GroupOrchestrator extends EventEmitter {
           this._recordSelfSent(agentKey, `${chunkText}${'[图片]'.repeat(imgsForChunk.length)}`);
         }
 
+        const chunkAt=Date.now();
+        routeDiag('QQ_FORWARD',{agent:agentKey,turnId,stage:'chunk_started',chunkIndex:i+1,chunkCount:sendList.length,imageCount:imgsForChunk.length,textLength:chunkText.length});
         try {
           const res = await this.onebot.sendGroupMessage(
             agentKey,
@@ -994,19 +1014,23 @@ export class GroupOrchestrator extends EventEmitter {
             chunkText,
             null,
             imgsForChunk,
+            {turnId,chunkIndex:i+1},
           );
           if (res?.message_id != null) {
             this._recordSelfSentMessageId(String(res.message_id));
           }
           deliveredToQq = true;
+          routeDiag('QQ_FORWARD',{agent:agentKey,turnId,result:'sent',chunkIndex:i+1,elapsedMs:Date.now()-chunkAt});
           if (i < sendList.length - 1) await sleep(1200);
         } catch (err) {
+          routeDiag('QQ_FORWARD',{agent:agentKey,turnId,result:'error',chunkIndex:i+1,elapsedMs:Date.now()-chunkAt,reasonCode:'SEND_FAILED'});
           this.recordSystemNotice(`通过 OneBot(${agentKey}) 发送失败: ${err.message}`, 'error');
           if (!this._canTryQq(agentKey)) break;
         }
       }
     }
 
+    routeDiag('QQ_FORWARD',{agent:agentKey,turnId,stage:'complete',result:deliveredToQq?'qq_sent':'web_only',imageCount:images.length});
     const now = Date.now();
     const displayBody = replyText || '[图片]';
     this._recordTranscript({
@@ -1245,10 +1269,12 @@ export class GroupOrchestrator extends EventEmitter {
   _pushUnread(agentKey, item) {
     const maxLen = this.config.routing.max_unread_context;
     this.unread[agentKey].push({ ...item, _seq: ++this._unreadSeq });
+    routeDiag('UNREAD_QUEUE',{agent:agentKey,messageId:item.deliveryId,stage:'queued',queueDepth:this.unread[agentKey].length});
     if (this.unread[agentKey].length > maxLen) {
       const dropped = this._deliveryEntries(agentKey, this.unread[agentKey].slice(0, -maxLen)).filter(e => e.deliveries[agentKey].state === 'queued');
       this._updateDeliveries(dropped, agentKey, { state: 'not_sent', code: 'QUEUE_LIMIT' });
       this.unread[agentKey] = this.unread[agentKey].slice(-maxLen);
+      routeDiag('UNREAD_QUEUE',{agent:agentKey,result:'trimmed',reasonCode:'QUEUE_LIMIT',queueDepth:this.unread[agentKey].length,count:dropped.length});
     }
   }
 
@@ -1325,11 +1351,12 @@ export class GroupOrchestrator extends EventEmitter {
 
   _recordTranscript(entry) {
     this.transcriptStore.append(entry);
+    routeDiag('MESSAGE_STORED',{historySeq:entry.historySeq,agent:['muse','gemini'].includes(entry.role)?entry.role:undefined,source:entry.source,imageCount:entry.images?.length||0,textLength:entry.text?.length||0});
     this._emitEvent('message', entry);
   }
 
   recordSystemNotice(text, level = 'info', extra = {}) {
-    logger.log(level === 'error' || level === 'warn' ? level : 'info', 'orchestrator', text);
+    logger.log(level === 'error' || level === 'warn' ? level : 'info', 'orchestrator', diagnostic('SYSTEM_NOTICE',{status:level,stage:'created'}));
     if (this._stopped) return;
     this._recordTranscript({
       role: 'system',

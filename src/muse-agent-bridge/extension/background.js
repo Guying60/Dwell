@@ -18,6 +18,16 @@ let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
 let cachedApprovals = [];
+// Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
+chrome.tabs.onUpdated?.addListener((id, change) => {
+  if (id !== activeTabInfo.tabId) return;
+  const state = { type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId: id };
+  for (const key of ['frozen', 'discarded']) if (typeof change[key] === 'boolean') state[key] = change[key];
+  if ('frozen' in state || 'discarded' in state) sendWs(state);
+});
+chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  if (tabId === activeTabInfo.tabId) sendWs({ type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId, active: true });
+});
 let reloadScheduled = false;
 let reloadAcked = false;
 let reloadBinding = null;

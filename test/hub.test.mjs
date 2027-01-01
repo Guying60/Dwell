@@ -313,7 +313,7 @@ test('end-to-end: dual NapCat dedup, 3-way banter, anti-loop circuit breaker, [P
   assert.ok(Array.isArray(logsRes.logs) && logsRes.logs.length > 0);
   const logDl = await fetch(`http://127.0.0.1:${hubPort}/api/logs/download`);
   assert.equal(logDl.status, 200);
-  assert.match(await logDl.text(), /前端保存配置并生效/);
+  assert.match(await logDl.text(), /CONFIG_SAVE.*"result":"ok"/);
 
   // Setup status API reflects live config, bridges & NapCat state
   const setupRes = await fetch(`http://127.0.0.1:${hubPort}/api/setup`).then((r) => r.json());
@@ -743,10 +743,14 @@ test('regressions: SSE survives host rebind, malformed media paths return 400/40
   };
 
   assert.equal((await nextEvent()).type, 'state');
+  const connectedEvt = await nextEvent();
+  assert.equal(connectedEvt.type, 'log');
+  assert.match(connectedEvt.payload.message, /SSE_CONNECTION.*"stage":"connected"/);
   orchestrator.recordSystemNotice('重绑后实时广播正常', 'info');
   const logEvt = await nextEvent();
-  const msgEvt = await nextEvent();
   assert.equal(logEvt.type, 'log');
+  let msgEvt = await nextEvent();
+  for (let i = 0; i < 10 && msgEvt.type === 'log'; i++) msgEvt = await nextEvent();
   assert.equal(msgEvt.type, 'message');
   assert.equal(msgEvt.payload.text, '重绑后实时广播正常');
 });

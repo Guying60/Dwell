@@ -1,3 +1,5 @@
+import { logger, diagnostic } from './logger.mjs';
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TTL = 24 * 60 * 60 * 1000;
 const LIMIT = 2000;
@@ -11,12 +13,15 @@ export class DeliveryReceipts {
   }
 
   prune() {
+    let expired=0;
     for (const [id, r] of this.byId) {
       if (r.state !== 'dispatching' && this.now() - r.updated > TTL) {
         this.byId.delete(id);
+        expired++;
         if (r.task_id) this.byTask.delete(r.task_id);
       }
     }
+    if (expired) logger.debug('bridge',diagnostic('DELIVERY_RECEIPT',{stage:'expired',count:expired}));
   }
 
   get(id) {
@@ -26,10 +31,10 @@ export class DeliveryReceipts {
 
   register(id) {
     if (id === undefined) return null;
-    if (typeof id !== 'string' || !UUID.test(id)) throw Object.assign(new Error('Invalid delivery_request_id'), { statusCode: 400 });
+    if (typeof id !== 'string' || !UUID.test(id)) { logger.warn('bridge',diagnostic('DELIVERY_RECEIPT',{result:'rejected',reasonCode:'INVALID_ID',statusCode:400})); throw Object.assign(new Error('Invalid delivery_request_id'), { statusCode: 400 }); }
     this.prune();
-    if (this.byId.has(id)) throw Object.assign(new Error('Delivery request already exists'), { statusCode: 409, deliveryStatus: this.status(this.byId.get(id)) });
-    if (this.byId.size >= LIMIT) throw Object.assign(new Error('Delivery receipt capacity reached'), { statusCode: 503 });
+    if (this.byId.has(id)) { logger.debug('bridge',diagnostic('DELIVERY_RECEIPT',{requestId:id,result:'rejected',reasonCode:'DUPLICATE',statusCode:409})); throw Object.assign(new Error('Delivery request already exists'), { statusCode: 409, deliveryStatus: this.status(this.byId.get(id)) }); }
+    if (this.byId.size >= LIMIT) { logger.warn('bridge',diagnostic('DELIVERY_RECEIPT',{result:'rejected',reasonCode:'CAPACITY',statusCode:503,count:this.byId.size})); throw Object.assign(new Error('Delivery receipt capacity reached'), { statusCode: 503 }); }
     const r = { request_id: id, state: 'dispatching', updated: this.now() };
     this.byId.set(id, r);
     this.onChange(this.status(r));

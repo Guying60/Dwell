@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomicSync } from './config-store.mjs';
-import { logger } from './logger.mjs';
+import { logger, diagnostic, diagnosticError } from './logger.mjs';
 import { detectImageMime } from './media-store.mjs';
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
@@ -108,7 +108,7 @@ export class AvatarStore {
       }
       return clean;
     } catch (err) {
-      logger.warn('avatar', `读取头像配置失败，将使用默认设置: ${err.message}`);
+      logger.warn('avatar', diagnostic('AVATAR_CACHE', { stage: 'load', result: 'failed', errorCode: diagnosticError(err) }));
       return {};
     }
   }
@@ -321,7 +321,7 @@ export class AvatarStore {
       fs.renameSync(tmp, target);
       this._pruneQqDiskCache();
     } catch (err) {
-      logger.warn('avatar', `写入 QQ 头像缓存失败 (${uinStr}): ${err.message}`);
+      logger.warn('avatar', diagnostic('AVATAR_CACHE', { stage: 'save', result: 'failed', errorCode: diagnosticError(err) }));
     }
   }
 
@@ -384,7 +384,7 @@ export class AvatarStore {
       }
     }
     if (lastErr) {
-      logger.warn('avatar', `拉取 QQ 头像失败 (${uinStr}): ${lastErr.message}`);
+      logger.warn('avatar', diagnostic('AVATAR_CACHE', { stage: 'fetch', result: 'failed', errorCode: diagnosticError(lastErr) }));
     }
     return null;
   }

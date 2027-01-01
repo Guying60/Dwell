@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { logger } from './logger.mjs';
+import { logger, diagnostic, diagnosticError } from './logger.mjs';
 
 const FAST_POLL_MS = 1500;
 const IDLE_POLL_MS = 6000;
@@ -29,6 +29,7 @@ export class ApprovalManager extends EventEmitter {
     this._pendingByKey = new Map(); // `${agentKey}:${rawId}` -> entry
     this._pendingByShortId = new Map(); // shortId -> entry
     this._responding = new Set(); // shortIds currently in flight
+    this._pollState = new Map();
     this._timer = null;
     this._polling = false;
     this._started = false;
@@ -61,7 +62,7 @@ export class ApprovalManager extends EventEmitter {
     this._timer = setTimeout(() => {
       this._timer = null;
       this.pollAll()
-        .catch((err) => logger.debug('approval', `轮询审批异常: ${err.message}`))
+        .catch((err) => logger.debug('approval', diagnostic('APPROVAL_POLL', { result: 'failed', errorCode: diagnosticError(err) })))
         .finally(() => this._scheduleNext());
     }, ms);
     this._timer.unref?.();
@@ -115,12 +116,19 @@ export class ApprovalManager extends EventEmitter {
     if (!bridge || typeof bridge.fetchApprovals !== 'function') return;
 
     let res;
+    const pollState = status => {
+      if (this._pollState.get(agentKey) === status) return;
+      this._pollState.set(agentKey, status);
+      logger.debug('approval', diagnostic('APPROVAL_POLL', { agent: agentKey, status }));
+    };
     try {
       res = await bridge.fetchApprovals();
     } catch {
+      pollState('unavailable');
       return;
     }
-    if (!res || !Array.isArray(res.approvals)) return;
+    if (!res || !Array.isArray(res.approvals)) { pollState('unavailable'); return; }
+    pollState('available');
 
     const liveKeys = new Set();
     let changed = false;
@@ -137,7 +145,7 @@ export class ApprovalManager extends EventEmitter {
         try {
           screenshot = this.mediaStore.saveDataUrl(raw.screenshotDataUrl, `approval_${agentKey}.png`);
         } catch (err) {
-          logger.debug('approval', `保存审批截图失败: ${err.message}`);
+          logger.debug('approval', diagnostic('APPROVAL_MEDIA', { agent: agentKey, result: 'failed', errorCode: diagnosticError(err) }));
         }
       }
 
@@ -181,7 +189,7 @@ export class ApprovalManager extends EventEmitter {
       this._pendingByKey.set(compositeKey, entry);
       this._pendingByShortId.set(shortId, entry);
       changed = true;
-      logger.info('approval', `检测到待授权 #${shortId} (${agentKey})`, entry.title);
+      logger.info('approval', diagnostic('APPROVAL_STATE', { agent: agentKey, shortId, stage: 'detected', kind: Object.hasOwn(KIND_LABELS, entry.kind) ? entry.kind : 'other', count: normalizedOptions.length, hasImage: Boolean(screenshot) }));
       this.emit('added', this._toPublic(entry));
     }
 
@@ -193,7 +201,7 @@ export class ApprovalManager extends EventEmitter {
       this._pendingByKey.delete(compositeKey);
       this._pendingByShortId.delete(entry.shortId);
       changed = true;
-      logger.info('approval', `待授权 #${entry.shortId} (${agentKey}) 已在浏览器端完成或关闭`);
+      logger.info('approval', diagnostic('APPROVAL_STATE', { agent: agentKey, shortId: entry.shortId, stage: 'cleared_in_browser', elapsedMs: Math.max(0, Date.now() - entry.detectedAt) }));
       this.emit('cleared', this._toPublic(entry));
     }
 
@@ -269,6 +277,12 @@ export class ApprovalManager extends EventEmitter {
 
     this._responding.add(entry.shortId);
     this.emit('change', this.list());
+    const startedAt = Date.now();
+    const trace = (stage, errorCode) => logger[errorCode ? 'warn' : 'info']('approval', diagnostic('APPROVAL_STATE', {
+      agent: entry.agent, shortId: entry.shortId, stage, elapsedMs: Date.now() - startedAt, errorCode,
+      source: actor === 'web' ? 'web' : 'owner', decision: ['approve','deny','approve_always','always','reject','ok','no'].includes(decision) ? decision : 'option', optionIndex,
+    }));
+    trace('response_requested');
 
     try {
       const res = await bridge.respondApproval({
@@ -288,13 +302,14 @@ export class ApprovalManager extends EventEmitter {
         images: Array.isArray(res?.images) ? res.images : [],
         actor,
       };
-      logger.info('approval', `已处理授权 #${entry.shortId} (${entry.agent})`, payload.clickedLabel);
+      trace('resolved');
       this.emit('resolved', payload);
       this.emit('change', this.list());
       // Trigger quick re-poll in case the agent immediately presents a chained approval step
       this._scheduleNext(this.fastPollMs);
       return payload;
     } catch (err) {
+      trace('response_failed', diagnosticError(err));
       this._responding.delete(entry.shortId);
       this.emit('change', this.list());
       throw err;

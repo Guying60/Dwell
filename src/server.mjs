@@ -7,13 +7,22 @@ import { getAutoStartEnabled, isAutoStartSupported, setAutoStartEnabled } from '
 import { AvatarStore, isValidQqNumber } from './avatar-store.mjs';
 import { ConfigStore } from './config-store.mjs';
 import { streamHistoryExport } from './history-export.mjs';
-import { logger } from './logger.mjs';
+import { logger, diagnostic, diagnosticError } from './logger.mjs';
 import { SetupService } from './setup-service.mjs';
 import { SimulationLedger, SIMULATION_TTL_MS, validSimulationId } from './simulation-ledger.mjs';
 import { acceptWebSocketUpgrade, verifyOneBotToken } from './ws-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(__dirname, 'web');
+const tracedRoutes = new Map([
+  ['/api/simulate','simulate'], ['/api/simulate/status','draft_status'],
+  ['/api/messages/retry','message_retry'], ['/api/history','history_page'],
+  ['/api/history/export','history_export'], ['/api/approvals/respond','approval_respond'],
+  ['/api/control/confirm','control_confirm'], ['/api/action','control_action'],
+  ['/api/setup/action','setup_action'], ['/api/shutdown','shutdown'],
+  ['/api/bridge/reload-extension','extension_reload'], ['/api/config','save_config'],
+  ['/api/events','events'],
+]);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -195,6 +204,7 @@ export function createHubServer({
   const simulateLedger = new SimulationLedger(simulationLedgerPath);
   const pendingSimulation = new Set();
   const controlChallenges = new Map();
+  const draftStates = new Map(); // bounded; repeated status polling emits only on change
   let shutdownRequested = false;
   const CONTROL_TTL = 60000;
   const controlActions = new Set(['clear','reset','shutdown']);
@@ -211,15 +221,20 @@ export function createHubServer({
     for (const [token, record] of controlChallenges) if (record.expires <= controlNow()) controlChallenges.delete(token);
   };
   function requireControl(req, action, body, keys) {
-    if (!isLocalActionRequest(req, 'control-' + action)) throw new HttpError(403, '仅允许本机同源控制台执行已确认操作');
-    if (!exactKeys(body, keys) || !validSimulationId(body.challenge)) throw new HttpError(400, '缺少有效的一次性确认凭证');
+    const fail = (status, reasonCode, message) => {
+      if (req.trace) Object.assign(req.trace, { action, reasonCode });
+      throw new HttpError(status, message);
+    };
+    if (!isLocalActionRequest(req, 'control-' + action)) fail(403, 'ORIGIN_OR_AUTH_REJECTED', '仅允许本机同源控制台执行已确认操作');
+    if (!exactKeys(body, keys) || !validSimulationId(body.challenge)) fail(400, 'CHALLENGE_MISSING', '缺少有效的一次性确认凭证');
     pruneChallenges();
     const record = controlChallenges.get(body.challenge);
     if (!record || record.action !== action || record.origin !== req.headers.origin ||
-        record.ownerQq !== cfg.qq.owner_qq || record.groupId !== cfg.qq.group_id) throw new HttpError(409, '确认已失效、已使用或归属变化，请重新确认');
+        record.ownerQq !== cfg.qq.owner_qq || record.groupId !== cfg.qq.group_id) fail(409, 'CHALLENGE_STALE_OR_MISMATCH', '确认已失效、已使用或归属变化，请重新确认');
     controlChallenges.delete(body.challenge);
     const blocker = actionBlocker(action);
-    if (blocker) throw new HttpError(409, blocker);
+    if (blocker) fail(409, 'CONTROL_BUSY', blocker);
+    logger.info('http', diagnostic('CONTROL_ACTION', { httpRequestId: req.trace?.id, action, stage: 'confirmed' }));
   }
   const avatars = avatarStore || new AvatarStore(null);
   const sseClients = new Map(); // res -> { compact: boolean, keepAlive: Timeout }
@@ -248,6 +263,7 @@ export function createHubServer({
     if (!meta) return;
     clearInterval(meta.keepAlive);
     sseClients.delete(res);
+    logger.debug('http', diagnostic('SSE_CONNECTION', { connectionId: meta.id, stage: 'closed', clientCount: sseClients.size, elapsedMs: Date.now() - meta.startedAt }));
   };
 
   let broadcastState;
@@ -353,6 +369,11 @@ export function createHubServer({
 
     const { method } = req;
     const { pathname } = url;
+    const route = tracedRoutes.get(pathname);
+    if (route) req.trace = { id: randomUUID(), route, startedAt: Date.now() };
+    const trace = (code, fields, level = 'debug') => logger[level]('http', diagnostic(code, {
+      httpRequestId: req.trace?.id, route, elapsedMs: req.trace ? Date.now() - req.trace.startedAt : undefined, ...fields
+    }));
     if (shutdownRequested && method === 'POST') throw new HttpError(409, '中枢正在关闭');
 
     if (method === 'GET' && !pathname.startsWith('/api/')) {
@@ -516,8 +537,10 @@ export function createHubServer({
         }
       }, 20000);
       keepAlive.unref();
-      sseClients.set(res, { compact: url.searchParams.get('compact') === '1', keepAlive,
+      const id = randomUUID(), compact = url.searchParams.get('compact') === '1';
+      sseClients.set(res, { id, startedAt: Date.now(), compact, keepAlive,
         scopeKey: String(initial.qq.owner_qq) + ':' + String(initial.qq.group_id) });
+      trace('SSE_CONNECTION', { connectionId: id, stage: 'connected', compact, clientCount: sseClients.size, count: initial.transcript?.length || 0 });
       req.on('close', () => removeSseClient(res));
       return;
     }
@@ -596,6 +619,7 @@ export function createHubServer({
       if ((before !== null && (!Number.isSafeInteger(before) || before < 1)) ||
           !Number.isSafeInteger(limit) || limit < 1) throw new HttpError(400, '无效历史分页参数');
       const page = orchestrator.transcriptStore.page({ before, limit: Math.min(100, limit) });
+      trace('HISTORY_PAGE', { result: 'ok', pageSize: Math.min(100, limit), count: page.entries.length, hasMore: page.hasMore });
       sendJson(res, 200, { ok: true, ...page });
       return;
     }
@@ -616,6 +640,11 @@ export function createHubServer({
         : pendingSimulation.has(clientMessageId) ? 'pending'
         : record || simulationExpired(createdAt) ? 'unknown'
         : 'not_found';
+      if (draftStates.get(clientMessageId) !== state) {
+        if (draftStates.size >= 500) draftStates.delete(draftStates.keys().next().value);
+        draftStates.set(clientMessageId, state);
+        trace('DRAFT_RECONCILE', { clientMessageId, messageId: record?.id, status: state });
+      }
       sendJson(res, 200, { ok: true, clientMessageId, accepted: state === 'accepted', state,
         ...(state === 'accepted' ? { id: record.id } : {}) });
       return;
@@ -646,6 +675,7 @@ export function createHubServer({
         receipt = callSimulationLedger(() => simulateLedger.get(clientMessageId));
         if (receipt && (receipt.ownerQq !== scope.ownerQq || receipt.groupId !== scope.groupId || receipt.createdAt !== createdAt || receipt.fingerprint !== fingerprint)) throw new HttpError(409, '消息编号与原请求不一致');
         if (receipt) {
+          trace('WEB_INGRESS', { clientMessageId, messageId: receipt.id, stage: 'deduplicated', status: pendingSimulation.has(clientMessageId) && receipt.state !== 'accepted' ? 'pending' : receipt.state !== 'accepted' || !simulateLedger.available ? 'unknown' : 'accepted' });
           if (pendingSimulation.has(clientMessageId) && receipt.state !== 'accepted') {
             sendJson(res, 202, { ok: true, accepted: false, state: 'pending', clientMessageId });
           } else if (receipt.state !== 'accepted' || !simulateLedger.available) {
@@ -660,6 +690,7 @@ export function createHubServer({
         throw new HttpError(400, 'text or images is required');
       }
       const savedImages = [];
+      trace('WEB_INGRESS', { clientMessageId, stage: 'validated', textLength: text.length, imageCount: rawImgs.length });
       if (mediaStore && rawImgs.length > 0) {
         for (const img of rawImgs.slice(0, 4)) {
           if (img?.dataUrl) savedImages.push(mediaStore.saveDataUrl(img.dataUrl, img.filename));
@@ -669,6 +700,7 @@ export function createHubServer({
         // Persist reservation before handing off, including slash commands (which can act immediately).
         // A crash before the transcript acknowledgement leaves an unknown reservation, never a retry.
         receipt = callSimulationLedger(() => simulateLedger.reserve({ clientMessageId, createdAt, ownerQq: scope.ownerQq, groupId: scope.groupId, fingerprint }));
+        trace('WEB_INGRESS', { clientMessageId, stage: 'reserved', imageCount: savedImages.length });
       }
       if (receipt) pendingSimulation.add(clientMessageId);
       try {
@@ -676,6 +708,7 @@ export function createHubServer({
           const accept = id => {
             try {
               if (receipt) callSimulationLedger(() => simulateLedger.accept(receipt, id, savedImages));
+              trace('WEB_INGRESS', { clientMessageId, messageId: id, stage: 'accepted', imageCount: savedImages.length });
               resolve(id);
             } catch (err) { reject(err); throw err; }
           };
@@ -689,6 +722,9 @@ export function createHubServer({
           });
         });
         sendJson(res, 200, { ok: true, id, images: savedImages, ...(receipt ? { clientMessageId, accepted: true, state: 'accepted' } : {}) });
+      } catch (err) {
+        trace('WEB_INGRESS', { clientMessageId, stage: 'failed', reasonCode: 'ACCEPTANCE_UNCONFIRMED', statusCode: err.statusCode || 400 }, 'warn');
+        throw err;
       } finally {
         if (receipt) {
           pendingSimulation.delete(clientMessageId);
@@ -730,13 +766,16 @@ export function createHubServer({
       }
       const blocker = orchestrator.extensionReloadBlocker();
       if (blocker) throw new HttpError(409, blocker);
+      trace('EXTENSION_RELOAD', { agent: key, stage: 'request' }, 'info');
       const pending = bridge.reloadExtension(proc.port);
       broadcastState();
       try {
         const result = await pending;
         await bridge.checkHealth().catch(() => {});
+        trace('EXTENSION_RELOAD', { agent: key, stage: 'acknowledged' }, 'info');
         sendJson(res, 200, result);
       } catch (err) {
+        trace('EXTENSION_RELOAD', { agent: key, stage: 'failed', reasonCode: 'ACK_UNCONFIRMED' }, 'warn');
         throw new HttpError(409, err.message || '扩展未确认重载请求');
       } finally {
         broadcastState();
@@ -769,7 +808,7 @@ export function createHubServer({
       bridgeManager?.refreshConfig(cfg);
       orchestrator.startProactivePollers();
       await Promise.all(Object.values(bridges).map((b) => b.checkHealth()));
-      logger.info('http', '前端保存配置并生效', `group=${cfg.qq.group_id}`);
+      trace('CONFIG_SAVE', { result: 'ok', scopeChanged: cfg.qq.owner_qq !== previousOwner || cfg.qq.group_id !== previousGroup }, 'info');
       orchestrator.recordSystemNotice('已保存配置并即时生效', 'info');
       broadcastState();
       sendJson(res, 200, { ok: true, state: buildState() });
@@ -793,6 +832,7 @@ export function createHubServer({
       const challenge = randomUUID();
       controlChallenges.set(challenge, { action: body.action, origin: req.headers.origin, ownerQq: cfg.qq.owner_qq,
         groupId: cfg.qq.group_id, expires: controlNow() + CONTROL_TTL });
+      trace('CONTROL_ACTION', { action: body.action, stage: 'challenge_issued' }, 'info');
       sendJson(res, 200, { ok: true, challenge });
       return;
     }
@@ -803,6 +843,7 @@ export function createHubServer({
       if (action === 'clear_chat') {
         requireControl(req, 'clear', body, ['action','challenge']);
         orchestrator.clearTranscript();
+        trace('CONTROL_ACTION', { action: 'clear', stage: 'completed' }, 'info');
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -831,7 +872,7 @@ export function createHubServer({
       shutdownRequested = true;
       controlChallenges.clear();
       orchestrator.beginControlledShutdown?.();
-      logger.info('http', '收到已确认的前端退出请求，准备关闭中枢');
+      trace('CONTROL_ACTION', { action: 'shutdown', stage: 'completed' }, 'info');
       sendJson(res, 200, { ok: true });
       setTimeout(onShutdown, 120);
       return;
@@ -842,6 +883,7 @@ export function createHubServer({
       if (body?.action === 'reset') {
         requireControl(req, 'reset', body, ['action','challenge']);
         orchestrator.resetConversation();
+        trace('CONTROL_ACTION', { action: 'reset', stage: 'completed' }, 'info');
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -861,8 +903,14 @@ export function createHubServer({
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
       const status = err instanceof HttpError ? err.statusCode : 400;
-      if (status >= 500 || !(err instanceof HttpError)) {
-        logger.error('http', `请求处理异常 (${req.method} ${req.url}): ${err.message}`);
+      if (req.trace || status >= 500 || !(err instanceof HttpError)) {
+        logger[status >= 500 || !(err instanceof HttpError) ? 'error' : 'warn']('http', diagnostic('HTTP_REQUEST_FAILED', {
+          httpRequestId: req.trace?.id, route: req.trace?.route, statusCode: status,
+          action: req.trace?.action,
+          elapsedMs: req.trace ? Date.now() - req.trace.startedAt : undefined,
+          reasonCode: req.trace?.reasonCode || (status === 403 ? 'FORBIDDEN' : status === 409 ? 'CONFLICT_OR_BLOCKED' : status === 400 ? 'INVALID_OR_FAILED' : status === 413 ? 'BODY_TOO_LARGE' : 'SERVICE_FAILURE'),
+          errorCode: err instanceof HttpError ? undefined : diagnosticError(err),
+        }));
       }
       if (!res.headersSent) {
         sendJson(res, status, { ok: false, error: err.message });

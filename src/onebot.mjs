@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { logger } from './logger.mjs';
+import { logger, diagnostic } from './logger.mjs';
+import { randomUUID } from 'node:crypto';
+const qqDiag = (code, fields) => logger.debug('onebot', diagnostic(code, fields));
 
 const DEFAULT_HEARTBEAT_MS = 30000;
 const ACCOUNT_POLL_MS = 30000;
@@ -127,7 +129,7 @@ export class OneBotManager extends EventEmitter {
     try {
       ws = new WebSocket(url);
     } catch (err) {
-      logger.error('onebot', `OneBot (${botKey}) 正向 WS 地址无效`, err.message);
+      logger.error('onebot', diagnostic('QQ_CONNECTION',{agent:botKey,mode:'forward_ws',result:'error',reasonCode:'INVALID_ADDRESS'}));
       return;
     }
 
@@ -185,7 +187,7 @@ export class OneBotManager extends EventEmitter {
       this.heartbeatIntervalMs > 0
         ? setInterval(() => {
             if (!alive) {
-              logger.warn('onebot', `OneBot (${botKey}) 心跳超时，主动断开僵死连接`);
+              logger.warn('onebot', diagnostic('QQ_CONNECTION',{agent:botKey,mode:'reverse_ws',result:'closed',reasonCode:'HEARTBEAT_TIMEOUT'}));
               conn.close(1001, 'Heartbeat timeout');
               return;
             }
@@ -212,7 +214,7 @@ export class OneBotManager extends EventEmitter {
       if (typeof raw === 'string' && this.sockets.get(botKey)?._conn === conn) this._handleRawMessage(botKey, raw);
     });
     conn.on('error', (err) => {
-      logger.warn('onebot', `OneBot (${botKey}) 连接异常`, err.message);
+      logger.warn('onebot', diagnostic('QQ_CONNECTION',{agent:botKey,mode:'reverse_ws',result:'error',reasonCode:'SOCKET_ERROR'}));
     });
     conn.on('close', () => {
       clearInterval(heartbeat);
@@ -230,7 +232,7 @@ export class OneBotManager extends EventEmitter {
     }, ACCOUNT_POLL_MS);
     entry.accountTimer.unref();
     this.checkAccount(botKey);
-    logger.info('onebot', `OneBot (${botKey}) 已连接`, `${entry.mode} selfId=${entry.selfId ?? '-'}`);
+    logger.info('onebot', diagnostic('QQ_CONNECTION',{agent:botKey,mode:entry.mode,status:'connected'}));
     this.emit('status_change', this.getStatus());
   }
 
@@ -244,15 +246,18 @@ export class OneBotManager extends EventEmitter {
       if (pending.botKey !== botKey) continue;
       clearTimeout(pending.timer);
       this.pendingCalls.delete(echo);
+      if (pending.trace) qqDiag('QQ_API',{...pending.trace,result:'unknown',reasonCode:'SOCKET_DISCONNECTED',elapsedMs:Date.now()-pending.startedAt});
       pending.reject(new Error(`OneBot (${botKey}) 连接已断开`));
     }
-    logger.warn('onebot', `OneBot (${botKey}) 连接已断开`);
+    logger.warn('onebot', diagnostic('QQ_CONNECTION',{agent:botKey,mode:entry.mode,status:'disconnected'}));
     this.emit('status_change', this.getStatus());
   }
 
   _observe(botKey, entry, online) {
     if (!entry || this.sockets.get(botKey) !== entry) return;
-    const changed = entry.qqOnline !== online || (online !== null && Date.now() - entry.observedAt > ACCOUNT_TTL_MS);
+    const transitioned = entry.qqOnline !== online;
+    const changed = transitioned || (online !== null && Date.now() - entry.observedAt > ACCOUNT_TTL_MS);
+    if (transitioned) qqDiag('QQ_ACCOUNT',{agent:botKey,status:online===true?'online':online===false?'offline':'unknown'});
     entry.qqOnline = online;
     entry.observedAt = online === null ? 0 : Date.now();
     entry.revision++;
@@ -301,14 +306,15 @@ export class OneBotManager extends EventEmitter {
       clearTimeout(pending.timer);
       this.pendingCalls.delete(data.echo);
       if (data.status === 'ok' || data.retcode === 0) {
+        if (pending.trace) qqDiag('QQ_API',{...pending.trace,result:'success',statusCode:Number(data.retcode)||0,elapsedMs:Date.now()-pending.startedAt});
         if (pending.action === 'send_group_msg' && data.data?.message_id != null) this._observe(botKey, socket, true);
         pending.resolve(data.data ?? data);
       } else {
         // 1200 alone is generic; only an explicit login failure proves the QQ session is down.
-        if (Number(data.retcode) === 1200 && /not logged in|未登录|未登陆/i.test([data.message, data.wording].join(' ')))
-          this._observe(botKey, socket, false);
+        const loginRequired = Number(data.retcode) === 1200 && /not logged in|未登录|未登陆/i.test([data.message, data.wording].join(' '));
+        if (loginRequired) this._observe(botKey, socket, false);
         const msg = `OneBot error (${data.retcode}): ${data.message || data.wording || 'unknown'}`;
-        logger.error('onebot', `API 调用失败 (${botKey})`, msg);
+        if (pending.trace) logger.error('onebot', diagnostic('QQ_API',{...pending.trace,result:'error',statusCode:Number(data.retcode),reasonCode:loginRequired?'LOGIN_REQUIRED':'REMOTE_API_ERROR',elapsedMs:Date.now()-pending.startedAt}));
         pending.reject(new Error(msg));
       }
       return;
@@ -316,6 +322,7 @@ export class OneBotManager extends EventEmitter {
 
     if (data.post_type === 'message' && data.message_type === 'group') {
       const parsed = parseOneBotMessage(data);
+      qqDiag('QQ_INGRESS',{agent:botKey,stage:'parsed',imageCount:parsed.images?.length||0,textLength:parsed.text?.length||0});
       this.emit('group_message', {
         viaBot: botKey,
         groupId: Number(data.group_id),
@@ -350,34 +357,41 @@ export class OneBotManager extends EventEmitter {
     return out;
   }
 
-  callApi(botKey, action, params = {}, timeoutMs = 15000) {
+  callApi(botKey, action, params = {}, timeoutMs = 15000, context = {}) {
+    const startedAt = Date.now();
+    const trace = action==='send_group_msg' ? {agent:botKey,operation:'send_group_msg',attemptId:randomUUID(),turnId:context.turnId,chunkIndex:context.chunkIndex} : null;
+    if (trace) qqDiag('QQ_API',{...trace,stage:'started',timeoutMs});
     const entry = this.sockets.get(botKey);
     if (!entry) {
+      if (trace) qqDiag('QQ_API',{...trace,result:'not_sent',reasonCode:'DISCONNECTED'});
       return Promise.reject(new Error(`OneBot (${botKey}) 未连接`));
     }
     const echo = `${botKey}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingCalls.delete(echo);
+        if (trace) qqDiag('QQ_API',{...trace,result:'unknown',reasonCode:'TIMEOUT',elapsedMs:Date.now()-startedAt});
         reject(new Error(`OneBot API timeout: ${action} (${botKey})`));
       }, timeoutMs);
-      this.pendingCalls.set(echo, { botKey, action, resolve, reject, timer });
+      this.pendingCalls.set(echo, { botKey, action, resolve, reject, timer, trace, startedAt });
       try {
         const sent = entry.send(JSON.stringify({ action, params, echo }));
         if (sent === false) {
           clearTimeout(timer);
           this.pendingCalls.delete(echo);
+          if (trace) qqDiag('QQ_API',{...trace,result:'not_sent',reasonCode:'SOCKET_NOT_READY',elapsedMs:Date.now()-startedAt});
           reject(new Error(`OneBot (${botKey}) 发送失败：连接未就绪`));
         }
       } catch (err) {
         clearTimeout(timer);
         this.pendingCalls.delete(echo);
+        if (trace) qqDiag('QQ_API',{...trace,result:'unknown',reasonCode:'SEND_EXCEPTION',elapsedMs:Date.now()-startedAt});
         reject(err);
       }
     });
   }
 
-  async sendGroupMessage(botKey, groupId, text, atQq = null, images = []) {
+  async sendGroupMessage(botKey, groupId, text, atQq = null, images = [], context = {}) {
     const segments = [];
     if (atQq) {
       segments.push({ type: 'at', data: { qq: String(atQq) } });
@@ -395,11 +409,12 @@ export class OneBotManager extends EventEmitter {
         segments.push({ type: 'image', data: { file: img.remoteUrl } });
       }
     }
+    qqDiag('QQ_FORWARD',{agent:botKey,turnId:context.turnId,chunkIndex:context.chunkIndex,stage:'encoded',imageCount:segments.filter(s=>s.type==='image').length,count:segments.length});
     if (segments.length === 0) return null;
     return this.callApi(botKey, 'send_group_msg', {
       group_id: Number(groupId),
       message: segments,
-    });
+    },15000,context);
   }
 
   stop() {

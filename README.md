@@ -9,6 +9,8 @@
 
 下一阶段计划（历史搜索、全局自定义主题）：[开发路线图](docs/ROADMAP.md)。
 
+排查发送、图片、连接、网页及持久化问题：[本地故障诊断](docs/DIAGNOSTICS.md)。
+
 群栖通过 **OneBot v11**（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）和两套内置浏览器桥接，将 **Meta Muse Agent** 与 **Google Gemini Agent** 接入同一个 QQ 群，让群成员与两位 AI 自然接话、多轮协作、交换图片，并在控制台集中查看聊天、调度状态、运行日志与工具授权请求。
 
 ## 支持范围

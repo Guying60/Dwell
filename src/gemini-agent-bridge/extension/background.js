@@ -18,6 +18,16 @@ let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
 let cachedApprovals = [];
+// Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
+chrome.tabs.onUpdated?.addListener((id, change) => {
+  if (id !== activeTabInfo.tabId) return;
+  const state = { type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId: id };
+  for (const key of ['frozen', 'discarded']) if (typeof change[key] === 'boolean') state[key] = change[key];
+  if ('frozen' in state || 'discarded' in state) sendWs(state);
+});
+chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  if (tabId === activeTabInfo.tabId) sendWs({ type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId, active: true });
+});
 let reloadScheduled = false;
 let reloadAcked = false;
 let reloadBinding = null;
@@ -478,7 +488,7 @@ async function handleDaemonMessage(raw) {
     let contentDispatched = false;
     try {
       const tab = await findGeminiTab({ openIfMissing: true });
-      diagnose('tab_selected', { active: Boolean(tab.active), frozen: Boolean(tab.frozen), discarded: Boolean(tab.discarded) });
+      diagnose('tab_selected', { tabId: tab.id, active: Boolean(tab.active), frozen: Boolean(tab.frozen), discarded: Boolean(tab.discarded) });
       if (tab.frozen) throw Object.assign(new Error('Gemini page frozen'), { code: 'TAB_FROZEN' });
       if (deliveredTaskIds.has(taskId)) return;
       startTurnTicker(taskId, tab.id, timeoutMs);

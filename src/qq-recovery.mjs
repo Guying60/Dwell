@@ -1,4 +1,4 @@
-import { logger } from './logger.mjs';
+import { diagnostic, logger } from './logger.mjs';
 
 const INTERVAL_MS = 15000;
 const GRACE_MS = 60000;
@@ -28,6 +28,7 @@ export class QqRecovery {
     this.labels = {};
     this.running = false;
     this.stopped = false;
+    this.lastNetwork = null;
   }
 
   start() {
@@ -88,6 +89,7 @@ export class QqRecovery {
         this.previous.clear();
         this.outage = null;
         this.losses = 0;
+        this.lastNetwork = null;
         for (const key of Object.keys(this.labels)) this.label(key, '');
         return;
       }
@@ -108,11 +110,16 @@ export class QqRecovery {
       }
       const network = await this.probe();
       if (!this.enabled()) return;
+      if (network !== this.lastNetwork) {
+        this.lastNetwork = network;
+        logger.info('qq-recovery', diagnostic('QQ_NETWORK', { result: ['online', 'offline', 'degraded'].includes(network) ? network : 'unknown' }));
+      }
       if (network !== 'online') {
         this.losses = network === 'offline' ? this.losses + 1 : 0;
         if (!this.outage && network === 'degraded') this.previous.clear();
         if (!this.outage && this.losses >= 2 && this.previous.size) {
           this.outage = { targets: new Map([...this.previous].map(([key, qq]) => [key, { qq }])), good: 0, restoredAt: null };
+          logger.info('qq-recovery', diagnostic('QQ_RECOVERY', { stage: 'armed', count: this.previous.size }));
         }
         if (this.outage) {
           this.outage.good = 0;
@@ -135,10 +142,12 @@ export class QqRecovery {
       await Promise.all([...outage.targets].map(async ([key, t]) => {
         if (this.account(key) !== t.qq) { outage.targets.delete(key); this.label(key, ''); return; }
         if (this.verified(key, t.qq, true)) {
+          logger.info('qq-recovery', diagnostic('QQ_RECOVERY', { agent: key, stage: 'verified', result: 'online' }));
           outage.targets.delete(key); this.label(key, ''); return;
         }
         if (t.attempted) {
           if (now >= t.verifyUntil) {
+            logger.warn('qq-recovery', diagnostic('QQ_RECOVERY', { agent: key, stage: 'verification', result: 'failed', reasonCode: 'VERIFY_TIMEOUT' }));
             outage.targets.delete(key); this.label(key, '恢复未确认，请检查 LLBot 登录');
           }
           return;
@@ -147,18 +156,21 @@ export class QqRecovery {
           this.label(key, '网络已恢复，等待 LLBot 自动重连'); return;
         }
         if (now - outage.restoredAt > WINDOW_MS) {
+          logger.warn('qq-recovery', diagnostic('QQ_RECOVERY', { agent: key, result: 'failed', reasonCode: 'RECOVERY_WINDOW_EXPIRED' }));
           outage.targets.delete(key); this.label(key, '账号状态未能确认，请检查 LLBot'); return;
         }
         const canLogin = () => this.enabled() && this.outage === outage && !this.isBusy(key) && this.verified(key, t.qq, false);
         if (!canLogin()) return;
         // Mark before any async I/O or POST. No repeated auth attempts, even on timeout.
         t.attempted = true;
+        logger.info('qq-recovery', diagnostic('QQ_RECOVERY', { agent: key, stage: 'quick_login', result: 'started' }));
         t.verifyUntil = now + VERIFY_MS;
         this.label(key, '正在快速登录');
         let result;
         try {
           result = await this.docker.quickLogin(key, t.qq, canLogin);
         } catch { result = 'failed'; }
+        logger.info('qq-recovery', diagnostic('QQ_RECOVERY', { agent: key, stage: 'quick_login', result: ['accepted', 'already_online', 'no_cache', 'auth_required', 'cancelled', 'failed'].includes(result) ? result : 'unknown' }));
         if (!this.enabled() || this.outage !== outage || this.account(key) !== t.qq) return;
         if (this.verified(key, t.qq, true)) {
           outage.targets.delete(key); this.label(key, ''); return;

@@ -3,7 +3,68 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { logger } from './logger.mjs';
+import { logger, diagnostic, diagnosticError } from './logger.mjs';
+
+const CHILD_EVENT = /(?:^|\s)(BRIDGE_STATE|RPC_DIAG|TURN_DIAG|DELIVERY_RECEIPT|IMAGE_CAPTURE|STARTUP_ERROR|WS_CONNECTION|WS_UPGRADE|WS_AUTH)\s+(\{[^\r\n]*\})\s*$/;
+const CHILD_STAGES = new Set([
+  'daemon_dispatched','daemon_done','daemon_error','daemon_timeout','socket_lost','worker_received','worker_error',
+  'tab_selected','keepalive_ready','content_dispatched','worker_tick_gap','tick_stalled','tick_resumed',
+  'content_received','chat_selected','composer_checked','composer_ready','input_prepared','submit_attempt',
+  'submit_observed','submit_unconfirmed','generation_observed','generation_state','anchor_observed',
+  'native_send_state','assistant_observed','delivery_confirmed','approval_wait','approval_resumed','media_captured',
+  'reply_deadline','reply_timeout','reply_finished','first_fresh_reply','pass_candidate','pass_quiet_wait',
+  'image_settle_wait','image_fetch','content_done','content_error','hello','socket_closed','approval_count_changed',
+  'status_changed','tab_lifecycle','requested','dispatch_failed','timeout','ack','store_rejected','expired','closing'
+]);
+const CHILD_CODES = new Set([
+  'TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT',
+  'CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED',
+  'MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH',
+  'EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE',
+  'FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','INVALID_ID','DUPLICATE','CAPACITY','SOCKET_ERROR',
+  'PAYLOAD_LIMIT','PROTOCOL_ERROR','CLOSED','INVALID_HANDSHAKE','INVALID_TOKEN','STARTUP_ERROR','EADDRINUSE','EACCES','ENOENT'
+]);
+const CHILD_STATUS = new Set(['dispatching','anchored','not_sent','unknown','connected','closed']);
+const CHILD_RESULT = new Set(['accepted','rejected','error','success','closed']);
+const CHILD_AUTH = new Set(['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED']);
+const CHILD_REASON = new Set(['disconnected','heartbeat_timeout','replaced_by_new_connection','socket_error','socket_closed','daemon_shutdown']);
+const CHILD_RPC = new Set(['RELOAD_EXTENSION','RESPOND_APPROVAL']);
+export function sanitizeBridgeChildLine(line, agent) {
+  const raw=String(line);
+  const fatal=/^\[(?:muse|gemini)-agent-bridge\] fatal: (STARTUP_ERROR|EADDRINUSE|EACCES|ENOENT)$/.exec(raw.trim());
+  if (fatal) return diagnostic('STARTUP_ERROR',{agent,result:'error',reasonCode:fatal[1]});
+  const match=CHILD_EVENT.exec(raw);
+  if (!match) return null;
+  try {
+    const data=JSON.parse(match[2]);
+    if (!data || Array.isArray(data) || typeof data !== 'object') return null;
+    const event=match[1], fields={agent};
+    if (['TURN_DIAG','RPC_DIAG','BRIDGE_STATE'].includes(event) && !CHILD_STAGES.has(data.stage)) return null;
+    for (const [key,value] of Object.entries(data)) {
+      if (typeof value==='boolean') fields[key]=value;
+      else if (Number.isSafeInteger(value) && value>=0) {
+        const max=['at','workerStartedAt'].includes(key)?Date.now()+86400000:key==='tabId'?2147483647:
+          ['elapsedMs','stableMs','queueWaitMs','timeoutMs'].includes(key)?86400000:
+          ['bytes','inputChars','replyChars','textLength'].includes(key)?16*1024*1024:100000;
+        if(value<=max && key!=='source') fields[key]=value;
+      }
+    }
+    if (CHILD_STAGES.has(data.stage)) fields.stage=data.stage;
+    if (CHILD_STATUS.has(data.status||data.state)) fields.status=data.status||data.state;
+    if (CHILD_RESULT.has(data.result)) fields.result=data.result;
+    if (CHILD_AUTH.has(data.authState)) fields.authState=data.authState;
+    if (CHILD_REASON.has(data.reason)) fields.reason=data.reason;
+    if (event==='RPC_DIAG' && CHILD_RPC.has(data.action)) fields.action=data.action;
+    if (CHILD_CODES.has(data.reasonCode||data.code)) fields.reasonCode=data.reasonCode||data.code;
+    if (event==='BRIDGE_STATE' && typeof data.version==='string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(data.version)) fields.version=data.version;
+    // Shared formatter validates these *internal* IDs (UUID/turn_/rpc_) and drops all other strings.
+    fields.requestId=data.requestId||data.request_id||data.reqId;
+    fields.taskId=data.taskId||data.task_id;
+    fields.connectionId=data.connectionId;
+    if (event==='IMAGE_CAPTURE' && Number.isSafeInteger(data.source) && data.source>=0 && data.source<=10000) fields.sourceFailures=data.source;
+    return diagnostic(event,fields);
+  } catch { return null; }
+}
 
 export function findChromiumExe() {
   if (process.platform === 'win32') {
@@ -288,7 +349,7 @@ export class BridgeManager extends EventEmitter {
       e.state = 'installing';
       if (!hasRepo) {
         e.detail = '正在拉取仓库…';
-        logger.info('bridge', `拉取 ${e.spec.label}`, e.spec.repo);
+        logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'install',operation:'clone'}));
         this._notify(e, `首次启动：正在拉取 ${e.spec.label}…`);
         fs.rmSync(e.dir, { recursive: true, force: true });
         await runCmd('git', ['clone', '--depth', '1', e.spec.repo, e.dir], this.rootDir);
@@ -296,7 +357,7 @@ export class BridgeManager extends EventEmitter {
       }
       if (installDeps) {
         e.detail = '正在安装依赖…';
-        logger.info('bridge', `安装 ${e.spec.label} 依赖`, e.dir);
+        logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'install',operation:'dependencies'}));
         this._notify(e, `正在安装 ${e.spec.label} 依赖…`);
         try {
           await runCmd(npmBin, ['install', '--no-audit', '--no-fund'], e.dir);
@@ -307,7 +368,7 @@ export class BridgeManager extends EventEmitter {
       }
       if (hasBuild && !fs.existsSync(buildPath)) {
         e.detail = '正在编译 Chrome 扩展…';
-        logger.info('bridge', `编译 ${e.spec.label} 扩展`, e.dir);
+        logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'install',operation:'build'}));
         this._notify(e, `正在编译 ${e.spec.label} 扩展…`);
         await runCmd(npmBin, e.spec.buildArgs || ['run', 'build'], e.dir);
       }
@@ -315,7 +376,7 @@ export class BridgeManager extends EventEmitter {
     } catch (err) {
       e.state = 'error';
       e.detail = '安装失败';
-      logger.error('bridge', `${e.spec.label} 自动安装失败: ${err.message}`, err);
+      logger.error('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'install',result:'error',reasonCode:diagnosticError(err)}));
       this._notify(e, `${e.spec.label} 自动安装失败: ${err.message}`, 'error');
       return false;
     }
@@ -329,11 +390,12 @@ export class BridgeManager extends EventEmitter {
       if (h?.ok) {
         e.state = 'external';
         e.detail = '已在外部运行';
+        logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,port:e.port,mode:'external',status:'running'}));
         this._notify(e);
       } else {
         e.state = 'port_conflict';
         e.detail = `端口 ${e.port} 被其他程序占用`;
-        logger.warn('bridge', `${e.spec.label} 端口 ${e.port} 已被其他程序占用`, h?.detail || '');
+        logger.warn('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,port:e.port,result:'error',reasonCode:'PORT_CONFLICT'}));
         this._notify(
           e,
           `${e.spec.label} 端口 :${e.port} 被其他程序占用（${h?.detail || '非桥接服务'}），请关闭占用程序或在配置中更换端口`,
@@ -356,7 +418,7 @@ export class BridgeManager extends EventEmitter {
     const runnerPath = typeof e.spec.runnerScript === 'function' ? e.spec.runnerScript(this.rootDir) : null;
     const spawnArgs = runnerPath && fs.existsSync(runnerPath) ? [runnerPath] : e.spec.args;
 
-    logger.info('bridge', `启动 ${e.spec.label} (:${e.port})`, spawnArgs.join(' '));
+    logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,port:e.port,mode:'managed',stage:'starting'}));
     this._notify(e, `正在启动 ${e.spec.label} (:${e.port})…`);
 
     const child = spawn(process.execPath, spawnArgs, {
@@ -367,14 +429,23 @@ export class BridgeManager extends EventEmitter {
     });
     e.child = child;
 
-    let lastLine = '';
-    const logOut = (chunk, isErr) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-        const s = line.trim();
-        if (!s) continue;
-        lastLine = s;
-        logger.log(isErr ? 'warn' : 'debug', 'bridge', `[${e.spec.label}] ${s}`);
+    let unclassifiedStderr = false;
+    const pendingLines = { stdout: '', stderr: '' };
+    const logLine = (line,isErr) => {
+      if (!line.trim()) return;
+      const record=sanitizeBridgeChildLine(line,e.key);
+      if (record) logger.log(isErr?'warn':'debug','bridge',record);
+      else if (isErr&&!unclassifiedStderr) {
+        unclassifiedStderr=true;
+        logger.warn('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'child_stderr',reasonCode:'UNCLASSIFIED_STDERR'}));
       }
+    };
+    const logOut = (chunk, isErr) => {
+      const key=isErr?'stderr':'stdout';
+      const lines=(pendingLines[key]+chunk.toString('utf8')).split(/\r?\n/);
+      pendingLines[key]=lines.pop()||'';
+      if(pendingLines[key].length>65536) { pendingLines[key]=''; logLine('oversized stream line',isErr); }
+      for(const line of lines) if(line.length<=65536) logLine(line,isErr);
     };
     child.stdout.on('data', (c) => logOut(c, false));
     child.stderr.on('data', (c) => logOut(c, true));
@@ -384,12 +455,14 @@ export class BridgeManager extends EventEmitter {
       clearInterval(e.probe);
       e.child = null;
       e.state = 'error';
-      e.detail = `启动失败: ${err.message}`;
-      logger.error('bridge', `${e.spec.label} 进程启动失败: ${err.message}`);
-      this._notify(e, `${e.spec.label} 启动失败: ${err.message}`, 'error');
+      e.detail = `启动失败: ${diagnosticError(err)}`;
+      logger.error('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'spawn',result:'error',reasonCode:diagnosticError(err)}));
+      this._notify(e, `${e.spec.label} 启动失败: ${diagnosticError(err)}`, 'error');
     });
 
     child.on('exit', (code) => {
+      logLine(pendingLines.stdout,false);logLine(pendingLines.stderr,true);
+      logger.log(code===0?'info':'warn','bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,status:'exited',result:code===0?'success':'error',statusCode:code}));
       if (e.child !== child) return;
       clearInterval(e.probe);
       e.child = null;
@@ -398,7 +471,7 @@ export class BridgeManager extends EventEmitter {
       e.detail = code === 0 ? '已退出' : `异常退出 (${code})`;
       this._notify(
         e,
-        `${e.spec.label} 已停止 (${e.detail})${lastLine ? ` · ${lastLine.slice(0, 100)}` : ''}`,
+        `${e.spec.label} 已停止 (${e.detail})`,
         code === 0 ? 'info' : 'warn',
       );
       this.bridges[e.key]?.checkHealth().then(() => this._notify(e));
@@ -425,8 +498,10 @@ export class BridgeManager extends EventEmitter {
         if (h?.ok && e.state !== 'running') {
           e.state = 'running';
           e.detail = '运行中';
+          logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,status:'running',port:e.port,retryCount:tries}));
           this._notify(e, `${e.spec.label} 已就绪`);
         } else if (h?.extensionConnected !== prevExt) {
+          logger.debug('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'extension_state',connected:h?.extensionConnected}));
           this._notify(e);
         }
         if (h?.ok && h.extensionConnected !== false) {
@@ -436,6 +511,7 @@ export class BridgeManager extends EventEmitter {
           if (e.state === 'starting') {
             e.state = 'error';
             e.detail = '启动超时，请查看日志';
+            logger.warn('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,result:'error',reasonCode:'STARTUP_TIMEOUT',retryCount:tries}));
             this._notify(e, `${e.spec.label} 启动超时，请检查日志`, 'warn');
           }
         }
@@ -452,7 +528,7 @@ export class BridgeManager extends EventEmitter {
     const pid = e.child && e.child.exitCode === null ? e.child.pid : e.terminatingPid;
     e.child = null;
     e.terminatingPid = null;
-    if (pid) killTreeSync(pid);
+    if (pid) { logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'stop_requested'})); killTreeSync(pid); }
   }
 
   _stopEntryAsync(e) {
@@ -462,6 +538,7 @@ export class BridgeManager extends EventEmitter {
     e.child = null;
     if (!pid) return Promise.resolve();
     e.terminatingPid = pid;
+    logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'stop_requested'}));
     return killTreeAsync(pid).finally(() => {
       if (e.terminatingPid === pid) e.terminatingPid = null;
     });

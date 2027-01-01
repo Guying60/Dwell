@@ -41,21 +41,22 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'anchor_observed', 'native_send_state', 'assistant_observed', 'delivery_confirmed', 'content_done', 'content_error',
+  'generation_observed', 'anchor_observed', 'native_send_state', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST']);
 export function formatTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
   const result = { taskId: msg.taskId, stage: msg.stage };
-  for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId']) {
+  for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId', 'queueWaitMs', 'queuedTurns', 'inputChars', 'replyChars', 'attachmentCount', 'approvalCount', 'timeoutMs']) {
     if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
   }
   for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed']) {
     if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
   }
   if (['READY', 'LOADING', 'UNKNOWN', 'UNAUTHENTICATED', 'BLOCKED'].includes(msg.authState)) result.authState = msg.authState;
-  if (['TASK_ERROR', 'EXTENSION_EXEC_ERROR', 'TAB_FROZEN', 'KEEPALIVE_INJECTION_TIMEOUT', 'KEEPALIVE_NOT_READY', 'CONTENT_PING_TIMEOUT', 'CONTENT_NOT_READY', 'INPUT_NOT_READY', 'SEND_FAILED', 'SEND_UNCONFIRMED', 'TIMEOUT', 'CANCELLED', 'AUTH_REQUIRED', 'MUSE_BLOCKED', 'MUSE_ERROR', 'CHAT_NOT_FOUND', 'EMPTY_PROMPT'].includes(msg.code)) result.code = msg.code;
+  if (LOG_CODES.has(msg.code)) result.code = msg.code;
   return `TURN_DIAG ${JSON.stringify(result)}`;
 }
 
@@ -279,7 +280,10 @@ export function createMuseAgentDaemon({
     lastPongAt: 0,
   };
   let cachedApprovals = [];
-  const receipts = new DeliveryReceipts({ onChange: receipt => logger(`DELIVERY_RECEIPT ${JSON.stringify(receipt)}`) });
+  const receipts = new DeliveryReceipts({ onChange: receipt => {
+    const { request_id, task_id, state, code } = receipt;
+    logger(`DELIVERY_RECEIPT ${JSON.stringify({ request_id, task_id, state, ...(LOG_CODES.has(code) ? { code } : {}) })}`);
+  } });
   let activeTurn = null; // { taskId, resolve, reject, timer }
   let turnQueue = Promise.resolve();
   let queuedTurns = 0;
@@ -310,23 +314,28 @@ export function createMuseAgentDaemon({
   }
 
   function callExtensionRpc(action, payload = {}, timeoutMs = 15_000) {
+    const tracked = action === 'RELOAD_EXTENSION' || action === 'RESPOND_APPROVAL';
+    const requestedAt = Date.now();
     if (action !== 'RELOAD_EXTENSION' && Date.now() < reloadUntil) {
       return Promise.reject(Object.assign(new Error('扩展正在重新加载'), { statusCode: 409, code: 'RELOAD_BUSY' }));
     }
     const reqId = `rpc_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    if (tracked) logger('RPC_DIAG ' + JSON.stringify({ reqId, action, stage: 'requested', timeoutMs }));
     return new Promise((resolve, reject) => {
       try {
         sendToExtension({ type: 'RPC_REQUEST', reqId, action, payload });
       } catch (err) {
+        if (tracked) logger('RPC_DIAG ' + JSON.stringify({ reqId, action, stage: 'dispatch_failed', elapsedMs: Date.now() - requestedAt }));
         reject(err);
         return;
       }
       const timer = setTimeout(() => {
         pendingRpc.delete(reqId);
+        if (tracked) logger('RPC_DIAG ' + JSON.stringify({ reqId, action, stage: 'timeout', elapsedMs: Date.now() - requestedAt }));
         reject(Object.assign(new Error(`Muse 扩展响应超时 (${action})`), { statusCode: 504, code: 'EXTENSION_TIMEOUT' }));
       }, timeoutMs);
       timer.unref?.();
-      pendingRpc.set(reqId, { resolve, reject, timer });
+      pendingRpc.set(reqId, { resolve, reject, timer, ...(tracked ? { action, requestedAt } : {}) });
     });
   }
 
@@ -390,6 +399,13 @@ export function createMuseAgentDaemon({
     }
     extMeta.lastSeenAt = Date.now();
 
+    if (msg.type === 'BRIDGE_DIAGNOSTIC' && msg.stage === 'tab_lifecycle' && Number.isSafeInteger(msg.tabId)) {
+      const status = { stage: 'tab_lifecycle', tabId: msg.tabId };
+      for (const key of ['frozen', 'discarded', 'active']) if (typeof msg[key] === 'boolean') status[key] = msg[key];
+      if ('frozen' in status || 'discarded' in status || 'active' in status) logger('BRIDGE_STATE ' + JSON.stringify(status));
+      return;
+    }
+
     // Only the extension's content-side explicit native user-message proof counts.
     if (msg.type === 'TURN_DELIVERY' && msg.state === 'anchored') {
       receipts.byTaskUpdate(msg.taskId, 'anchored');
@@ -415,24 +431,37 @@ export function createMuseAgentDaemon({
       if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
       if (Array.isArray(msg.approvals)) cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
-      logger(`extension connected v${extMeta.version} auth=${extMeta.authState} workerStartedAt=${Number.isSafeInteger(msg.workerStartedAt) ? msg.workerStartedAt : 'unknown'}`);
+      logger('BRIDGE_STATE ' + JSON.stringify({
+        stage: 'hello', ready: extMeta.authState === 'READY',
+        authState: ['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED'].includes(extMeta.authState) ? extMeta.authState : 'UNKNOWN',
+        version: /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(extMeta.version) ? extMeta.version : 'unknown',
+        connected: true, tabBound: Boolean(extMeta.tabUrl), pendingApprovals: cachedApprovals.length,
+        reloadPending, reloadCompleted, ...(Number.isSafeInteger(msg.workerStartedAt) ? { workerStartedAt: msg.workerStartedAt } : {}),
+      }));
       return;
     }
 
     if (msg.type === 'PONG' || msg.type === 'STATUS') {
+      const previousAuth = extMeta.authState;
+      const previousApprovals = cachedApprovals.length;
       extMeta.lastPongAt = Date.now();
       if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
       if (Array.isArray(msg.approvals)) {
         cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
       }
+      if (previousAuth !== extMeta.authState || previousApprovals !== cachedApprovals.length) {
+        logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'status_changed', authState: ['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED'].includes(extMeta.authState) ? extMeta.authState : 'UNKNOWN', pendingApprovals: cachedApprovals.length }));
+      }
       return;
     }
 
     if (msg.type === 'APPROVALS_UPDATE') {
+      const beforeCount = cachedApprovals.length;
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
       cachedApprovals = normalizeApprovals(msg.approvals || [], extMeta.authState, extMeta.tabUrl);
+      if (beforeCount !== cachedApprovals.length) logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'approval_count_changed', pendingApprovals: cachedApprovals.length }));
       return;
     }
 
@@ -440,6 +469,7 @@ export function createMuseAgentDaemon({
       const pending = pendingRpc.get(msg.reqId);
       pendingRpc.delete(msg.reqId);
       clearTimeout(pending.timer);
+      if (pending.action) logger('RPC_DIAG ' + JSON.stringify({ reqId: msg.reqId, action: pending.action, stage: 'ack', elapsedMs: Date.now() - pending.requestedAt, ok: msg.ok !== false, ...(pending.action === 'RELOAD_EXTENSION' ? { accepted: msg.data?.accepted === true } : {}) }));
       if (msg.ok === false) {
         pending.reject(Object.assign(new Error(msg.error || 'Extension RPC failed'), { statusCode: 502, code: msg.code }));
       } else {
@@ -455,7 +485,7 @@ export function createMuseAgentDaemon({
 
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
-      logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt }));
+      logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt, replyChars: typeof msg.text === 'string' ? msg.text.length : 0, attachmentCount: Array.isArray(msg.attachments) ? msg.attachments.length : 0, approvalCount: Array.isArray(msg.approvals) ? msg.approvals.length : 0, anchored: msg.deliveryState === 'anchored' }));
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
@@ -482,6 +512,7 @@ export function createMuseAgentDaemon({
   }
 
   function detachExtension(reason = 'disconnected', { preserveActiveTurn = false } = {}) {
+    if (extConn) logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'socket_closed', reason, activeTurn: Boolean(activeTurn), pendingRpc: pendingRpc.size, queuedTurns, preserveActiveTurn }));
     if (activeTurn) logger(formatTurnDiagnostic({ taskId: activeTurn.taskId, stage: 'socket_lost', elapsedMs: Date.now() - activeTurn.startedAt }));
     const prev = extConn;
     extConn = null;
@@ -504,12 +535,13 @@ export function createMuseAgentDaemon({
   function runTurnSerial(opts) {
     if (Date.now() < reloadUntil) return Promise.reject(Object.assign(new Error('扩展正在重新加载'), { statusCode: 409, code: 'RELOAD_BUSY' }));
     queuedTurns += 1;
-    const task = turnQueue.then(() => executeTurn(opts));
+    const queuedAt = Date.now();
+    const task = turnQueue.then(() => executeTurn(opts, queuedAt));
     turnQueue = task.catch(() => {});
     return task.finally(() => { queuedTurns -= 1; });
   }
 
-  function executeTurn({ prompt, files, timeoutMs, chat, newThread, receipt }) {
+  function executeTurn({ prompt, files, timeoutMs, chat, newThread, receipt }, queuedAt) {
     return new Promise((resolve, reject) => {
       const taskId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
       if (!extConn || extConn.readyState !== 'OPEN') {
@@ -546,7 +578,7 @@ export function createMuseAgentDaemon({
       timer.unref?.();
 
       activeTurn = { taskId, resolve, reject, timer, startedAt };
-      logger(formatTurnDiagnostic({ taskId, stage: 'daemon_dispatched', elapsedMs: Date.now() - startedAt }));
+      logger(formatTurnDiagnostic({ taskId, stage: 'daemon_dispatched', elapsedMs: Date.now() - startedAt, queueWaitMs: startedAt - queuedAt, queuedTurns, inputChars: typeof prompt === 'string' ? prompt.length : 0, attachmentCount: Array.isArray(files) ? files.length : 0, timeoutMs }));
     });
   }
 
@@ -567,7 +599,7 @@ export function createMuseAgentDaemon({
           downloadPath: meta.downloadPath,
         });
       } catch (err) {
-        logger('skip reply attachment:', err.message);
+        logger('IMAGE_CAPTURE ' + JSON.stringify({ stage: 'store_rejected', code: 'ATTACHMENT_STORE_ERROR' }));
       }
     }
     return saved;
@@ -982,7 +1014,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve
 if (isMain) {
   const daemon = createMuseAgentDaemon();
   daemon.listen().catch((err) => {
-    console.error('[muse-agent-bridge] fatal:', err?.message || err);
+    console.error('[muse-agent-bridge] fatal:', ['EADDRINUSE','EACCES','ENOENT'].includes(err?.code) ? err.code : 'STARTUP_ERROR');
     process.exit(1);
   });
   const stop = () => daemon.close().finally(() => process.exit(0));

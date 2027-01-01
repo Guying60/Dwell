@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { logger, diagnostic } from './logger.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -19,6 +20,8 @@ export class SimpleWsConnection extends EventEmitter {
     super();
     this.socket = socket;
     this.req = req;
+    this.connectionId = crypto.randomUUID();
+    this.openedAt = Date.now();
     this.readyState = 'OPEN'; // OPEN | CLOSING | CLOSED
     this._buffer = Buffer.alloc(0);
     this._fragOpcode = null;
@@ -29,6 +32,7 @@ export class SimpleWsConnection extends EventEmitter {
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('close', () => this._cleanup());
     socket.on('error', (err) => {
+      logger.warn('ws',diagnostic('WS_CONNECTION',{connectionId:this.connectionId,result:'error',reasonCode:'SOCKET_ERROR',elapsedMs:Date.now()-this.openedAt}));
       this._cleanup();
       if (this.listenerCount('error') > 0) this.emit('error', err);
     });
@@ -53,6 +57,7 @@ export class SimpleWsConnection extends EventEmitter {
 
   close(code = 1000, reason = '') {
     if (this.readyState === 'CLOSED') return;
+    if (code !== 1000) logger.warn('ws',diagnostic('WS_CONNECTION',{connectionId:this.connectionId,stage:'closing',statusCode:code,reasonCode:code===1009?'PAYLOAD_LIMIT':code===1002?'PROTOCOL_ERROR':'CLOSED',elapsedMs:Date.now()-this.openedAt}));
     this.readyState = 'CLOSING';
     const reasonBuf = Buffer.from(reason, 'utf8').subarray(0, MAX_CONTROL_BYTES - 2);
     const payload = Buffer.alloc(2 + reasonBuf.length);
@@ -199,6 +204,7 @@ export class SimpleWsConnection extends EventEmitter {
   _cleanup() {
     if (this.readyState === 'CLOSED') return;
     this.readyState = 'CLOSED';
+    logger.debug('ws',diagnostic('WS_CONNECTION',{connectionId:this.connectionId,status:'closed',elapsedMs:Date.now()-this.openedAt}));
     this._buffer = Buffer.alloc(0);
     this._fragOpcode = null;
     this._fragChunks = [];
@@ -214,6 +220,7 @@ export function acceptWebSocketUpgrade(req, socket, head, { protocol = '' } = {}
   const upgrade = String(req.headers.upgrade || '').toLowerCase();
   const key = req.headers['sec-websocket-key'];
   if (upgrade !== 'websocket' || !key || typeof key !== 'string') {
+    logger.warn('ws',diagnostic('WS_UPGRADE',{result:'rejected',statusCode:400,reasonCode:'INVALID_HANDSHAKE'}));
     socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return null;
@@ -236,6 +243,7 @@ export function acceptWebSocketUpgrade(req, socket, head, { protocol = '' } = {}
   socket.write(lines.join('\r\n'));
 
   const conn = new SimpleWsConnection(socket, req);
+  logger.debug('ws',diagnostic('WS_UPGRADE',{connectionId:conn.connectionId,result:'accepted',statusCode:101}));
   conn.feedInitialData(head);
   return conn;
 }
@@ -255,5 +263,6 @@ export function verifyOneBotToken(req, expectedToken) {
     const queryToken = url.searchParams.get('access_token');
     if (queryToken && safeTokenEqual(queryToken, expectedToken)) return true;
   } catch {}
+  logger.warn('ws',diagnostic('WS_AUTH',{result:'rejected',reasonCode:'INVALID_TOKEN'}));
   return false;
 }

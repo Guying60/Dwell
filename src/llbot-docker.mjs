@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { logger } from './logger.mjs';
+import { diagnostic, logger } from './logger.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -111,17 +111,12 @@ function runDockerCompose(args, llbotDir, env) {
       windowsHide: true,
     });
     let errBuf = '';
-    child.stdout.on('data', (c) => {
-      for (const l of c.toString('utf8').split(/\r?\n/)) {
-        if (l.trim()) logger.debug('llbot', l.trim());
-      }
-    });
+    // Compose output may contain resolved environment values or local paths.
+    // Drain stdout, retain bounded stderr only for the existing UI error classifier.
+    child.stdout.resume();
     child.stderr.on('data', (c) => {
       const s = c.toString('utf8');
       errBuf = (errBuf + s).slice(-2000);
-      for (const l of s.split(/\r?\n/)) {
-        if (l.trim()) logger.info('llbot', l.trim());
-      }
     });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -145,6 +140,7 @@ export async function quickLoginViaWebui({ webPort, password, qq, canLogin, fetc
     if (!res.ok) return {};
     return await res.json();
   };
+  let stage = 'inspect_login';
   try {
     const inspectLogin = async () => {
       const info = await call('login-info');
@@ -156,19 +152,22 @@ export async function quickLoginViaWebui({ webPort, password, qq, canLogin, fetc
     };
     const before = await inspectLogin();
     if (before !== 'offline') return before;
+    stage = 'check_cache';
     const list = await call('quick-login-list');
     if (list.authRequired) return 'auth_required';
     if (!list.success || list.data?.ready !== true ||
         !Array.isArray(list.data.LocalLoginInfoList) ||
         !list.data.LocalLoginInfoList.some(a => String(a?.uin) === qq)) return 'no_cache';
     // A person may have signed in while these reads were in flight.
+    stage = 'recheck_login';
     const after = await inspectLogin();
     if (after !== 'offline') return after;
     if (!canLogin()) return 'cancelled';
+    stage = 'submit_login';
     const result = await call('quick-login', { uin: qq }, 65000);
     if (result.authRequired) return 'auth_required';
     return result.success === true && result.data?.result === '0' ? 'accepted' : 'failed';
-  } catch { return 'failed'; }
+  } catch { logger.warn('llbot', diagnostic('QQ_QUICK_LOGIN', { stage, result: 'failed', reasonCode: 'WEBUI_REQUEST_FAILED' })); return 'failed'; }
 }
 
 export class LlbotDockerHelper {
@@ -197,8 +196,11 @@ export class LlbotDockerHelper {
         ? path.resolve(dir).toLowerCase() === path.resolve(this.llbotDir).toLowerCase()
         : path.resolve(dir) === path.resolve(this.llbotDir));
       if (!running || !sameDir || service !== `llbot-${key}` || bindings?.length !== 1 ||
-          bindings[0].HostIp !== '127.0.0.1' || bindings[0].HostPort !== String(bot.webPort)) return 'failed';
-    } catch { return 'failed'; }
+          bindings[0].HostIp !== '127.0.0.1' || bindings[0].HostPort !== String(bot.webPort)) {
+        logger.warn('llbot', diagnostic('QQ_QUICK_LOGIN', { agent: key, stage: 'container_check', result: 'failed', reasonCode: 'CONTAINER_MISMATCH' }));
+        return 'failed';
+      }
+    } catch { logger.warn('llbot', diagnostic('QQ_QUICK_LOGIN', { agent: key, stage: 'container_check', result: 'failed', reasonCode: 'INSPECT_FAILED' })); return 'failed'; }
     if (!canLogin()) return 'cancelled';
     const password = readTrimmedFile(path.join(this.llbotDir, 'data', key, 'webui_token.txt'));
     if (!password) return 'auth_required';
@@ -297,7 +299,7 @@ export class LlbotDockerHelper {
     } catch (err) {
       this.state = 'error';
       this.detail = err.message;
-      logger.error('llbot', `Docker 启动 LuckyLilliaBot 失败: ${err.message}`);
+      logger.error('llbot', diagnostic('DOCKER_COMPOSE', { action: 'start', result: 'failed', reasonCode: 'COMPOSE_FAILED' }));
       onUpdate?.();
       throw err;
     }
@@ -329,7 +331,7 @@ export class LlbotDockerHelper {
     } catch (err) {
       this.state = 'error';
       this.detail = err.message;
-      logger.error('llbot', `Docker 停止 LuckyLilliaBot 失败: ${err.message}`);
+      logger.error('llbot', diagnostic('DOCKER_COMPOSE', { action: 'stop', result: 'failed', reasonCode: 'COMPOSE_FAILED' }));
       throw err;
     } finally {
       onUpdate?.();

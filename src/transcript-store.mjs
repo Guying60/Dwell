@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { writeJsonAtomicSync } from './config-store.mjs';
-import { logger } from './logger.mjs';
+import { diagnostic, logger } from './logger.mjs';
 
 const RECENT_LIMIT = 150;
 const PAGE_LIMIT = 100;
@@ -19,7 +19,9 @@ export class TranscriptStore {
     this._closed = false;
     const sqlitePath = filePath ? path.join(path.dirname(filePath), path.basename(filePath, path.extname(filePath)) + '.sqlite') : ':memory:';
     if (filePath) fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    this.db = new DatabaseSync(sqlitePath);
+    const startedAt = Date.now();
+    try { this.db = new DatabaseSync(sqlitePath); }
+    catch (err) { logger.error('transcript', diagnostic('SQLITE_STARTUP', { result: 'failed', reasonCode: 'OPEN_FAILED' })); throw err; }
     try {
       this.db.exec(`
         PRAGMA journal_mode = WAL;
@@ -49,7 +51,8 @@ export class TranscriptStore {
       this._sendingInScope = this.db.prepare("SELECT 1 FROM history h WHERE owner = ? AND group_id = ? AND pending = 1 AND EXISTS (SELECT 1 FROM json_each(h.entry, '$.deliveries') d WHERE CASE WHEN d.type = 'object' THEN json_extract(d.value, '$.state') END = 'sending') LIMIT 1");
       this._version = this.db.prepare('SELECT version FROM history_versions WHERE owner = ? AND group_id = ?');
       this._migrate();
-    } catch (err) { this.db.close(); this._closed = true; throw err; }
+      logger.info('transcript', diagnostic('SQLITE_STARTUP', { result: 'ready', elapsedMs: Date.now() - startedAt }));
+    } catch (err) { logger.error('transcript', diagnostic('SQLITE_STARTUP', { result: 'failed', reasonCode: 'INITIALIZE_FAILED' })); this.db.close(); this._closed = true; throw err; }
   }
 
   _scope() {
@@ -79,19 +82,29 @@ export class TranscriptStore {
   }
 
   _migrate() {
-    this._tx(() => {
-      if (this.db.prepare("SELECT value FROM history_meta WHERE name = 'legacy_migrated'").get()) return;
-      if (this._filePath && fs.existsSync(this._filePath)) {
-        const rows = JSON.parse(fs.readFileSync(this._filePath, 'utf8').replace(/^\ufeff/, ''));
-        if (!Array.isArray(rows) || rows.some(e => !e || typeof e !== 'object' || Array.isArray(e))) {
-          throw new Error('Invalid legacy transcript; original file preserved');
+    let count = 0;
+    let result = 'already_migrated';
+    const startedAt = Date.now();
+    try {
+      this._tx(() => {
+        if (this.db.prepare("SELECT value FROM history_meta WHERE name = 'legacy_migrated'").get()) return;
+        result = 'completed';
+        if (this._filePath && fs.existsSync(this._filePath)) {
+          const rows = JSON.parse(fs.readFileSync(this._filePath, 'utf8').replace(/^\ufeff/, ''));
+          if (!Array.isArray(rows) || rows.some(e => !e || typeof e !== 'object' || Array.isArray(e))) {
+            throw new Error('Invalid legacy transcript; original file preserved');
+          }
+          const knownGroups = new Set(rows.map(e => legacyNum(e.historyScope?.groupId) ?? legacyNum(e.groupId)).filter(n => n !== null));
+          const knownOwners = new Set(rows.map(e => legacyNum(e.historyScope?.ownerQq) ?? legacyNum(e.ownerQq) ?? (e.role === 'owner' ? legacyNum(e.senderQq) : null)).filter(n => n !== null));
+          for (const entry of rows) { this._append(entry, this._legacyScope(entry, knownGroups, knownOwners)); count++; }
         }
-        const knownGroups = new Set(rows.map(e => legacyNum(e.historyScope?.groupId) ?? legacyNum(e.groupId)).filter(n => n !== null));
-        const knownOwners = new Set(rows.map(e => legacyNum(e.historyScope?.ownerQq) ?? legacyNum(e.ownerQq) ?? (e.role === 'owner' ? legacyNum(e.senderQq) : null)).filter(n => n !== null));
-        for (const entry of rows) this._append(entry, this._legacyScope(entry, knownGroups, knownOwners));
-      }
-      this.db.prepare("INSERT INTO history_meta(name, value) VALUES ('legacy_migrated', '1')").run();
-    });
+        this.db.prepare("INSERT INTO history_meta(name, value) VALUES ('legacy_migrated', '1')").run();
+      });
+      logger.info('transcript', diagnostic('SQLITE_MIGRATION', { result, count, elapsedMs: Date.now() - startedAt }));
+    } catch (err) {
+      logger.error('transcript', diagnostic('SQLITE_MIGRATION', { result: 'failed', reasonCode: 'MIGRATION_ROLLBACK', elapsedMs: Date.now() - startedAt }));
+      throw err;
+    }
   }
 
   _append(entry, scope) {
@@ -114,11 +127,20 @@ export class TranscriptStore {
   }
 
   _read(limit, before = null) {
-    const { ownerQq, groupId } = this._scope();
-    const rows = before == null ? this._latest.all(ownerQq, groupId, limit + 1)
-      : this._before.all(ownerQq, groupId, before, limit + 1);
-    const entries = rows.slice(0, limit).reverse().map(row => this._decode(row));
-    return { entries, hasMore: rows.length > limit, before: entries[0]?.historySeq ?? null, historyVersion: this.historyVersion };
+    try {
+      const { ownerQq, groupId } = this._scope();
+      const rows = before == null ? this._latest.all(ownerQq, groupId, limit + 1)
+        : this._before.all(ownerQq, groupId, before, limit + 1);
+      const entries = rows.slice(0, limit).reverse().map(row => this._decode(row));
+      const page = { entries, hasMore: rows.length > limit, before: entries[0]?.historySeq ?? null, historyVersion: this.historyVersion };
+      if (this._readFailed) logger.info('transcript', diagnostic('SQLITE_QUERY', { result: 'recovered' }));
+      this._readFailed = false;
+      return page;
+    } catch (err) {
+      if (!this._readFailed) logger.error('transcript', diagnostic('SQLITE_QUERY', { result: 'failed', reasonCode: 'PAGE_READ_FAILED', pageSize: limit }));
+      this._readFailed = true;
+      throw err;
+    }
   }
 
   recent(limit = 80) { return this._read(Math.max(1, Math.min(RECENT_LIMIT, Number(limit) || 80))).entries; }
@@ -197,7 +219,7 @@ export class TranscriptStore {
       });
       this.flushSync({ strict });
     } catch (err) {
-      logger.warn('transcript', '更新历史送达记录失败: ' + err.message);
+      logger.warn('transcript', diagnostic('SQLITE_UPDATE', { result: 'failed', reasonCode: 'WRITE_FAILED' }));
       if (strict) throw err;
     }
   }
@@ -223,7 +245,7 @@ export class TranscriptStore {
     if (this._closed || !this._filePath || !this._mirrorLegacy) return;
     try { writeJsonAtomicSync(this._filePath, this.entries); }
     catch (err) {
-      logger.warn('transcript', '同步保存兼容历史记录失败: ' + err.message);
+      logger.warn('transcript', diagnostic('SQLITE_LEGACY_MIRROR', { result: 'failed', reasonCode: 'WRITE_FAILED' }));
       if (strict) throw err;
     }
   }
