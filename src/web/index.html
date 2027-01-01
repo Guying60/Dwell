@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -8,50 +8,63 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
   <script>
-    try { document.documentElement.dataset.theme = localStorage.getItem('hub-theme') || 'dark'; } catch {}
+    try { document.documentElement.dataset.theme = localStorage.getItem('hub-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch {}
   </script>
 </head>
 <body>
-  <div class="aurora" aria-hidden="true">
-    <span class="a1"></span><span class="a2"></span><span class="a3"></span>
-  </div>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="peach" x2=".3" y2="1">
+        <stop stop-color="#ffac93"/><stop offset="1" stop-color="#f25879"/>
+      </linearGradient>
+      <linearGradient id="iris" x2=".25" y2="1">
+        <stop stop-color="#9896ff"/><stop offset="1" stop-color="#5c53e7"/>
+      </linearGradient>
+      <symbol id="muse-face" viewBox="0 0 80 80">
+        <path fill="#f5707e" d="M10 37 14 9q1-4 5-2l19 15 7 1L62 8q4-3 5 2l3 29Z"/>
+        <path fill="#ffd7c4" d="M16 29 19 14l12 10m19 0 12-9 3 15"/>
+        <rect x="4" y="19" width="72" height="54" rx="26" fill="url(#peach)"/>
+        <path fill="#fff9f5" d="M12 48c0-14 11-20 22-15q6 3 12 0c11-5 22 1 22 15 0 12-9 18-28 18S12 60 12 48Z"/>
+        <path d="M28 45v5m24-5v5" fill="none" stroke="#482a49" stroke-width="6" stroke-linecap="round"/>
+        <path d="M36 53q4 5 8 0" fill="none" stroke="#482a49" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M20 54h4m32 0h4" stroke="#ffafab" stroke-width="4" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="gemini-face" viewBox="0 0 80 80">
+        <path d="M40 26V13" stroke="#6e62f0" stroke-width="4"/>
+        <circle cx="40" cy="10" r="6" fill="url(#iris)"/>
+        <rect x="1" y="36" width="78" height="21" rx="8" fill="#5447c5"/>
+        <rect x="7" y="19" width="66" height="53" rx="22" fill="url(#iris)"/>
+        <rect x="14" y="30" width="52" height="32" rx="15" fill="#f9fbff"/>
+        <path d="M28 43v5m24-5v5" fill="none" stroke="#272758" stroke-width="6" stroke-linecap="round"/>
+        <path d="M36 49q4 6 8 0" fill="none" stroke="#272758" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M20 52h4m32 0h4" stroke="#adaafa" stroke-width="4" stroke-linecap="round"/>
+      </symbol>
+    </defs>
+  </svg>
 
   <div class="app">
     <!-- ───────────── Left rail: brand · members · links ───────────── -->
     <aside class="rail rail-left" id="railLeft">
       <div class="brand">
-        <div class="brand-mark">
-          <svg viewBox="0 0 40 40" aria-hidden="true">
-            <defs>
-              <linearGradient id="lgA" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fda4af"/><stop offset="1" stop-color="#ec4899"/></linearGradient>
-              <linearGradient id="lgB" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4b5fd"/><stop offset="1" stop-color="#7c6cff"/></linearGradient>
-              <linearGradient id="lgC" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#93c5fd"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
-            </defs>
-            <g opacity=".92">
-              <circle cx="15" cy="16" r="8.5" fill="url(#lgA)"/>
-              <circle cx="25" cy="16" r="8.5" fill="url(#lgB)" opacity=".9"/>
-              <circle cx="20" cy="25" r="8.5" fill="url(#lgC)" opacity=".85"/>
-            </g>
-          </svg>
-        </div>
+        <img class="brand-mark" src="/favicon.svg" alt="" width="40" height="40" />
         <div class="brand-text">
           <div class="brand-title">Agent Hub</div>
-          <div class="brand-sub">QQ 三人小群中枢</div>
+          <div class="brand-sub">QQ 群聊控制台</div>
         </div>
         <button class="icon-btn only-narrow" data-close title="关闭"></button>
       </div>
 
-      <button class="setup-banner" id="setupBanner" title="查看外部环境状态与配置向导"></button>
+      <button class="setup-banner" id="setupBanner" hidden title="查看外部环境状态与配置向导"></button>
 
       <section class="section">
-        <div class="section-head"><span>群成员</span><span class="section-meta" id="readyCount">—</span></div>
+        <div class="section-head"><span><span data-icon="users"></span>群成员</span><span class="section-meta" id="readyCount">—</span></div>
         <div class="members" id="members"></div>
       </section>
 
       <section class="section">
         <div class="section-head">
-          <span>链路状态</span>
-          <div style="display:flex;align-items:center;gap:2px">
+          <span><span data-icon="activity"></span>链路状态</span>
+          <div class="link-actions">
             <button class="text-btn" id="startBridgesBtn" title="自动安装并拉起离线桥接" hidden><span data-icon="play"></span>拉起</button>
             <button class="text-btn" id="healthBtn" title="重新检测两个桥接"><span data-icon="refresh"></span>检测</button>
           </div>
@@ -60,7 +73,7 @@
       </section>
 
       <div class="rail-foot">
-        <div class="group-meta clickable" id="groupMeta" title="点击修改 QQ 群号与账号配置"></div>
+        <button class="group-meta" id="groupMeta" title="修改 QQ 群号与账号配置"></button>
         <button class="icon-btn" id="settingsBtn" title="配置 QQ 群与桥接"></button>
         <button class="icon-btn" id="themeBtn" title="切换深色 / 浅色"></button>
       </div>
@@ -77,22 +90,44 @@
         </div>
         <div class="head-actions">
           <div class="hop-chip" id="hopChip" title="本轮 AI 连续互聊轮数 / 上限"></div>
+          <button class="icon-btn" id="searchBtn" title="搜索当前聊天记录 (Ctrl+K)" aria-controls="searchBar" aria-expanded="false"><span data-icon="search"></span></button>
           <button class="icon-btn" id="openLogsBtn" title="实时运行日志"></button>
           <button class="icon-btn" id="logToggle" title="显示 / 隐藏聊天区系统提示"></button>
           <button class="icon-btn only-mid" id="openRight" title="控制中心"></button>
         </div>
       </header>
 
+      <div class="search-bar" id="searchBar" role="search" hidden>
+        <span data-icon="search"></span>
+        <input type="search" id="searchInput" placeholder="搜索消息或成员" aria-label="搜索当前聊天记录" autocomplete="off" />
+        <output id="searchCount" aria-live="polite"></output>
+        <button class="icon-btn" id="searchPrev" title="上一条 (Shift+Enter)" disabled><span data-icon="up"></span></button>
+        <button class="icon-btn" id="searchNext" title="下一条 (Enter)" disabled><span data-icon="down"></span></button>
+        <button class="icon-btn" id="searchClose" title="关闭搜索 (Esc)"><span data-icon="x"></span></button>
+      </div>
       <div class="feed-wrap">
         <div class="feed" id="feed">
           <div class="feed-inner">
             <div class="empty" id="empty">
-              <div class="empty-orb"><span></span><span></span><span></span></div>
-              <h2>群里还很安静</h2>
-              <p>以主人身份说一句话，看两位 AI 在三人小群里互相接茬。<br />没接 NapCat 也没关系——这里就是本地模拟群。</p>
+              <svg class="welcome" viewBox="0 0 300 132" aria-hidden="true">
+                <ellipse cx="150" cy="73" rx="123" ry="41" transform="rotate(-12 150 73)" fill="none" stroke="currentColor" stroke-dasharray="4 6" stroke-linecap="round" opacity=".36"/>
+                <g fill="currentColor">
+                  <ellipse cx="110" cy="115" rx="36" ry="4" opacity=".1"/>
+                  <ellipse cx="195" cy="115" rx="34" ry="4" opacity=".1"/>
+                  <path d="M144 2h19a10 10 0 0 1 0 20h-5l-8 6v-6h-6a10 10 0 0 1 0-20" opacity=".18"/>
+                  <circle cx="146" cy="12" r="2"/><circle cx="154" cy="12" r="2"/><circle cx="162" cy="12" r="2"/>
+                  <path d="M56 21q1 10 11 11-10 1-11 11-1-10-11-11 10-1 11-11"/>
+                  <circle cx="252" cy="95" r="3" opacity=".5"/>
+                </g>
+                <path d="M251 6q1 12 13 13-12 1-13 13-1-12-13-13 12-1 13-13M49 85q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8" fill="#ffb557"/>
+                <use href="#muse-face" x="61" y="22" width="96" height="96" transform="rotate(-10 109 70)"/>
+                <use href="#gemini-face" x="147" y="14" width="96" height="96" transform="rotate(10 195 62)"/>
+              </svg>
+              <h2>今天想聊点什么？</h2>
+              <p id="welcomeText">发送消息开始群聊，或用 @ 指定先回复的成员。</p>
               <div class="suggests" id="suggests"></div>
             </div>
-            <div class="list" id="list"></div>
+            <div class="list" id="list" role="log" aria-label="群聊消息" aria-relevant="additions"></div>
             <div id="typing"></div>
           </div>
         </div>
@@ -102,17 +137,20 @@
       <footer class="composer">
         <div class="composer-inner">
           <div class="palette" id="palette" hidden></div>
-          <div class="chips" id="chips"></div>
-          <div class="attach-bar" id="attachBar" hidden></div>
           <div class="composer-box" id="composerBox">
-            <input type="file" id="imgPicker" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
-            <button type="button" class="icon-btn img-btn" id="imgBtn" title="添加图片（也支持粘贴或拖入）"></button>
-            <textarea id="input" rows="1" placeholder="以主人身份在群里说点什么…   输入 / 唤出指令，@ 点名，或粘贴图片" autocomplete="off"></textarea>
-            <button class="send-btn" id="sendBtn" title="发送 (Enter)" disabled></button>
+            <div class="attach-bar" id="attachBar" hidden></div>
+            <textarea id="input" rows="1" aria-label="群聊消息" placeholder="发消息，输入 @ 点名或 / 使用指令…" autocomplete="off"></textarea>
+            <div class="composer-tools">
+              <input type="file" id="imgPicker" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
+              <button type="button" class="icon-btn" id="imgBtn" title="添加图片（也支持粘贴或拖入）"></button>
+              <button type="button" class="icon-btn" id="commandsBtn" title="群指令 (/)"><span data-icon="slash"></span></button>
+              <div class="chips" id="chips"></div>
+              <button class="send-btn" id="sendBtn" title="发送 (Enter)" disabled></button>
+            </div>
           </div>
           <div class="composer-hint">
-            <span><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行 · <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘图 · <kbd>/</kbd> 指令</span>
             <span id="deliveryHint">网页模拟发言</span>
+            <span>Enter 发送 · Shift + Enter 换行</span>
           </div>
         </div>
       </footer>
@@ -121,26 +159,20 @@
     <!-- ───────────── Right rail: control center ───────────── -->
     <aside class="rail rail-right" id="railRight">
       <div class="rail-title">
-        <span>控制中心</span>
+        <span data-icon="sliders"></span><span>控制中心</span>
         <button class="icon-btn only-mid" data-close title="关闭"></button>
       </div>
 
       <div class="power" id="power">
-        <div class="power-state"><i class="pulse-dot"></i><span id="powerTitle">运行中</span></div>
-        <div class="power-desc" id="powerDesc">自动回复与 AI 互聊已开启</div>
-        <button class="btn" id="powerBtn"></button>
+        <div class="power-state"><i class="pulse-dot"></i><span id="powerTitle">正在连接</span><button class="btn sm" id="powerBtn" disabled></button></div>
+        <div class="power-desc" id="powerDesc">正在读取中枢状态…</div>
       </div>
 
       <div class="card">
-        <div class="card-head"><span data-icon="shield"></span>防死循环熔断<span class="hint" id="hopHint"></span></div>
+        <div class="card-head"><span data-icon="shield"></span>互聊上限<span class="hint" id="hopHint"></span></div>
         <div class="gauge-row">
           <div class="gauge" id="gauge">
             <svg viewBox="0 0 100 100" aria-hidden="true">
-              <defs>
-                <linearGradient id="gaugeGrad" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0" stop-color="#fb7185"/><stop offset=".5" stop-color="#a78bfa"/><stop offset="1" stop-color="#60a5fa"/>
-                </linearGradient>
-              </defs>
               <circle class="track" cx="50" cy="50" r="42"/>
               <circle class="bar" id="gaugeBar" cx="50" cy="50" r="42"/>
             </svg>
@@ -153,16 +185,16 @@
               <output id="hopValue">3</output>
               <button id="hopPlus" title="增加"></button>
             </div>
-            <div class="mini-note">设为 0 即禁止 AI 之间互聊</div>
+            <div class="mini-note">设为 0 可关闭互聊</div>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head"><span data-icon="sliders"></span>调度策略</div>
+        <div class="card-head"><span data-icon="zap"></span>调度策略</div>
         <div class="setting">
-          <div class="setting-text"><b>AI 主动接话</b><small>允许一位 AI 看到另一位发言后插话</small></div>
-          <label class="switch"><input type="checkbox" id="proactive" /><span class="knob"></span></label>
+          <div class="setting-text"><b>AI 主动接话</b><small>允许 AI 回复彼此的消息</small></div>
+          <label class="switch"><input type="checkbox" id="proactive" aria-label="AI 主动接话" /><span class="knob"></span></label>
         </div>
         <div class="setting col">
           <div class="setting-text"><b>未点名时谁先回</b></div>
@@ -170,21 +202,21 @@
         </div>
         <div class="setting col">
           <div class="setting-text row"><b>消息防抖</b><span class="val" id="debounceVal">2.5 s</span></div>
-          <input type="range" id="debounce" min="0" max="10000" step="500" />
-          <small class="mini-note">主人连发多条时，等待这么久再合并交给 AI</small>
+          <input type="range" id="debounce" aria-label="消息防抖（毫秒）" min="0" max="15000" step="500" />
+          <small class="mini-note">等待一段时间，合并连续发送的消息</small>
         </div>
       </div>
 
       <div class="card">
         <div class="card-head"><span data-icon="megaphone"></span>手动点名</div>
-        <input class="field" id="hint" placeholder="附带一句提示（可选）" maxlength="500" />
+        <input class="field" id="hint" aria-label="点名提示" placeholder="附带一句提示（可选）" maxlength="500" />
         <div class="calls" id="calls"></div>
       </div>
 
-      <div class="card">
-        <div class="card-head"><span data-icon="terminal"></span>QQ 群指令<span class="hint">仅主人生效</span></div>
+      <details class="card command-menu">
+        <summary class="card-head"><span data-icon="terminal"></span>群指令<span class="hint">仅主人可用</span><span data-icon="chevron"></span></summary>
         <div class="cmds" id="cmds"></div>
-      </div>
+      </details>
 
       <div class="btn-row">
         <button class="btn sm" id="exportBtn"><span data-icon="download"></span>导出对话</button>
@@ -196,7 +228,7 @@
   </div>
 
   <div class="scrim" id="scrim"></div>
-  <div class="modal-wrap" id="cfgModal" hidden>
+  <div class="modal-wrap" id="cfgModal" role="dialog" aria-label="配置 QQ 与桥接" aria-modal="true" tabindex="-1" hidden>
     <form class="modal" id="cfgForm">
       <div class="modal-head">
         <div>
@@ -212,7 +244,7 @@
       </div>
     </form>
   </div>
-  <div class="modal-wrap" id="logModal" hidden>
+  <div class="modal-wrap" id="logModal" role="dialog" aria-label="实时运行日志" aria-modal="true" tabindex="-1" hidden>
     <div class="modal wide">
       <div class="modal-head">
         <div>
@@ -236,7 +268,7 @@
       <div class="log-view" id="logView"></div>
     </div>
   </div>
-  <div class="modal-wrap" id="setupModal" hidden>
+  <div class="modal-wrap" id="setupModal" role="dialog" aria-label="环境配置" aria-modal="true" tabindex="-1" hidden>
     <div class="modal wide setup-modal">
       <div class="modal-head">
         <div class="setup-head-row">
@@ -252,7 +284,7 @@
       <div class="modal-body setup-list" id="setupBody"></div>
     </div>
   </div>
-  <div class="lightbox" id="lightbox" hidden><img id="lightboxImg" alt="图片预览" /></div>
+  <div class="lightbox" id="lightbox" role="dialog" aria-label="图片预览" aria-modal="true" tabindex="-1" hidden><img id="lightboxImg" alt="图片预览" /></div>
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
   <script type="module" src="/app.js"></script>

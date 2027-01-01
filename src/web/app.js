@@ -4,6 +4,10 @@ const $ = (sel, root = document) => root.querySelector(sel);
 
 /* ─────────────────────────── Icons (Lucide paths, MIT) ─────────────────────────── */
 const ICONS = {
+  search: '<circle cx="10.5" cy="10.5" r="7.25"/><path d="m16 16 5 5"/>',
+  up: '<path d="M12 19V5m-7 7 7-7 7 7"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1m0-15a3.5 3.5 0 0 1 0 6.5M18 15q4 1 4 5"/>',
+  slash: '<rect x="3" y="3" width="18" height="18" rx="5"/><path d="m14 7-4 10"/>',
   send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
@@ -45,8 +49,6 @@ const ICONS = {
 };
 const icon = (name) =>
   `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
-const SPARK =
-  '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1.5c.6 5.6 4.9 9.9 10.5 10.5-5.6.6-9.9 4.9-10.5 10.5C11.4 16.9 7.1 12.6 1.5 12 7.1 11.4 11.4 7.1 12 1.5Z"/></svg>';
 
 /* ─────────────────────────── Helpers ─────────────────────────── */
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -124,9 +126,9 @@ function md(src) {
 
 /* ─────────────────────────── Identity / colors ─────────────────────────── */
 const TONES = {
-  owner: ['#60a5fa', '#2563eb'],
-  muse: ['#fb7185', '#db2777'],
-  gemini: ['#a78bfa', '#5b6cff'],
+  owner: ['#8cbcff', '#386bd0'],
+  muse: ['#ff9e9c', '#c7455e'],
+  gemini: ['#b0a9ff', '#6553cf'],
   other: ['#94a3b8', '#64748b'],
 };
 const EXTRA_TONES = [['#34d399', '#059669'], ['#fbbf24', '#d97706'], ['#22d3ee', '#0891b2'], ['#f472b6', '#be185d']];
@@ -140,10 +142,12 @@ const toneStyle = (role) => {
   const [a, b] = tone(role);
   return `--c1:${a};--c:${b};--g:linear-gradient(135deg,${a},${b})`;
 };
-const isGeminiLike = (role, name) => role === 'gemini' || /gemini/i.test(String(name || ''));
 function avatar(role, name, { dot } = {}) {
-  const inner = isGeminiLike(role, name) ? SPARK : esc(firstChar(name));
-  return `<div class="av" style="${toneStyle(role)}">${inner}${dot ? `<i class="dot ${dot}"></i>` : ''}</div>`;
+  const bot = role === 'muse' || role === 'gemini';
+  const inner = bot
+    ? `<svg viewBox="0 0 80 80" aria-hidden="true"><use href="#${role}-face"/></svg>`
+    : esc(firstChar(name));
+  return `<span class="av${bot ? ' bot' : ''}" aria-hidden="true" style="${toneStyle(role)}">${inner}${dot ? `<i class="dot ${dot}"></i>` : ''}</span>`;
 }
 function sourceTag(src) {
   if (!src) return null;
@@ -157,11 +161,20 @@ function sourceTag(src) {
 }
 
 /* ─────────────────────────── State ─────────────────────────── */
+function preference(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem(key);
+    localStorage.setItem(key, value);
+  } catch { /* Storage can be disabled for local pages. */ }
+}
+
+const CHAT_LIMIT = 200;
+const LOG_LIMIT = 600;
 const S = {
   state: null,
   ready: false,
   sse: 'connecting',
-  showLogs: localStorage.getItem('hub-logs') !== '0',
+  showLogs: preference('hub-logs') !== '0',
   last: null,
   lastDay: null,
   chatCount: 0,
@@ -176,7 +189,11 @@ const S = {
   logLevel: '',
   logQuery: '',
   pendingImgs: [],
+  readingImgs: 0,
   transcript: [],
+  incoming: [],
+  matches: [],
+  matchIndex: -1,
 };
 const BASE_TITLE = document.title;
 
@@ -190,6 +207,8 @@ const el = {
   palette: $('#palette'),
   jump: $('#jumpBtn'),
   toasts: $('#toasts'),
+  search: $('#searchBar'),
+  query: $('#searchInput'),
 };
 
 const agentsOf = () => Object.entries(S.state?.agents || {});
@@ -221,15 +240,15 @@ function toast(text, type = 'info', ms = 2600) {
 }
 
 function connect() {
-  const es = new EventSource('/api/events');
+  const es = new EventSource('/api/events?compact=1');
   es.onopen = () => {
     S.sse = 'open';
-    if (S.state) applyState(S.state);
+    if (S.state) scheduleState(S.state);
   };
   es.onerror = () => {
     S.sse = 'reconnecting';
     S.ready = false; // re-render full transcript when the stream comes back
-    if (S.state) applyState(S.state);
+    if (S.state) scheduleState(S.state);
   };
   es.onmessage = (e) => {
     let evt;
@@ -244,8 +263,10 @@ function connect() {
           S.healthChecked = true;
           checkHealth(true);
         }
+      } else if (evt.payload.transcript?.length === 0 && (S.transcript.length || S.incoming.length)) {
+        renderTranscript([]);
       }
-      applyState(evt.payload);
+      scheduleState(evt.payload);
     } else if (evt.type === 'message' && S.ready) {
       onLiveMessage(evt.payload);
     } else if (evt.type === 'log') {
@@ -256,32 +277,38 @@ function connect() {
 
 /* ─────────────────────────── Transcript ─────────────────────────── */
 const nearBottom = () => el.feed.scrollHeight - el.feed.scrollTop - el.feed.clientHeight < 140;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let scrollFrame = 0;
 function scrollBottom(smooth) {
-  requestAnimationFrame(() => {
-    el.feed.scrollTo({ top: el.feed.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  cancelAnimationFrame(scrollFrame);
+  scrollFrame = requestAnimationFrame(() => {
+    el.feed.scrollTo({ top: el.feed.scrollHeight, behavior: smooth && !reducedMotion.matches ? 'smooth' : 'auto' });
   });
 }
 
 function renderTranscript(list) {
-  el.list.innerHTML = '';
-  S.transcript = Array.isArray(list) ? list.slice() : [];
+  const fragment = document.createDocumentFragment();
+  S.incoming.length = 0;
+  S.transcript = Array.isArray(list) ? list.slice(-CHAT_LIMIT) : [];
   S.last = null;
   S.lastDay = null;
   S.chatCount = 0;
   S.unseen = 0;
-  for (const m of S.transcript) appendEntry(m, false);
+  for (const m of S.transcript) appendEntry(m, false, fragment);
+  el.list.replaceChildren(fragment);
+  if (!el.search.hidden) findMessages();
   el.list.classList.toggle('hide-logs', !S.showLogs);
   updateEmpty();
   updateJump();
-  scrollBottom(false);
+  if (!S.matches.length) scrollBottom(false);
 }
 
-function appendEntry(m, live) {
+function appendEntry(m, live, target = el.list) {
   const day = dayKey(m.timestamp);
   if (day !== S.lastDay) {
     S.lastDay = day;
     S.last = null;
-    el.list.append(h(`<div class="day"><span>${dayLabel(m.timestamp)}</span></div>`));
+    target.append(h(`<div class="day"><span>${dayLabel(m.timestamp)}</span></div>`));
   }
 
   if (m.role === 'system') {
@@ -290,7 +317,7 @@ function appendEntry(m, live) {
     const retry = m.retryAgent
       ? `<button type="button" class="sys-retry" data-retry="${esc(m.retryAgent)}">重试</button>`
       : '';
-    el.list.append(
+    target.append(
       h(`<div class="sys ${lvl}${live ? ' anim' : ''}"><div>${icon(ic)}<span>${esc(m.text)}</span>${retry}<time>${hm(m.timestamp, true)}</time></div></div>`),
     );
     S.last = null;
@@ -300,7 +327,7 @@ function appendEntry(m, live) {
   S.chatCount += 1;
   const role = m.role || 'other';
   const grouped =
-    S.last && S.last.role === role && S.last.name === m.senderName && m.timestamp - S.last.ts < 3 * 60 * 1000;
+    S.last && S.last.role === role && S.last.name === m.senderName && S.last.source === m.source && m.timestamp - S.last.ts < 3 * 60 * 1000;
 
   let body;
   if (grouped) {
@@ -319,12 +346,12 @@ function appendEntry(m, live) {
           </div>
         </div>
       </div>`);
-    el.list.append(group);
+    target.append(group);
     body = group.querySelector('.mg-body');
   }
 
   const imgs = Array.isArray(m.images) && m.images.length
-    ? `<div class="msg-imgs">${m.images.map((im) => `<img src="${esc(im.url)}" alt="${esc(im.filename || '图片')}" data-zoom="${esc(im.url)}" loading="lazy" />`).join('')}</div>`
+    ? `<div class="msg-imgs">${m.images.map((im) => `<img src="${esc(im.url)}" alt="${esc(im.filename || '图片')}" data-zoom="${esc(im.url)}" loading="lazy" decoding="async" />`).join('')}</div>`
     : '';
   const showTxt = m.text && !(imgs && m.text.trim() === '[图片]');
   const bubble = h(
@@ -334,39 +361,117 @@ function appendEntry(m, live) {
   );
   bubble._raw = m.text;
   body.append(bubble);
-  S.last = { role, name: m.senderName, ts: m.timestamp, body };
+  S.last = { role, name: m.senderName, source: m.source, ts: m.timestamp, body };
 }
 
-function onLiveMessage(m) {
-  const near = nearBottom();
-  S.transcript.push(m);
-  if (S.transcript.length > 200) S.transcript.shift();
-  appendEntry(m, true);
-  updateEmpty();
-  const visible = m.role !== 'system' || S.showLogs;
-  if (near || m.role === 'owner') {
-    scrollBottom(true);
-  } else if (visible) {
-    S.unseen += 1;
-    updateJump();
+// One speaker group may span several events. Retire one bubble at a time.
+function retireEntry() {
+  const m = S.transcript.shift();
+  const day = el.list.firstElementChild;
+  const row = day.nextElementSibling;
+  if (m.role === 'system') {
+    row.remove();
+  } else {
+    S.chatCount--;
+    const bubble = row.querySelector('.bubble');
+    if (bubble.nextElementSibling) {
+      bubble.remove();
+      row.querySelector('time').textContent = hm(S.transcript[0].timestamp);
+    } else {
+      row.remove();
+    }
   }
+  if (day.nextElementSibling?.classList.contains('day')) day.remove();
+}
+
+let messageFrame = 0;
+function onLiveMessage(m) {
+  S.incoming.push(m);
+  if (S.incoming.length > CHAT_LIMIT) S.incoming.shift();
+  if (!messageFrame) messageFrame = requestAnimationFrame(flushMessages);
   if (document.hidden && m.role !== 'system' && m.role !== 'owner') {
     S.hiddenUnread += 1;
     document.title = `(${S.hiddenUnread}) ${m.senderName}：${String(m.text).slice(0, 24)}`;
   }
 }
 
+function flushMessages() {
+  messageFrame = 0;
+  if (!S.incoming.length) return;
+  const batch = S.incoming;
+  S.incoming = [];
+  const follow = !S.matches.length && (nearBottom() || batch.some(m => m.role === 'owner' && m.source === 'simulator'));
+  let visible = 0;
+  for (const m of batch) {
+    if (S.transcript.length >= CHAT_LIMIT) retireEntry();
+    S.transcript.push(m);
+    appendEntry(m, batch.length <= 4);
+    if (m.role !== 'system' || S.showLogs) visible++;
+  }
+  updateEmpty();
+  if (!el.search.hidden) findMessages(true);
+  if (follow) {
+    S.unseen = 0;
+    scrollBottom(batch.length <= 4);
+  } else {
+    S.unseen += visible;
+  }
+  updateJump(!follow);
+}
+
 function updateEmpty() {
   el.empty.hidden = S.chatCount > 0;
 }
-function updateJump() {
-  el.jump.hidden = S.unseen === 0;
-  el.jump.innerHTML = `${icon('down')}${S.unseen} 条新消息`;
+function updateJump(away = false) {
+  el.jump.hidden = !away && !S.unseen;
+  setHTML(el.jump, `${icon('down')}${S.unseen ? S.unseen + ' 条新消息' : '回到底部'}`);
+}
+
+function toggleSearch(open) {
+  el.search.hidden = !open;
+  $('#searchBtn').setAttribute('aria-expanded', String(open));
+  if (open) {
+    el.query.focus();
+    el.query.select();
+  } else {
+    el.query.value = '';
+    findMessages();
+    $('#searchBtn').focus();
+  }
+}
+
+function findMessages(preserve = false) {
+  const query = el.query.value.trim().toLowerCase();
+  const current = S.matches[S.matchIndex];
+  current?.classList.remove('found');
+  S.matches = query ? [...el.list.querySelectorAll('.bubble')].filter(b =>
+    b._raw?.toLowerCase().includes(query) ||
+    b.closest('.mg').querySelector('.name').textContent.toLowerCase().includes(query)
+  ) : [];
+  const previous = preserve ? S.matches.indexOf(current) : -1;
+  S.matchIndex = previous >= 0 ? previous : S.matches.length - 1;
+  showMatch(0, !preserve);
+}
+
+function showMatch(direction, scroll = true) {
+  const count = S.matches.length;
+  $('#searchPrev').disabled = $('#searchNext').disabled = count < 2;
+  if (count) {
+    S.matches[S.matchIndex]?.classList.remove('found');
+    S.matchIndex = (S.matchIndex + direction + count) % count;
+    const bubble = S.matches[S.matchIndex];
+    bubble.classList.add('found');
+    if (scroll) {
+      cancelAnimationFrame(scrollFrame);
+      bubble.scrollIntoView({ block: 'center' });
+    }
+  }
+  $('#searchCount').textContent = el.query.value.trim() ? `${S.matchIndex + 1} / ${count}` : '';
 }
 
 function renderTyping() {
   const busy = agentsOf().filter(([, a]) => a.busy);
-  const key = busy.map(([k]) => k).join(',');
+  const key = busy.map(([k, a]) => k + a.display_name).join(',');
   if (key === S.typingKey) return;
   S.typingKey = key;
   const near = nearBottom();
@@ -382,18 +487,29 @@ function renderTyping() {
       </div>`,
     )
     .join('');
-  if (near && busy.length) scrollBottom(true);
+  if (near && busy.length && !S.matches.length) scrollBottom(true);
 }
 
 /* ─────────────────────────── State → UI ─────────────────────────── */
-function applyState(s) {
+// Keep the latest state available to controls. Repaint once per frame.
+let stateFrame = 0;
+let identityKey = '';
+function scheduleState(s) {
   S.state = s;
+  if (!stateFrame) stateFrame = requestAnimationFrame(renderState);
+}
+function renderState() {
+  stateFrame = 0;
   renderSetupBanner();
   renderMembers();
   renderLinks();
   renderHeader();
   renderControls();
-  renderChips();
+  const key = JSON.stringify(agentsOf().map(([k, a]) => [k, a.display_name]));
+  if (identityKey !== key) {
+    identityKey = key;
+    renderChips();
+  }
   renderTyping();
   if (!$('#setupModal').hidden) renderSetupModal();
 }
@@ -412,14 +528,14 @@ function renderSetupBanner() {
   if (allDone) {
     setHTML(
       elBanner,
-      `<div class="sb-top">${icon('check')}<span>外部环境全部就绪</span><span class="sb-ratio">${completed}/${total}</span>${icon('chevron').replace('class="ico"', 'class="ico sb-arr"')}</div>`,
+      `<div class="sb-top">${icon('check')}<span>环境已就绪</span><span class="sb-ratio">${completed}/${total}</span>${icon('chevron').replace('class="ico"', 'class="ico sb-arr"')}</div>`,
     );
     return;
   }
   const pct = Math.round((completed / Math.max(1, total)) * 100);
   setHTML(
     elBanner,
-    `<div class="sb-top">${icon(hasErr ? 'alert' : 'compass')}<span>${hasErr ? '环境有异常待处理' : '外部环境配置引导'}</span><span class="sb-ratio">${completed}/${total}</span>${icon('chevron').replace('class="ico"', 'class="ico sb-arr"')}</div>` +
+    `<div class="sb-top">${icon(hasErr ? 'alert' : 'compass')}<span>${hasErr ? '检查环境异常' : '环境配置引导'}</span><span class="sb-ratio">${completed}/${total}</span>${icon('chevron').replace('class="ico"', 'class="ico sb-arr"')}</div>` +
       `<div class="sb-bar"><i style="width:${pct}%"></i></div>` +
       `<div class="sb-sub">下一步：${esc(firstPending ? firstPending.title : '检查状态')}</div>`,
   );
@@ -567,12 +683,12 @@ function renderSetupModal() {
 function openSetup() {
   closeDrawers();
   renderSetupModal();
-  $('#setupModal').hidden = false;
+  showDialog($('#setupModal'));
   checkHealth(true);
 }
 
 function closeSetup() {
-  $('#setupModal').hidden = true;
+  hideDialog($('#setupModal'));
 }
 
 function agentStatus(k, a) {
@@ -592,8 +708,8 @@ function renderMembers() {
     <div class="member" style="${toneStyle('owner')}">
       ${avatar('owner', ownerName(), { dot: 'ok' })}
       <div class="info">
-        <div class="nm">${esc(ownerName())}<span class="you">你 · 主人</span></div>
-        <div class="sub">QQ ${esc(s.qq.owner_qq)}</div>
+        <div class="nm">${esc(ownerName())}<span class="you">我</span></div>
+        <div class="sub">${Number(s.qq.owner_qq) === 100000001 ? '待填写 QQ 号' : 'QQ ' + esc(s.qq.owner_qq)}</div>
       </div>
     </div>`;
   const agents = agentsOf()
@@ -607,34 +723,32 @@ function renderMembers() {
           : proc?.state === 'port_conflict'
             ? proc.detail
             : a.health?.detail || '尚未检测';
-      const bridgeTagTxt = bridgeOk ? '桥接在线' : booting ? `桥接${PROC_LABEL[proc.state].replace('…', '')}` : '桥接离线';
+      const status = a.busy || booting || proc?.state === 'port_conflict' ? sub
+        : !bridgeOk ? '桥接离线' : a.health.museLoggedIn === false ? '等待登录'
+        : a.health.extensionConnected === false ? '等待扩展连接' : '桥接在线';
       return `
-      <div class="member clickable" data-insert="@${esc(a.display_name)} " style="${toneStyle(k)}" title="点击在输入框中 @${esc(a.display_name)}">
+      <button class="member" data-insert="@${esc(a.display_name)} " style="${toneStyle(k)}" title="${esc(sub)} · 点击点名">
         ${avatar(k, a.display_name, { dot: dot || 'idle' })}
-        <div class="info">
-          <div class="nm">${esc(a.display_name)}</div>
-          <div class="sub${a.busy || booting ? ' thinking' : ''}" title="${esc(a.health?.detail || proc?.detail || '')}">${esc(sub)}</div>
-          <div class="tags">
-            <span class="tag ${bridgeOk ? 'ok' : booting ? '' : 'err'}">${bridgeTagTxt}</span>
-            <span class="tag ${qqOk ? 'ok' : ''}">${qqOk ? 'QQ 已接入' : 'QQ 未接入'}</span>
-          </div>
-        </div>
-        ${a.unread_count > 0 ? `<span class="unread" title="待读消息（下次发言时一并带上）">${a.unread_count}</span>` : ''}
-      </div>`;
+        <span class="info">
+          <span class="nm">${esc(a.display_name)}<span class="you ai">AI</span></span>
+          <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqOk ? 'QQ 已接入' : 'QQ 未接入'}</span>
+        </span>
+        ${a.unread_count > 0 ? `<span class="unread" title="下次发言将带上这些未读消息">${a.unread_count}</span>` : ''}
+      </button>`;
     })
     .join('');
   setHTML($('#members'), owner + agents);
 
   const list = agentsOf();
   const ready = list.filter(([, a]) => a.health?.ok).length;
-  $('#readyCount').textContent = `${ready}/${list.length} 位 AI 就绪`;
+  $('#readyCount').textContent = `${ready}/${list.length} 桥接在线`;
   const isDefault = Number(s.qq.group_id) === 123456789;
   $('#settingsBtn').classList.toggle('needs-setup', isDefault);
   setHTML(
     $('#groupMeta'),
     isDefault
-      ? `群号 <b>未填写</b><br/>点此或右侧齿轮填写 QQ`
-      : `群号 <b>${esc(s.qq.group_id)}</b><br/>接入方式 <b>${esc(s.qq.napcat_mode || 'reverse_ws')}</b>`,
+      ? `<b>配置 QQ 群</b><br/>尚未填写群号`
+      : `<b>群号 ${esc(s.qq.group_id)}</b><br/>${s.qq.napcat_mode === 'forward_ws' ? '正向' : '反向'} WebSocket`,
   );
 }
 
@@ -642,7 +756,7 @@ function renderLinks() {
   const items = [
     {
       ic: 'radio',
-      label: '控制台实时通道',
+      label: '实时通道',
       det: S.sse === 'open' ? '已连接' : '重连中…',
       st: S.sse === 'open' ? 'ok' : 'warn',
     },
@@ -654,8 +768,8 @@ function renderLinks() {
     items.push({
       ic: 'message',
       label: `NapCat · ${a.display_name}`,
-      det: qqOk ? `QQ ${nc.selfId ?? ''}` : '未接入',
-      title: qqOk ? `已连接 (${nc.mode}) · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
+      det: qqOk ? '已连接' : '未接入',
+      title: qqOk ? `QQ ${nc.selfId ?? ''} (${nc.mode}) · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
       copy: wsUrl,
       copyLabel: `已复制 NapCat 反向 WS 地址`,
       st: qqOk ? 'ok' : 'idle',
@@ -682,11 +796,11 @@ function renderLinks() {
     items
       .map(
         (it) =>
-          `<div class="link ${it.st}${it.copy ? ' clickable' : ''}"${
+          `<${it.copy ? 'button' : 'div'} class="link ${it.st}${it.copy ? ' clickable' : ''}"${
             it.copy ? ` data-copy-text="${esc(it.copy)}" data-copy-label="${esc(it.copyLabel || '已复制')}"` : ''
           } title="${esc(it.title || it.det)}">${icon(it.ic)}<span class="lbl">${esc(
             it.label,
-          )}</span><span class="det">${esc(it.det)}</span><i class="led"></i></div>`,
+          )}</span><span class="det">${esc(it.det)}</span><i class="led"></i></${it.copy ? 'button' : 'div'}>`,
       )
       .join(''),
   );
@@ -709,9 +823,8 @@ function renderHeader() {
   } else {
     badge.className = `run-badge ${s.routing.paused ? 'paused' : 'ok'}`;
     badge.textContent = s.routing.paused ? '已暂停' : '运行中';
-    const names = [ownerName(), ...list.map(([, a]) => a.display_name)].join('、');
-    const ready = list.filter(([, a]) => a.health?.ok).length;
-    sub.textContent = `群 ${s.qq.group_id} · ${names} · ${ready} 位 AI 就绪`;
+    const group = Number(s.qq.group_id) === 123456789 ? '本地模拟群' : `群号 ${s.qq.group_id}`;
+    sub.textContent = `${group} · ${list.length + 1} 位成员`;
   }
 
   const hops = s.runtime.bot_hops;
@@ -725,10 +838,15 @@ function renderHeader() {
       : '';
   setHTML(chip, `${icon('repeat')}${bars}<span>${max === 0 ? '互聊已关' : `互聊 ${hops}/${max}`}</span>`);
 
-  const anyQQ = list.some(([k]) => s.qq.connections?.[k]?.connected);
+  const online = list.filter(([k]) => s.qq.connections?.[k]?.connected);
   const dh = $('#deliveryHint');
-  dh.className = anyQQ ? 'qq' : '';
-  dh.textContent = anyQQ ? 'NapCat 已接入 · AI 回复会同步发到 QQ 群' : '网页模拟发言 · 未接 NapCat 也能测试';
+  dh.className = online.length ? 'qq' : '';
+  dh.textContent = S.sse !== 'open' ? '连接中断，正在重连'
+    : !online.length ? '仅在网页模拟，未连接 QQ'
+    : online.length === list.length ? '网页模拟发言 · AI 回复会发到 QQ 群'
+    : `仅 ${online.map(([, a]) => a.display_name).join('、')} 的回复会发到 QQ 群`;
+  $('#welcomeText').textContent = s.routing.paused ? '自动回复已暂停。恢复后，发送新消息即可开始。'
+    : `和 ${list.map(([, a]) => a.display_name).join('、')} 群聊，用 @ 指定谁先回。`;
 }
 
 const GAUGE_C = 2 * Math.PI * 42;
@@ -739,13 +857,18 @@ function renderControls() {
   // Power
   const power = $('#power');
   power.classList.toggle('paused', r.paused);
-  $('#powerTitle').textContent = r.paused ? '已暂停' : '运行中';
+  $('#powerTitle').textContent = r.paused ? '自动回复已暂停' : '自动回复已开启';
   $('#powerDesc').textContent = r.paused
-    ? '新消息只会进入未读缓冲，不会触发任何 AI 回复'
-    : r.proactive_bot_to_bot
-      ? '自动回复已开启，两位 AI 可以互相接茬'
-      : '自动回复已开启，AI 之间不会主动接话';
-  setHTML($('#powerBtn'), r.paused ? `${icon('play')}恢复自动回复` : `${icon('pause')}暂停自动回复`);
+    ? '新消息会保留在未读队列中'
+    : r.proactive_bot_to_bot && r.max_bot_hops > 0
+      ? 'AI 可以互相接话，达到上限后停止'
+      : '仅回复群成员，AI 不会互相接话';
+  if (S.sse !== 'open') {
+    $('#powerTitle').textContent = '状态未知';
+    $('#powerDesc').textContent = '控制台正在重新连接中枢';
+  }
+  $('#powerBtn').disabled = S.sse !== 'open';
+  setHTML($('#powerBtn'), r.paused ? `${icon('play')}恢复` : `${icon('pause')}暂停`);
 
   // Gauge
   const hops = s.runtime.bot_hops;
@@ -757,11 +880,11 @@ function renderControls() {
   bar.style.opacity = ratio > 0 ? '1' : '0';
   $('#gauge').classList.toggle('full', max > 0 && hops >= max);
   $('#gaugeNow').textContent = max === 0 ? '关' : hops;
-  $('#gaugeMax').textContent = max === 0 ? '互聊已禁用' : `/ ${max} 轮`;
+  $('#gaugeMax').textContent = max === 0 ? '已禁用' : `/ ${max} 轮`;
   $('#hopValue').textContent = max;
   $('#hopMinus').disabled = max <= 0;
   $('#hopPlus').disabled = max >= 20;
-  $('#hopHint').textContent = max > 0 && hops >= max ? '已熔断' : '';
+  $('#hopHint').textContent = max > 0 && hops >= max ? '已达上限' : '防止循环回复';
 
   // Switch / segmented / slider
   $('#proactive').checked = Boolean(r.proactive_bot_to_bot);
@@ -770,7 +893,7 @@ function renderControls() {
   setHTML(
     $('#firstSeg'),
     opts
-      .map(([v, label]) => `<button data-v="${esc(v)}" class="${r.default_first_responder === v ? 'on' : ''}">${esc(label)}</button>`)
+      .map(([v, label]) => `<button data-v="${esc(v)}" class="${r.default_first_responder === v ? 'on' : ''}" aria-pressed="${r.default_first_responder === v}">${esc(label)}</button>`)
       .join(''),
   );
 
@@ -822,23 +945,19 @@ function renderChips() {
   const mentions = agentsOf()
     .map(([k, a]) => `<button class="chip" data-insert="@${esc(a.display_name)} ">${avatar(k, a.display_name)}@${esc(a.display_name)}</button>`)
     .join('');
-  const cmds = ['/status', '/reset']
-    .map((c) => `<button class="chip cmd" data-send="${c}">${c}</button>`)
-    .join('');
-  setHTML($('#chips'), mentions + cmds);
+  setHTML($('#chips'), mentions);
 
   const names = agentsOf().map(([, a]) => a.display_name);
   const [a1 = 'AI', a2 = 'AI'] = names;
   const suggests = [
-    { ic: 'message', t: '你们俩互相打个招呼吧', d: '看看两位 AI 怎么接茬' },
-    { ic: 'wand', t: `${a1}，给 ${a2} 出个脑筋急转弯`, d: `点名 ${a1}，${a2} 可能会插话` },
-    { ic: 'activity', t: '/status', d: '查看中枢运行状态' },
+    { ic: 'message', t: '你们俩互相打个招呼吧' },
+    { ic: 'wand', t: `${a1}，给 ${a2} 出个脑筋急转弯` },
+    { ic: 'activity', t: '/status', label: '查看中枢运行状态' },
   ];
   setHTML(
     $('#suggests'),
-    suggests
-      .map((x) => `<button class="suggest" data-send="${esc(x.t)}">${icon(x.ic)}<b>${esc(x.t)}</b><small>${esc(x.d)}</small></button>`)
-      .join(''),
+    suggests.map(x => `<button class="suggest" data-send="${esc(x.t)}">${icon(x.ic)}
+      <span>${esc(x.label || x.t)}</span>${icon('chevron')}</button>`).join(''),
   );
 
   setHTML(
@@ -854,7 +973,7 @@ function autosize() {
   el.input.style.height = `${Math.min(el.input.scrollHeight, 200)}px`;
 }
 function syncSend() {
-  el.send.disabled = !el.input.value.trim() && S.pendingImgs.length === 0;
+  el.send.disabled = S.readingImgs > 0 || (!el.input.value.trim() && S.pendingImgs.length === 0);
 }
 
 function renderAttachments() {
@@ -863,16 +982,29 @@ function renderAttachments() {
   bar.innerHTML = S.pendingImgs
     .map(
       (im, i) =>
-        `<div class="attach-item"><img src="${im.dataUrl}" alt="${esc(im.filename)}" /><button type="button" data-rm-img="${i}" title="移除">${icon('x')}</button></div>`,
+        `<div class="attach-item"><img src="${esc(im.dataUrl)}" alt="${esc(im.filename)}" /><button type="button" data-rm-img="${i}" title="移除">${icon('x')}</button></div>`,
     )
     .join('');
   syncSend();
 }
 
-function addImageFiles(fileList) {
+function readImage(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => resolve({ dataUrl: reader.result, filename: file.name || 'paste.png' });
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addImageFiles(fileList) {
+  const files = [];
   for (const f of Array.from(fileList || [])) {
-    if (!f || !String(f.type || '').startsWith('image/')) continue;
-    if (S.pendingImgs.length >= 4) {
+    if (!f || !/^image\/(png|jpeg|gif|webp)$/i.test(f.type)) {
+      toast('仅支持 PNG、JPG、GIF 和 WebP 图片', 'warn');
+      continue;
+    }
+    if (S.pendingImgs.length + S.readingImgs + files.length >= 4) {
       toast('单条消息最多附带 4 张图片', 'warn');
       break;
     }
@@ -880,13 +1012,18 @@ function addImageFiles(fileList) {
       toast(`${f.name || '图片'} 超过 10MB 限制`, 'warn');
       continue;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      S.pendingImgs.push({ dataUrl: String(reader.result || ''), filename: f.name || 'paste.png' });
-      renderAttachments();
-    };
-    reader.readAsDataURL(f);
+    files.push(f);
   }
+  if (!files.length) return;
+  S.readingImgs += files.length;
+  syncSend();
+  const results = await Promise.allSettled(files.map(readImage));
+  S.readingImgs -= files.length;
+  for (const result of results) {
+    if (result.status === 'fulfilled') S.pendingImgs.push(result.value);
+    else toast('图片读取失败，请重新选择', 'err');
+  }
+  renderAttachments();
 }
 
 function insertText(text) {
@@ -910,8 +1047,13 @@ function insertText(text) {
 
 async function send(textArg) {
   const fromInput = textArg == null;
+  if (fromInput && S.readingImgs > 0) return toast('正在读取图片，请稍候', 'info');
   const text = String(textArg ?? el.input.value).trim();
   const images = fromInput ? S.pendingImgs.slice() : [];
+  // Leave room for filenames and text within /api/simulate's 16 MiB JSON limit.
+  if (images.length && images.reduce((n, im) => n + im.dataUrl.length, 0) + new Blob([text]).size > 16 * 1024 * 1024 - 8192) {
+    return toast('图片和文字合计过大，请分多条发送', 'warn');
+  }
   if (!text && images.length === 0) return;
   if (fromInput) {
     S.justSentAt = performance.now();
@@ -1031,9 +1173,9 @@ async function patchRouting(patch, okText) {
   }
 }
 
-function setTheme(theme) {
+function setTheme(theme, remember = true) {
   document.documentElement.dataset.theme = theme;
-  localStorage.setItem('hub-theme', theme);
+  if (remember) preference('hub-theme', theme);
   $('#themeBtn').innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
 }
 
@@ -1055,7 +1197,7 @@ async function openSettings({ expandAdvanced = false } = {}) {
           <label class="cfg-field"><span>QQ 群号</span><input class="field" name="group_id" inputmode="numeric" value="${esc(cfg.qq.group_id)}" required /></label>
           <label class="cfg-field"><span>你的 QQ 大号</span><input class="field" name="owner_qq" inputmode="numeric" value="${esc(cfg.qq.owner_qq)}" required /></label>
           <label class="cfg-field"><span>你的群内称呼</span><input class="field" name="owner_name" value="${esc(cfg.qq.owner_name)}" required /></label>
-          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 NapCat 一致，可留空" /></label>
+          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 NapCat 一致，可留空" /></label>
           ${
             cfg.autostart?.supported
               ? `<label class="cfg-check full"><input type="checkbox" name="autostart"${cfg.autostart.enabled ? ' checked' : ''} /><span>Windows 开机自动静默启动中枢（后台托盘常驻）</span></label>`
@@ -1096,7 +1238,7 @@ async function openSettings({ expandAdvanced = false } = {}) {
             .join('')}
         </div>
       </details>`;
-    $('#cfgModal').hidden = false;
+    showDialog($('#cfgModal'));
   } catch (err) {
     toast(`读取配置失败：${err.message}`, 'err', 4500);
   }
@@ -1107,36 +1249,49 @@ function formatLogRow(e) {
   return `<div class="log-row ${esc(e.level)}"><time>${hm(e.ts, true)}</time><span class="log-lvl">${esc(e.level.toUpperCase())}</span><span class="log-scope">${esc(e.scope)}</span><span class="log-msg">${esc(e.message)}${det}</span></div>`;
 }
 
-function filteredLogs() {
+function matchesLog(e) {
+  if (S.logLevel && e.level !== S.logLevel) return false;
   const q = S.logQuery.trim().toLowerCase();
-  return S.logs.filter((e) => {
-    if (S.logLevel && e.level !== S.logLevel) return false;
-    if (!q) return true;
-    return `${e.scope} ${e.message} ${e.detail || ''}`.toLowerCase().includes(q);
-  });
+  return !q || `${e.scope} ${e.message} ${e.detail || ''}`.toLowerCase().includes(q);
 }
 
+const emptyLogs = '<div class="log-empty">暂无匹配的日志记录</div>';
 function renderLogs() {
-  const list = filteredLogs();
+  const list = S.logs.filter(matchesLog);
   const view = $('#logView');
-  view.innerHTML = list.length ? list.map(formatLogRow).join('') : '<div class="log-empty">暂无匹配的日志记录</div>';
+  view.innerHTML = list.length ? list.map(formatLogRow).join('') : emptyLogs;
   view.scrollTop = view.scrollHeight;
 }
 
+let logFrame = 0;
+const logBatch = [];
 function onLiveLog(entry) {
-  S.logs.push(entry);
-  if (S.logs.length > 600) S.logs.shift();
-  const modal = $('#logModal');
-  if (modal.hidden) {
+  if ($('#logModal').hidden) {
     if (entry.level === 'error') $('#openLogsBtn').classList.add('needs-setup');
-    return;
+    return; // Opening the log viewer fetches a fresh snapshot.
   }
+  logBatch.push(entry);
+  if (logBatch.length > LOG_LIMIT) logBatch.shift();
+  if (!logFrame) logFrame = requestAnimationFrame(flushLogs);
+}
+
+function flushLogs() {
+  logFrame = 0;
   const view = $('#logView');
   const stick = view.scrollHeight - view.scrollTop - view.clientHeight < 60;
-  if ((!S.logLevel || entry.level === S.logLevel) && (!S.logQuery || `${entry.scope} ${entry.message} ${entry.detail || ''}`.toLowerCase().includes(S.logQuery.trim().toLowerCase()))) {
+  const overflow = Math.max(0, S.logs.length + logBatch.length - LOG_LIMIT);
+  for (const entry of S.logs.splice(0, overflow)) {
+    if (matchesLog(entry)) view.firstElementChild?.remove();
+  }
+  const html = logBatch.filter(matchesLog).map(formatLogRow).join('');
+  S.logs.push(...logBatch);
+  logBatch.length = 0;
+  if (html) {
     view.querySelector('.log-empty')?.remove();
-    view.insertAdjacentHTML('beforeend', formatLogRow(entry));
+    view.insertAdjacentHTML('beforeend', html);
     if (stick) view.scrollTop = view.scrollHeight;
+  } else if (!view.firstElementChild) {
+    view.innerHTML = emptyLogs;
   }
 }
 
@@ -1149,7 +1304,7 @@ async function openLogs() {
     const data = await res.json();
     S.logs = data.logs || [];
     if (data.file) $('#logFileLabel').textContent = `日志文件：${data.file}`;
-    $('#logModal').hidden = false;
+    showDialog($('#logModal'));
     renderLogs();
   } catch (err) {
     toast(`读取日志失败：${err.message}`, 'err', 4000);
@@ -1157,11 +1312,17 @@ async function openLogs() {
 }
 
 function closeLogs() {
-  $('#logModal').hidden = true;
+  hideDialog($('#logModal'));
+  cancelAnimationFrame(logFrame);
+  logFrame = 0;
+  logBatch.length = 0;
+  S.logs = [];
+  $('#logView').replaceChildren();
 }
 
 function closeSettings() {
-  $('#cfgModal').hidden = true;
+  hideDialog($('#cfgModal'));
+  $('#cfgBody').replaceChildren();
 }
 
 async function submitSettings(e) {
@@ -1210,23 +1371,46 @@ async function submitSettings(e) {
 
 function setLogs(show) {
   S.showLogs = show;
-  localStorage.setItem('hub-logs', show ? '1' : '0');
+  preference('hub-logs', show ? '1' : '0');
   el.list.classList.toggle('hide-logs', !show);
   const b = $('#logToggle');
   b.innerHTML = icon(show ? 'eye' : 'eyeOff');
   b.classList.toggle('on', show);
-  b.title = show ? '隐藏系统日志' : '显示系统日志';
+  b.title = show ? '隐藏系统消息' : '显示系统消息';
+  b.setAttribute('aria-pressed', String(show));
+}
+
+let returnFocus = null;
+function showDialog(dialog) {
+  closeDrawers();
+  returnFocus = document.activeElement;
+  $('.app').inert = true;
+  dialog.hidden = false;
+  dialog.focus();
+}
+function hideDialog(dialog) {
+  if (dialog.hidden) return;
+  dialog.hidden = true;
+  $('.app').inert = false;
+  returnFocus?.focus({ preventScroll: true });
+  returnFocus = null;
 }
 
 function openDrawer(which) {
   closeDrawers();
-  $(which === 'left' ? '#railLeft' : '#railRight').classList.add('open');
+  const drawer = $(which === 'left' ? '#railLeft' : '#railRight');
+  drawer.classList.add('open');
   $('#scrim').classList.add('show');
+  for (const child of $('.app').children) child.inert = child !== drawer;
+  $('[data-close]', drawer).focus({ preventScroll: true });
 }
 function closeDrawers() {
-  $('#railLeft').classList.remove('open');
-  $('#railRight').classList.remove('open');
+  const drawer = $('.rail.open');
+  if (!drawer) return;
+  drawer.classList.remove('open');
   $('#scrim').classList.remove('show');
+  for (const child of $('.app').children) child.inert = false;
+  $(drawer.id === 'railLeft' ? '#openLeft' : '#openRight').focus({ preventScroll: true });
 }
 
 async function copyText(text, label = '已复制到剪贴板') {
@@ -1246,7 +1430,7 @@ async function copyText(text, label = '已复制到剪贴板') {
 /* ─────────────────────────── Wire up ─────────────────────────── */
 function bind() {
   fillIcons();
-  el.send.innerHTML = icon('send');
+  el.send.innerHTML = `<span>发送</span>${icon('send')}`;
   $('#imgBtn').innerHTML = icon('image');
   $('#openLeft').innerHTML = icon('menu');
   $('#openRight').innerHTML = icon('panel');
@@ -1261,11 +1445,35 @@ function bind() {
     b.innerHTML = icon('x');
     b.onclick = closeDrawers;
   });
-  setTheme(document.documentElement.dataset.theme || 'dark');
+  setTheme(document.documentElement.dataset.theme || 'light', false);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
+    if (!preference('hub-theme')) setTheme(e.matches ? 'dark' : 'light', false);
+  });
   setLogs(S.showLogs);
   updateJump();
 
+  $('#searchBtn').onclick = () => toggleSearch(el.search.hidden);
+  $('#searchClose').onclick = () => toggleSearch(false);
+  $('#searchPrev').onclick = () => showMatch(-1);
+  $('#searchNext').onclick = () => showMatch(1);
+  el.query.oninput = () => findMessages();
+  el.query.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      showMatch(e.shiftKey ? -1 : 1);
+    }
+  };
+
   // Composer
+  $('#commandsBtn').onclick = () => {
+    el.input.focus();
+    if (!el.input.value) insertText('/');
+    else {
+      S.pal = { mode: 'cmd', items: commands() };
+      S.palIdx = 0;
+      renderPalette();
+    }
+  };
   el.input.addEventListener('input', () => {
     if (performance.now() - S.justSentAt < 140 && /^\r?\n+$/.test(el.input.value)) {
       el.input.value = '';
@@ -1324,7 +1532,7 @@ function bind() {
     box.classList.remove('drag');
     addImageFiles(e.dataTransfer?.files);
   });
-  $('#lightbox').onclick = () => { $('#lightbox').hidden = true; };
+  $('#lightbox').onclick = () => { hideDialog($('#lightbox')); };
   el.palette.addEventListener('mousedown', (e) => {
     const item = e.target.closest('.pal-item');
     if (!item) return;
@@ -1343,7 +1551,7 @@ function bind() {
     }
     if (t.dataset.zoom) {
       $('#lightboxImg').src = t.dataset.zoom;
-      $('#lightbox').hidden = false;
+      showDialog($('#lightbox'));
       return;
     }
     if (t.dataset.retry) {
@@ -1351,7 +1559,7 @@ function bind() {
       t.disabled = true;
       post('/api/action', { action: 'trigger', agent: k })
         .then(() => toast(`正在重新触发 ${agentName(k)}…`, 'info'))
-        .catch((err) => toast(`重试失败：${err.message}`, 'err'));
+        .catch((err) => { t.disabled = false; toast(`重试失败：${err.message}`, 'err'); });
       return;
     }
     if (t.dataset.ping) {
@@ -1406,8 +1614,8 @@ function bind() {
       return;
     }
     if (t.dataset.insert != null) {
-      insertText(t.dataset.insert);
       closeDrawers();
+      insertText(t.dataset.insert);
     } else if (t.dataset.send != null) {
       send(t.dataset.send);
     } else if (t.dataset.copy != null) {
@@ -1427,7 +1635,6 @@ function bind() {
         .finally(() => setTimeout(() => (t.disabled = false), 600));
     } else if (t.closest('#firstSeg')) {
       const v = t.dataset.v;
-      $('#firstSeg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === t));
       patchRouting({ default_first_responder: v }, `未点名时：${v === 'alternate' ? '轮流先回' : `${agentName(v)} 优先`}`);
     }
   });
@@ -1505,7 +1712,7 @@ function bind() {
   };
   $('#logSearch').oninput = (e) => { S.logQuery = e.target.value; renderLogs(); };
   $('#logCopy').onclick = () => {
-    const txt = filteredLogs()
+    const txt = S.logs.filter(matchesLog)
       .map((e) => `[${fullTime(e.ts)}] [${e.level.toUpperCase()}] [${e.scope}] ${e.message}${e.detail ? ' | ' + e.detail : ''}`)
       .join('\n');
     copyText(txt || '(空)', '已复制当前日志');
@@ -1515,19 +1722,32 @@ function bind() {
   $('#openLeft').onclick = () => openDrawer('left');
   $('#openRight').onclick = () => openDrawer('right');
   $('#scrim').onclick = closeDrawers;
+  for (const query of ['(max-width: 1139px)', '(max-width: 839px)']) {
+    matchMedia(query).addEventListener('change', closeDrawers);
+  }
 
-  // Scroll / jump
+  // Follow the bottom through resizing, keyboard changes and late image loads.
+  // A reader looking through older messages keeps their place.
+  let pinned = true;
+  const keepPinned = () => {
+    if (pinned && !S.matches.length) scrollBottom(false);
+  };
+  new ResizeObserver(keepPinned).observe(el.feed);
+  el.list.addEventListener('load', keepPinned, true);
+
   el.feed.addEventListener(
     'scroll',
     () => {
-      if (S.unseen && nearBottom()) {
-        S.unseen = 0;
-        updateJump();
-      }
+      const away = !nearBottom();
+      pinned = !away;
+      if (pinned) S.unseen = 0;
+      if (away === el.jump.hidden) updateJump(away);
     },
     { passive: true },
   );
   el.jump.onclick = () => {
+    if (!el.search.hidden) toggleSearch(false);
+    pinned = true;
     S.unseen = 0;
     updateJump();
     scrollBottom(true);
@@ -1536,7 +1756,21 @@ function bind() {
   // Global keys
   document.addEventListener('keydown', (e) => {
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
-    if (e.key === 'Escape') { closeDrawers(); closeSettings(); closeLogs(); closeSetup(); $('#lightbox').hidden = true; }
+    if (e.isComposing || e.defaultPrevented) return;
+    if (e.key === 'Escape') {
+      if (!$('#lightbox').hidden) hideDialog($('#lightbox'));
+      else if (!$('#cfgModal').hidden) closeSettings();
+      else if (!$('#logModal').hidden) closeLogs();
+      else if (!$('#setupModal').hidden) closeSetup();
+      else if ($('.rail.open')) closeDrawers();
+      else if (!el.search.hidden) toggleSearch(false);
+      return;
+    }
+    if ($('.app').inert || $('.rail.open')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      toggleSearch(true);
+    }
     if (!typing && e.key === '/' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       el.input.focus();
