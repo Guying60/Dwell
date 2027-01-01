@@ -508,6 +508,7 @@ function renderState() {
   renderMembers();
   renderLinks();
   renderHeader();
+  renderApprovals();
   renderControls();
   const key = JSON.stringify(agentsOf().map(([k, a]) => [k, a.display_name]));
   if (identityKey !== key) {
@@ -516,6 +517,82 @@ function renderState() {
   }
   renderTyping();
   if (!$('#setupModal').hidden) renderSetupModal();
+}
+
+const APPROVAL_KIND_LABEL = {
+  tool_approval: '请求授权',
+  auth_required: '需要登录',
+  captcha_blocked: '人机验证',
+};
+
+function renderApprovals() {
+  const dock = $('#approvalDock');
+  if (!dock) return;
+  const list = Array.isArray(S.state?.approvals) ? S.state.approvals : [];
+  dock.hidden = list.length === 0;
+  if (list.length === 0) {
+    setHTML(dock, '');
+    return;
+  }
+
+  const cards = list
+    .map((item) => {
+      const kindText = APPROVAL_KIND_LABEL[item.kind] || '请求确认';
+      const kindCls = item.kind === 'tool_approval' ? 'warn' : 'err';
+      const desc =
+        item.description && item.description !== item.title
+          ? `<div class="ap-desc">${esc(item.description)}</div>`
+          : '';
+      const shot = item.screenshot?.url
+        ? `<img class="ap-shot" src="${esc(item.screenshot.url)}" alt="授权截图" data-zoom="${esc(item.screenshot.url)}" title="点击查看大图" />`
+        : '';
+      const opts = Array.isArray(item.options) ? item.options : [];
+      const actions = opts.length
+        ? opts
+            .map((opt, idx) => {
+              const cls =
+                opt.role === 'approve'
+                  ? 'primary'
+                  : opt.role === 'approve_always'
+                    ? 'ok-btn'
+                    : opt.role === 'deny'
+                      ? 'danger-ghost'
+                      : '';
+              return `<button type="button" class="btn sm ${cls}" data-approval-respond="${esc(item.shortId)}" data-approval-idx="${esc(opt.index ?? idx)}"${
+                item.responding ? ' disabled' : ''
+              }>${item.responding ? '处理中…' : esc(opt.label)}</button>`;
+            })
+            .join('')
+        : `${
+            item.url
+              ? `<a class="btn sm primary" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${icon('ext')}前往浏览器处理</a>`
+              : ''
+          }<button type="button" class="btn sm" data-approval-refresh="1">${icon('refresh')}重新检测</button>`;
+
+      return `
+        <div class="ap-card ${kindCls}" style="${toneStyle(item.agent)}">
+          <div class="ap-head">
+            ${avatar(item.agent, item.agentName)}
+            <div class="ap-meta">
+              <div class="ap-title-row">
+                <span class="ap-id">#${esc(item.shortId)}</span>
+                <strong>${esc(item.agentName)}</strong>
+                <span class="ap-kind">${esc(kindText)}</span>
+              </div>
+              <div class="ap-title">${esc(item.title)}</div>
+            </div>
+            <button type="button" class="icon-btn" data-approval-refresh="1" title="刷新授权状态">${icon('refresh')}</button>
+          </div>
+          ${desc || shot ? `<div class="ap-body">${desc}${shot}</div>` : ''}
+          <div class="ap-actions">
+            ${actions}
+            <span class="ap-qq-hint">QQ 可回复 <code>/ok${list.length > 1 ? ` ${item.shortId}` : ''}</code> 或 <code>/no${list.length > 1 ? ` ${item.shortId}` : ''}</code></span>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  setHTML(dock, `<div class="ap-inner">${cards}</div>`);
 }
 
 function renderSetupBanner() {
@@ -645,19 +722,19 @@ function llbotOptions(step) {
 }
 
 function geminiOptions(step) {
-  const open = `<a class="btn sm" href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Gemini</a>`;
+  const open = `<a class="btn sm" href="https://gemini.google.com/agent" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Gemini Agent</a>`;
   const copy = `<button class="btn sm${step.done ? '' : ' primary'}" data-setup-action="gemini_main_setup" data-ext-path="${esc(step.extPath || '')}">${icon('copy')}复制扩展路径</button>`;
   if (step.done) return { actions: copy + open + pingButton('gemini') };
 
   const extPage = /Edg\//i.test(navigator.userAgent) ? 'edge://extensions/' : 'chrome://extensions/';
   const browser = setupOption({
     glyph: 'browser', title: '主浏览器', preferred: true,
-    description: `在 <button class="inline-copy" data-copy-text="${extPage}" data-copy-label="已复制扩展页地址" title="复制扩展页地址">${extPage}${icon('copy')}</button> 开启开发者模式。<br>选择「加载解压缩的扩展」，粘贴路径。`,
+    description: `在 <button class="inline-copy" data-copy-text="${extPage}" data-copy-label="已复制扩展页地址" title="复制扩展页地址">${extPage}${icon('copy')}</button> 开启开发者模式。<br>选择「加载解压缩的扩展」，粘贴路径并保持 <b>/agent</b> 打开。`,
     actions: copy,
   });
   const separate = setupOption({
     glyph: 'panel', title: '独立窗口',
-    description: '在预装扩展的独立窗口登录 Google 账号。<br>保持 Gemini 页面打开，窗口可最小化。',
+    description: '在预装内置扩展的独立窗口登录 Google 账号。<br>保持 Gemini Agent 页面打开，窗口可最小化。',
     actions: `<button class="btn sm" data-setup-action="gemini_launch">${icon('play')}启动独立窗口</button>`,
   });
   return { actions: open, details: `<div class="setup-options">${browser}${separate}</div>` };
@@ -681,7 +758,7 @@ function setupStep(step) {
       const conflict = step.conflicts?.length > 0;
       const online = agentsOf().filter(([, a]) => a.health?.ok);
       const summary = !done && !busy && !conflict
-        ? online.length ? `${online[0][1].display_name} 已在线，可启动另一个桥接。` : '启动 Muse 和 Gemini 桥接，首次运行会自动安装。'
+        ? online.length ? `${online[0][1].display_name} 已在线，可启动另一个桥接。` : '启动 Muse 桥接（首次自动安装）与内置 Gemini Agent 桥接（开箱即用）。'
         : step.summary;
       const start = busy
         ? `<button class="btn sm spin" disabled>${icon('refresh')}正在启动…</button>`
@@ -705,9 +782,9 @@ function setupStep(step) {
     case 'gemini_ext': {
       const waiting = !done && step.extReady === false && S.state.bridge_procs?.gemini?.managed;
       return {
-        title: 'Gemini 网页连接', agent: 'gemini',
-        summary: done ? '已连接 Gemini，支持图片和固定对话。' : waiting ? '启动桥接后会自动编译浏览器扩展。'
-          : '任选一种方式连接，端口和令牌已预填。',
+        title: 'Gemini Agent 扩展', agent: 'gemini',
+        summary: done ? '内置 Gemini Agent 扩展已连通（支持 /agent、双向图片与远程授权）。' : waiting ? '正在检查内置扩展目录。'
+          : '零构建内置扩展已就绪，端口和令牌已预填，任选一种方式加载即可。',
         ...(!waiting && geminiOptions(step)),
       };
     }
@@ -1009,6 +1086,10 @@ function paintSlider() {
 /* ─────────────────────────── Composer ─────────────────────────── */
 function commands() {
   const base = [
+    { k: '/auth', d: '查看当前待处理授权请求', ic: 'shield' },
+    { k: '/ok', d: '同意待处理授权（多条时用 /ok <编号>）', short: '同意待处理授权', ic: 'check' },
+    { k: '/always', d: '始终允许该授权（若卡片提供该选项）', short: '始终允许授权', ic: 'shield' },
+    { k: '/no', d: '拒绝待处理授权（多条时用 /no <编号>）', short: '拒绝待处理授权', ic: 'x' },
     { k: '/status', d: '查看中枢运行状态', ic: 'activity' },
     { k: '/pause', d: '紧急暂停自动回复', ic: 'pause' },
     { k: '/resume', d: '恢复自动回复', ic: 'play' },
@@ -1646,8 +1727,28 @@ function bind() {
 
   // Delegated clicks
   document.addEventListener('click', (e) => {
-    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],#firstSeg button');
+    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],#firstSeg button');
     if (!t) return;
+    if (t.dataset.approvalRefresh) {
+      t.disabled = true;
+      post('/api/approvals/refresh', {})
+        .then((r) => toast(r.approvals?.length ? `检测到 ${r.approvals.length} 条待授权请求` : '当前没有待处理授权', 'info', 2000))
+        .catch((err) => toast(`刷新授权失败：${err.message}`, 'err'))
+        .finally(() => { t.disabled = false; });
+      return;
+    }
+    if (t.dataset.approvalRespond != null) {
+      const shortId = Number(t.dataset.approvalRespond);
+      const optionIndex = Number(t.dataset.approvalIdx);
+      t.disabled = true;
+      post('/api/approvals/respond', { shortId, optionIndex })
+        .then((r) => toast(`已执行授权：${r.clickedLabel || '完成'}`, 'ok', 2800))
+        .catch((err) => {
+          t.disabled = false;
+          toast(`授权操作失败：${err.message}`, 'err', 4200);
+        });
+      return;
+    }
     if (t.dataset.rmImg != null) {
       S.pendingImgs.splice(Number(t.dataset.rmImg), 1);
       renderAttachments();

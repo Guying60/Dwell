@@ -44,7 +44,7 @@ export class SetupService {
 
     this.paths = {
       museDir: path.join(rootDir, 'vendor', 'Muse-Chat-MCP'),
-      geminiExtDir: path.join(rootDir, 'vendor', 'gemini-web-bridge', 'dist'),
+      geminiExtDir: path.join(rootDir, 'src', 'gemini-agent-bridge', 'extension'),
       llbotDir: path.join(rootDir, 'llbot-configs'),
     };
     this.llbotDocker = new LlbotDockerHelper(this.paths.llbotDir);
@@ -69,6 +69,7 @@ export class SetupService {
     const museOk = Boolean(this.bridges.muse?.lastHealth?.ok);
     const geminiOk = Boolean(this.bridges.gemini?.lastHealth?.ok);
     const geminiExtConn = this.bridges.gemini?.lastHealth?.extensionConnected;
+    const geminiAuthState = this.bridges.gemini?.lastHealth?.authState || null;
     const museProc = bridgeProcs.muse;
     const geminiProc = bridgeProcs.gemini;
     const geminiPort = geminiProc?.port || 8765;
@@ -87,9 +88,10 @@ export class SetupService {
     const museCustom = museProc?.managed === false;
     const museLoginDone = museCustom ? museOk : museHasLogin && museOk;
     const geminiCustom = geminiProc?.managed === false;
+    const geminiLoggedInOk = geminiAuthState !== 'UNAUTHENTICATED' && geminiAuthState !== 'BLOCKED';
     const geminiExtDone = geminiCustom
       ? geminiOk
-      : geminiExtReady && geminiOk && geminiExtConn !== false;
+      : geminiExtReady && geminiOk && geminiExtConn === true && geminiLoggedInOk;
 
     const qqMuse = this.onebot.isConnected('muse');
     const qqGemini = this.onebot.isConnected('gemini');
@@ -112,11 +114,11 @@ export class SetupService {
         status: bridgesDone ? 'ok' : conflicts.length ? 'error' : booting || museOk || geminiOk ? 'warn' : 'pending',
         done: bridgesDone,
         summary: bridgesDone
-          ? 'Muse 与 Gemini 桥接均在线'
+          ? 'Muse 桥接与内置 Gemini Agent 桥接均在线'
           : conflicts.length
             ? `端口被其他程序占用：${conflicts.join('、')}，请停止占用程序或改端口`
             : booting
-              ? '正在后台自动安装、编译或启动桥接…'
+              ? '正在后台准备或启动本地桥接…'
               : `已在线 ${(museOk ? 1 : 0) + (geminiOk ? 1 : 0)}/2 个桥接`,
         conflicts,
       },
@@ -139,7 +141,7 @@ export class SetupService {
       },
       {
         id: 'gemini_ext',
-        title: 'Gemini 网页连接与登录',
+        title: 'Gemini Agent 扩展与登录',
         status: geminiExtDone ? 'ok' : geminiExtReady ? 'warn' : 'pending',
         done: geminiExtDone,
         extReady: geminiExtReady,
@@ -148,10 +150,14 @@ export class SetupService {
         token: geminiToken,
         extensionConnected: geminiExtConn,
         summary: geminiExtDone
-          ? 'Gemini 浏览器扩展已连通（支持双向图片与固定对话）'
-          : geminiExtReady
-            ? '端口和 Token 已自动预填进扩展，选「主浏览器」或「独立窗口」任一方式即可连通'
-            : '等待自动拉取并编译 gemini-web-bridge 扩展',
+          ? '内置 Gemini Agent 扩展已连通（支持 /agent 对话、双向图片与远程授权）'
+          : geminiExtConn === true && geminiAuthState === 'UNAUTHENTICATED'
+            ? '扩展已连通，请在浏览器打开 https://gemini.google.com/agent 并完成 Google 登录'
+            : geminiExtConn === true && geminiAuthState === 'BLOCKED'
+              ? '扩展已连通，但 Gemini 页面触发了人机验证，请在浏览器处理后重新检测'
+              : geminiExtReady
+                ? '内置零构建扩展已就绪，端口和 Token 已自动预填，选「主浏览器」或「独立窗口」加载即可连通'
+                : '内置 Gemini Agent 扩展目录缺失',
       },
       {
         id: 'llbot',
@@ -221,11 +227,11 @@ export class SetupService {
         try {
           const h = await this.bridges.gemini?.checkHealth();
           this.onStateChange();
-          if (h?.extensionConnected || polls >= 24) {
+          if ((h?.extensionConnected && h?.authState !== 'UNAUTHENTICATED') || polls >= 60) {
             clearInterval(this._geminiPollTimer);
             this._geminiPollTimer = null;
             if (h?.extensionConnected) {
-              this.onNotice('Gemini 主浏览器扩展已成功连通！', 'info');
+              this.onNotice('Gemini Agent 主浏览器扩展已成功连通！', 'info');
             }
           }
         } finally {
@@ -247,7 +253,7 @@ export class SetupService {
       const exe = findChromiumExe();
       if (!exe) throw new Error('未在本机找到 Edge 或 Chrome 浏览器');
 
-      const profileDir = path.join(path.dirname(this.paths.geminiExtDir), '.gemini-profile');
+      const profileDir = path.join(this.rootDir, 'data', 'gemini-profile');
       const child = spawn(
         exe,
         [
@@ -255,7 +261,7 @@ export class SetupService {
           `--load-extension=${this.paths.geminiExtDir}`,
           '--no-first-run',
           '--no-default-browser-check',
-          'https://gemini.google.com/app',
+          'https://gemini.google.com/agent',
         ],
         { detached: true, stdio: 'ignore' },
       );

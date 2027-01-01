@@ -34,19 +34,33 @@ export function detectMuseChannel() {
 }
 
 /**
- * Pre-configures the compiled gemini-web-bridge extension (`dist/background.js`) so it
- * auto-enables and connects directly to our local port & token without manual popup setup.
+ * Pre-configures the Gemini Agent browser extension so it auto-enables and connects
+ * directly to our local port & token without manual popup setup.
+ * Supports both our built-in extension (`config.js`) and legacy `dist/background.js`.
  */
-export function prepareGeminiExtension(distDir, port, token) {
-  const bgPath = path.join(distDir, 'background.js');
-  if (!fs.existsSync(bgPath)) return false;
-
+export function prepareGeminiExtension(extDir, port, token) {
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'gemini-bridge');
+
+  const cfgPath = path.join(extDir, 'config.js');
+  if (fs.existsSync(cfgPath)) {
+    const next = [
+      '// Auto-managed by qq-agent-hub BridgeManager / SetupService.',
+      `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok, preferMode: 'agent' }, null, 2)};`,
+      '',
+    ].join('\n');
+    const orig = fs.readFileSync(cfgPath, 'utf8');
+    if (next !== orig) fs.writeFileSync(cfgPath, next, 'utf8');
+    return true;
+  }
+
+  const bgPath = path.join(extDir, 'background.js');
+  if (!fs.existsSync(bgPath)) return false;
+
   const orig = fs.readFileSync(bgPath, 'utf8');
   const defaultRe = /var DEFAULT_LOCAL_BRIDGE_CONFIG = \{[\s\S]*?\};/;
   if (!defaultRe.test(orig)) {
-    logger.warn('bridge', '未在 Gemini 扩展中匹配到 DEFAULT_LOCAL_BRIDGE_CONFIG，跳过自动预配置', bgPath);
+    logger.warn('bridge', '未在 Gemini 扩展中匹配到配置文件，跳过自动预配置', extDir);
     return false;
   }
 
@@ -73,30 +87,31 @@ const DEFAULT_SPECS = {
     dirName: 'Muse-Chat-MCP',
     repo: 'https://github.com/duclm1x1/Muse-Chat-MCP.git',
     entry: 'muse-server.mjs',
+    runnerScript: (rootDir) => path.join(rootDir, 'src', 'muse-bridge-runner.mjs'),
     args: ['muse-server.mjs', '--serve-only'],
     defaultPort: 8787,
     allowAnyLocalPort: true,
-    buildEnv: (cfg, port) => ({
+    buildEnv: (cfg, port, entryDir) => ({
+      MUSE_DIR: entryDir,
       MUSE_SHIM_PORT: String(port),
       MUSE_CHANNEL: detectMuseChannel(),
       ...(cfg.muse_cdp ? { MUSE_CDP: String(cfg.muse_cdp).trim() } : {}),
     }),
   },
   gemini: {
-    label: 'Gemini 桥',
-    dirName: 'gemini-web-bridge',
-    repo: 'https://github.com/JefferyWanJian/gemini-web-bridge.git',
-    entry: 'bridge/daemon.mjs',
-    buildArtifact: 'dist/manifest.json',
-    buildArgs: ['run', 'build'],
-    args: ['bridge/daemon.mjs'],
+    label: 'Gemini Agent 桥',
+    builtin: true,
+    builtinDir: (rootDir) => path.join(rootDir, 'src', 'gemini-agent-bridge'),
+    entry: 'daemon.mjs',
+    args: ['daemon.mjs'],
     defaultPort: 8765,
     allowAnyLocalPort: true,
-    buildEnv: (cfg, port) => ({
+    buildEnv: (cfg, port, _entryDir, rootDir) => ({
       GEMINI_BRIDGE_PORT: String(port),
       GEMINI_BRIDGE_TOKEN: cfg.api_key || 'gemini-bridge',
+      GEMINI_BRIDGE_ATTACHMENTS_DIR: path.join(rootDir, 'data', 'gemini-attachments'),
     }),
-    prepare: (dir, cfg, port) => prepareGeminiExtension(path.join(dir, 'dist'), port, cfg.api_key || 'gemini-bridge'),
+    prepare: (dir, cfg, port) => prepareGeminiExtension(path.join(dir, 'extension'), port, cfg.api_key || 'gemini-bridge'),
   },
 };
 
@@ -202,13 +217,16 @@ export class BridgeManager extends EventEmitter {
       const localPort = parseLocalPort(cfg.openai_base_url);
       const managed = localPort != null && (spec.allowAnyLocalPort || localPort === spec.defaultPort);
       const port = localPort || spec.defaultPort;
+      const dir = spec.builtin && typeof spec.builtinDir === 'function'
+        ? spec.builtinDir(rootDir)
+        : path.join(this.vendorDir, spec.dirName);
       this._entries.set(key, {
         key,
         spec,
-        dir: path.join(this.vendorDir, spec.dirName),
+        dir,
         port,
         managed,
-        envSignature: this._computeEnvSignature(spec, cfg, port),
+        envSignature: this._computeEnvSignature(spec, cfg, port, dir),
         child: null,
         terminatingPid: null,
         state: managed ? 'stopped' : 'external',
@@ -219,8 +237,8 @@ export class BridgeManager extends EventEmitter {
     }
   }
 
-  _computeEnvSignature(spec, cfg, port) {
-    const env = spec.buildEnv ? spec.buildEnv(cfg || {}, port) : {};
+  _computeEnvSignature(spec, cfg, port, dir) {
+    const env = spec.buildEnv ? spec.buildEnv(cfg || {}, port, dir, this.rootDir) : {};
     return JSON.stringify([port, env]);
   }
 
@@ -253,6 +271,13 @@ export class BridgeManager extends EventEmitter {
   }
 
   async _installIfNeeded(e) {
+    if (e.spec.builtin) {
+      if (fs.existsSync(path.join(e.dir, e.spec.entry))) return true;
+      e.state = 'error';
+      e.detail = '内置桥接文件缺失';
+      this._notify(e, `${e.spec.label} 内置脚本缺失: ${path.join(e.dir, e.spec.entry)}`, 'error');
+      return false;
+    }
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     const hasRepo = fs.existsSync(path.join(e.dir, e.spec.entry));
     const hasBuild = Boolean(e.spec.buildArtifact);
@@ -334,13 +359,16 @@ export class BridgeManager extends EventEmitter {
     e.detail = '启动中…';
     const agentCfg = this.config.agents?.[e.key] || {};
     e.spec.prepare?.(e.dir, agentCfg, e.port);
-    const extraEnv = e.spec.buildEnv ? e.spec.buildEnv(agentCfg, e.port) : {};
+    const extraEnv = e.spec.buildEnv ? e.spec.buildEnv(agentCfg, e.port, e.dir, this.rootDir) : {};
     e.envSignature = JSON.stringify([e.port, extraEnv]);
 
-    logger.info('bridge', `启动 ${e.spec.label} (:${e.port})`, e.spec.args.join(' '));
+    const runnerPath = typeof e.spec.runnerScript === 'function' ? e.spec.runnerScript(this.rootDir) : null;
+    const spawnArgs = runnerPath && fs.existsSync(runnerPath) ? [runnerPath] : e.spec.args;
+
+    logger.info('bridge', `启动 ${e.spec.label} (:${e.port})`, spawnArgs.join(' '));
     this._notify(e, `正在启动 ${e.spec.label} (:${e.port})…`);
 
-    const child = spawn(process.execPath, e.spec.args, {
+    const child = spawn(process.execPath, spawnArgs, {
       cwd: e.dir,
       env: { ...process.env, ...extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -457,7 +485,7 @@ export class BridgeManager extends EventEmitter {
       const localPort = parseLocalPort(cfg.openai_base_url);
       const nextManaged = localPort != null && (e.spec.allowAnyLocalPort || localPort === e.spec.defaultPort);
       const nextPort = localPort || e.spec.defaultPort;
-      const nextSig = this._computeEnvSignature(e.spec, cfg, nextPort);
+      const nextSig = this._computeEnvSignature(e.spec, cfg, nextPort, e.dir);
       const needsRestart = nextSig !== e.envSignature;
 
       e.managed = nextManaged;

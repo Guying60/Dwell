@@ -1,0 +1,786 @@
+#!/usr/bin/env node
+/**
+ * Self-owned local bridge daemon for Google Gemini Agent (https://gemini.google.com/agent)
+ * with graceful fallback to classic /app chats. Zero third-party dependencies (Node 22+).
+ *
+ * Exposes:
+ *   GET  /health                     -> bridge & extension health
+ *   GET  /v1/models                  -> OpenAI model list
+ *   GET  /v1/bridge/status           -> extension connection & tab status
+ *   POST /v1/uploads                 -> binary upload -> upload_id
+ *   GET  /attachments/:id/:filename  -> Bearer-protected reply attachment download
+ *   POST /v1/chat/completions        -> OpenAI-compatible turn (text + images + approvals aware)
+ *   GET  /v1/agent/messages          -> read latest messages from the active Gemini Agent thread
+ *   GET  /v1/approvals               -> inspect active approval / auth cards on the page
+ *   POST /v1/approvals/respond       -> click an approval button in the page (non-blocking during turn)
+ *   GET  /v1/agent/dom-dump          -> live DOM diagnostic snapshot of the Gemini Agent page
+ *   WS   /ws                         -> loopback WebSocket channel for our MV3 extension
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { acceptWebSocketUpgrade } from '../ws-server.mjs';
+import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BRIDGE_VERSION = '1.0.0';
+const WS_SUBPROTOCOL = 'gemini-agent-bridge';
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const HEARTBEAT_TIMEOUT_MS = 45_000;
+const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
+
+function isLoopbackAddr(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function safeTokenEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function decodeHexToken(hex) {
+  if (!/^[a-f0-9]+$/i.test(hex) || hex.length % 2 !== 0) return '';
+  try {
+    return Buffer.from(hex, 'hex').toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function extractHttpToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (m?.[1]) return m[1].trim();
+  }
+  return '';
+}
+
+function extractWsSubprotocolAuth(req) {
+  const raw = String(req.headers['sec-websocket-protocol'] || '');
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  let hasBase = false;
+  let token = '';
+  for (const part of parts) {
+    if (part === WS_SUBPROTOCOL) hasBase = true;
+    else if (part.startsWith('auth.')) token = decodeHexToken(part.slice(5));
+  }
+  if (!token) token = extractHttpToken(req);
+  return { hasBase, token };
+}
+
+function readBufferBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.resume();
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks, total)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req) {
+  const buf = await readBufferBody(req, MAX_JSON_BODY_BYTES);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('Invalid JSON body'), { statusCode: 400 });
+  }
+}
+
+function sendJson(res, status, data) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function extractPromptAndInlineImages(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const systemParts = [];
+  let userText = '';
+  const inlineImages = [];
+
+  const textOf = (content) => {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      const texts = [];
+      for (const part of content) {
+        if (typeof part === 'string') texts.push(part);
+        else if (part?.type === 'text' && part.text) texts.push(String(part.text));
+      }
+      return texts.join('\n');
+    }
+    return '';
+  };
+
+  for (const m of messages) {
+    if (m?.role === 'system') {
+      const t = textOf(m.content).trim();
+      if (t) systemParts.push(t);
+    }
+  }
+
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m?.role !== 'user') continue;
+    userText = textOf(m.content).trim();
+    if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (part?.type === 'image_url' && part.image_url) {
+          const url = typeof part.image_url === 'string' ? part.image_url : part.image_url.url;
+          if (typeof url === 'string' && /^data:image\/[^;]+;base64,/i.test(url)) {
+            const match = /^data:(image\/[^;]+);base64,(.+)$/i.exec(url);
+            if (match) {
+              const ext = match[1].includes('jpeg') ? '.jpg' : match[1].includes('webp') ? '.webp' : match[1].includes('gif') ? '.gif' : '.png';
+              inlineImages.push({
+                filename: `image_${inlineImages.length + 1}${ext}`,
+                mimeType: match[1],
+                base64: match[2],
+              });
+            }
+          }
+        }
+      }
+    }
+    break;
+  }
+
+  const prompt = [...systemParts, userText].filter(Boolean).join('\n\n').trim();
+  return { prompt, inlineImages };
+}
+
+export function createGeminiAgentDaemon({
+  host = process.env.GEMINI_BRIDGE_HOST || '127.0.0.1',
+  port = Number(process.env.GEMINI_BRIDGE_PORT || 8765),
+  token = process.env.GEMINI_BRIDGE_TOKEN || 'gemini-bridge',
+  attachmentsDir = process.env.GEMINI_BRIDGE_ATTACHMENTS_DIR ||
+    path.join(os.tmpdir(), 'qq-agent-hub-gemini-attachments'),
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+  heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
+  logger = (...args) => console.error('[gemini-agent-bridge]', ...args),
+} = {}) {
+  const uploadStore = new BridgeUploadStore();
+  const attachmentStore = new BridgeAttachmentStore(attachmentsDir);
+  const startedAt = Date.now();
+
+  let extConn = null;
+  let extMeta = {
+    version: null,
+    tabUrl: null,
+    pageMode: 'unknown',
+    authState: 'UNKNOWN',
+    lastSeenAt: 0,
+    lastPongAt: 0,
+  };
+  let cachedApprovals = [];
+  let activeTurn = null; // { taskId, resolve, reject, timer, onDelta }
+  let turnQueue = Promise.resolve();
+  const pendingRpc = new Map(); // reqId -> { resolve, reject, timer }
+
+  function isExtensionHealthy() {
+    if (!extConn || extConn.readyState !== 'OPEN') return false;
+    if (!extMeta.lastSeenAt) return true;
+    return Date.now() - extMeta.lastSeenAt < heartbeatTimeoutMs;
+  }
+
+  function sendToExtension(msg) {
+    if (!extConn || extConn.readyState !== 'OPEN') {
+      throw Object.assign(new Error('Gemini Agent 浏览器扩展未连接'), { statusCode: 503, code: 'EXTENSION_DISCONNECTED' });
+    }
+    const ok = extConn.send(JSON.stringify(msg));
+    if (!ok) {
+      throw Object.assign(new Error('向 Gemini 扩展发送指令失败'), { statusCode: 503, code: 'EXTENSION_DISCONNECTED' });
+    }
+  }
+
+  function callExtensionRpc(action, payload = {}, timeoutMs = 15_000) {
+    const reqId = `rpc_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    return new Promise((resolve, reject) => {
+      try {
+        sendToExtension({ type: 'RPC_REQUEST', reqId, action, payload });
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      const timer = setTimeout(() => {
+        pendingRpc.delete(reqId);
+        reject(Object.assign(new Error(`扩展响应超时 (${action})`), { statusCode: 504, code: 'EXTENSION_TIMEOUT' }));
+      }, timeoutMs);
+      timer.unref?.();
+      pendingRpc.set(reqId, { resolve, reject, timer });
+    });
+  }
+
+  function normalizeApprovals(list = [], authState = extMeta.authState, tabUrl = extMeta.tabUrl) {
+    const out = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      if (!item || typeof item !== 'object') continue;
+      out.push({
+        id: String(item.id || `gem_${out.length + 1}`),
+        agent: 'gemini',
+        kind: item.kind || 'tool_approval',
+        title: String(item.title || 'Gemini Agent 请求确认操作').slice(0, 140),
+        description: String(item.description || '').slice(0, 800),
+        options: Array.isArray(item.options)
+          ? item.options.map((opt, idx) => ({
+              index: Number.isInteger(opt.index) ? opt.index : idx,
+              label: String(opt.label || `选项 ${idx + 1}`).slice(0, 80),
+              role: opt.role || 'other',
+            }))
+          : [],
+        url: item.url || tabUrl || 'https://gemini.google.com/agent',
+        screenshotDataUrl: typeof item.screenshotDataUrl === 'string' ? item.screenshotDataUrl : null,
+        detectedAt: Number(item.detectedAt) || Date.now(),
+      });
+    }
+
+    if (out.length === 0 && authState === 'UNAUTHENTICATED') {
+      out.push({
+        id: 'gemini_auth_required',
+        agent: 'gemini',
+        kind: 'auth_required',
+        title: 'Gemini 账号需要重新登录',
+        description: '检测到 Gemini 页面处于未登录状态，请在浏览器中完成 Google 登录后重试。',
+        options: [],
+        url: tabUrl || 'https://gemini.google.com/agent',
+        screenshotDataUrl: null,
+        detectedAt: Date.now(),
+      });
+    } else if (out.length === 0 && authState === 'BLOCKED') {
+      out.push({
+        id: 'gemini_captcha_blocked',
+        agent: 'gemini',
+        kind: 'captcha_blocked',
+        title: 'Gemini 页面触发人机验证 / 风控',
+        description: '检测到异常流量或人机验证提示，请切到浏览器窗口手动完成后再继续。',
+        options: [],
+        url: tabUrl || 'https://gemini.google.com/agent',
+        screenshotDataUrl: null,
+        detectedAt: Date.now(),
+      });
+    }
+    return out;
+  }
+
+  function handleExtensionMessage(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    extMeta.lastSeenAt = Date.now();
+
+    if (msg.type === 'HELLO') {
+      extMeta.version = msg.version || '1.0.0';
+      if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
+      if (msg.pageMode) extMeta.pageMode = msg.pageMode;
+      if (msg.authState) extMeta.authState = msg.authState;
+      if (Array.isArray(msg.approvals)) cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
+      logger(`extension connected v${extMeta.version} mode=${extMeta.pageMode} tab=${extMeta.tabUrl || 'none'}`);
+      return;
+    }
+
+    if (msg.type === 'PONG' || msg.type === 'STATUS') {
+      extMeta.lastPongAt = Date.now();
+      if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
+      if (msg.pageMode) extMeta.pageMode = msg.pageMode;
+      if (msg.authState) extMeta.authState = msg.authState;
+      if (Array.isArray(msg.approvals)) {
+        cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
+      }
+      return;
+    }
+
+    if (msg.type === 'APPROVALS_UPDATE') {
+      if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
+      if (msg.authState) extMeta.authState = msg.authState;
+      cachedApprovals = normalizeApprovals(msg.approvals || [], extMeta.authState, extMeta.tabUrl);
+      return;
+    }
+
+    if (msg.type === 'RPC_RESPONSE' && msg.reqId && pendingRpc.has(msg.reqId)) {
+      const pending = pendingRpc.get(msg.reqId);
+      pendingRpc.delete(msg.reqId);
+      clearTimeout(pending.timer);
+      if (msg.ok === false) {
+        pending.reject(Object.assign(new Error(msg.error || 'Extension RPC failed'), { statusCode: 502, code: msg.code }));
+      } else {
+        pending.resolve(msg.data ?? {});
+      }
+      return;
+    }
+
+    if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
+      const turn = activeTurn;
+      activeTurn = null;
+      clearTimeout(turn.timer);
+      if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
+      if (msg.pageMode) extMeta.pageMode = msg.pageMode;
+      if (Array.isArray(msg.approvals)) cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
+      turn.resolve(msg);
+      return;
+    }
+
+    if (msg.type === 'TASK_ERROR' && activeTurn && msg.taskId === activeTurn.taskId) {
+      const turn = activeTurn;
+      activeTurn = null;
+      clearTimeout(turn.timer);
+      if (msg.code === 'AUTH_REQUIRED') extMeta.authState = 'UNAUTHENTICATED';
+      if (msg.code === 'GEMINI_BLOCKED') extMeta.authState = 'BLOCKED';
+      turn.reject(
+        Object.assign(new Error(msg.error || 'Gemini Agent 执行失败'), {
+          statusCode: msg.code === 'TIMEOUT' ? 504 : msg.code === 'AUTH_REQUIRED' ? 503 : 502,
+          code: msg.code || 'TASK_ERROR',
+        }),
+      );
+    }
+  }
+
+  function detachExtension(reason = 'disconnected', { preserveActiveTurn = false } = {}) {
+    const prev = extConn;
+    extConn = null;
+    if (prev && prev.readyState !== 'CLOSED') {
+      try { prev.close(1001, reason); } catch {}
+    }
+    for (const [reqId, pending] of pendingRpc) {
+      clearTimeout(pending.timer);
+      pendingRpc.delete(reqId);
+      pending.reject(Object.assign(new Error(`Gemini 扩展连接断开 (${reason})`), { statusCode: 503 }));
+    }
+    if (activeTurn && !preserveActiveTurn) {
+      const turn = activeTurn;
+      activeTurn = null;
+      clearTimeout(turn.timer);
+      turn.reject(Object.assign(new Error(`执行期间扩展断开 (${reason})`), { statusCode: 503 }));
+    }
+  }
+
+  function runTurnSerial(prompt, files, timeoutMs) {
+    const task = turnQueue.then(() => executeTurn(prompt, files, timeoutMs));
+    turnQueue = task.catch(() => {});
+    return task;
+  }
+
+  function executeTurn(prompt, files, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const taskId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      try {
+        sendToExtension({
+          type: 'RUN_TURN',
+          taskId,
+          prompt,
+          files,
+          timeoutMs,
+        });
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        if (activeTurn?.taskId === taskId) {
+          activeTurn = null;
+          try {
+            sendToExtension({ type: 'CANCEL_TASK', taskId });
+          } catch {}
+          reject(Object.assign(new Error(`Gemini Agent 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { statusCode: 504, code: 'TIMEOUT' }));
+        }
+      }, timeoutMs + 5000);
+      timer.unref?.();
+
+      activeTurn = { taskId, resolve, reject, timer };
+    });
+  }
+
+  function persistReplyAttachments(rawAttachments = []) {
+    const saved = [];
+    for (const att of Array.isArray(rawAttachments) ? rawAttachments.slice(0, 6) : []) {
+      if (!att?.base64) continue;
+      try {
+        const meta = attachmentStore.saveBase64(att);
+        saved.push({
+          id: meta.id,
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          size: meta.size,
+          kind: meta.kind,
+          stored: true,
+          path: meta.path,
+          downloadPath: meta.downloadPath,
+        });
+      } catch (err) {
+        logger('skip reply attachment:', err.message);
+      }
+    }
+    return saved;
+  }
+
+  const hbTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          if (!extConn || extConn.readyState !== 'OPEN') return;
+          if (extMeta.lastSeenAt && Date.now() - extMeta.lastSeenAt > heartbeatTimeoutMs) {
+            logger('extension heartbeat stale, closing socket');
+            detachExtension('heartbeat_timeout');
+            return;
+          }
+          try {
+            extConn.ping();
+            extConn.send(JSON.stringify({ type: 'PING', ts: Date.now() }));
+          } catch {}
+        }, heartbeatIntervalMs)
+      : null;
+  hbTimer?.unref?.();
+
+  function requireAuth(req, res) {
+    if (!token) return true;
+    const provided = extractHttpToken(req);
+    if (safeTokenEqual(provided, token)) return true;
+    sendJson(res, 401, { error: { message: 'Unauthorized', type: 'authentication_error' } });
+    return false;
+  }
+
+  const server = http.createServer(async (req, res) => {
+    if (!isLoopbackAddr(req.socket.remoteAddress)) {
+      sendJson(res, 403, { error: { message: 'Loopback access only' } });
+      return;
+    }
+
+    let url;
+    try {
+      url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    } catch {
+      sendJson(res, 400, { error: { message: 'Malformed URL' } });
+      return;
+    }
+
+    const { method } = req;
+    const { pathname } = url;
+
+    try {
+      if (method === 'GET' && (pathname === '/health' || pathname === '/')) {
+        const connected = isExtensionHealthy();
+        sendJson(res, 200, {
+          ok: true,
+          bridge: 'gemini-agent-bridge',
+          serverVersion: BRIDGE_VERSION,
+          extensionConnected: connected,
+          extensionHealthy: connected,
+          activeTabUrl: extMeta.tabUrl,
+          pageMode: extMeta.pageMode,
+          authState: extMeta.authState,
+          pendingApprovals: cachedApprovals.length,
+          activeTaskId: activeTurn?.taskId || null,
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        });
+        return;
+      }
+
+      if (!requireAuth(req, res)) return;
+
+      if (method === 'GET' && pathname === '/v1/models') {
+        sendJson(res, 200, {
+          object: 'list',
+          data: [
+            { id: 'gemini-agent', object: 'model', created: 0, owned_by: 'google-gemini-agent' },
+            { id: 'gemini-web', object: 'model', created: 0, owned_by: 'google-gemini-agent' },
+          ],
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/bridge/status') {
+        const connected = isExtensionHealthy();
+        sendJson(res, 200, {
+          ok: true,
+          bridge: 'gemini-agent-bridge',
+          extensionConnected: connected,
+          extension: {
+            connected,
+            version: extMeta.version,
+            tabUrl: extMeta.tabUrl,
+            pageMode: extMeta.pageMode,
+            authState: extMeta.authState,
+          },
+          pendingApprovals: cachedApprovals.length,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/uploads') {
+        const buf = await readBufferBody(req, MAX_UPLOAD_BODY_BYTES);
+        let filename = 'upload.bin';
+        try {
+          filename = decodeURIComponent(String(req.headers['x-filename'] || 'upload.bin'));
+        } catch {
+          filename = 'upload.bin';
+        }
+        const mimeType = String(req.headers['x-mime-type'] || req.headers['content-type'] || 'application/octet-stream');
+        const saved = uploadStore.save(buf, filename, mimeType);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/attachments/')) {
+        const parts = pathname.slice('/attachments/'.length).split('/');
+        const id = parts[0] || '';
+        let filename = '';
+        try {
+          filename = parts[1] ? decodeURIComponent(parts[1]) : '';
+        } catch {
+          sendJson(res, 400, { error: { message: 'Invalid filename encoding' } });
+          return;
+        }
+        const meta = attachmentStore.resolve(id, filename);
+        if (!meta) {
+          sendJson(res, 404, { error: { message: 'Attachment not found' } });
+          return;
+        }
+        const buf = await fs.promises.readFile(meta.path);
+        res.writeHead(200, {
+          'Content-Type': meta.mimeType,
+          'Content-Length': buf.length,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=3600',
+        });
+        res.end(buf);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/chat/completions') {
+        const body = await readJsonBody(req);
+        const { prompt, inlineImages } = extractPromptAndInlineImages(body);
+        const uploadedFiles = uploadStore.resolveMany(body.file_ids);
+        const files = [...uploadedFiles, ...inlineImages].slice(0, 4);
+        if (!prompt && files.length === 0) {
+          sendJson(res, 400, { error: { message: 'Prompt or image is required' } });
+          return;
+        }
+
+        const timeoutMs = Math.max(15_000, Math.min(600_000, Number(body.timeout_ms || 240_000)));
+        const result = await runTurnSerial(prompt, files, timeoutMs);
+        const attachments = persistReplyAttachments(result.attachments);
+        const replyText = String(result.text || '').trim();
+        const model = String(body.model || 'gemini-agent');
+
+        sendJson(res, 200, {
+          id: `chatcmpl-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: replyText,
+                ...(attachments.length ? { attachments } : {}),
+              },
+              finish_reason: 'stop',
+            },
+          ],
+          ...(attachments.length ? { attachments } : {}),
+          ...(result.needsApproval ? { needs_approval: true } : {}),
+          ...(result.tabUrl ? { tab_url: result.tabUrl } : {}),
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/agent/messages') {
+        if (!isExtensionHealthy()) {
+          sendJson(res, 200, { ok: false, messages: [], detail: 'extension_disconnected' });
+          return;
+        }
+        const max = Math.max(1, Math.min(50, Number(url.searchParams.get('max') || 10)));
+        const data = await callExtensionRpc('GET_MESSAGES', { max }, 10_000);
+        sendJson(res, 200, { ok: true, ...data });
+        return;
+      }
+
+      if (method === 'GET' && (pathname === '/v1/approvals' || pathname === '/v1/agent/approvals')) {
+        if (!isExtensionHealthy()) {
+          sendJson(res, 200, { ok: true, extensionConnected: false, approvals: [] });
+          return;
+        }
+        try {
+          const data = await callExtensionRpc('GET_APPROVALS', {}, 6_000);
+          if (data.tabUrl) extMeta.tabUrl = data.tabUrl;
+          if (data.pageMode) extMeta.pageMode = data.pageMode;
+          if (data.authState) extMeta.authState = data.authState;
+          cachedApprovals = normalizeApprovals(data.approvals || [], extMeta.authState, extMeta.tabUrl);
+        } catch {
+          // Fall back to latest pushed approvals if page is briefly busy
+        }
+        sendJson(res, 200, {
+          ok: true,
+          extensionConnected: true,
+          pageMode: extMeta.pageMode,
+          tabUrl: extMeta.tabUrl,
+          approvals: cachedApprovals,
+        });
+        return;
+      }
+
+      if (method === 'POST' && (pathname === '/v1/approvals/respond' || pathname === '/v1/agent/approvals/respond')) {
+        const body = await readJsonBody(req);
+        const data = await callExtensionRpc(
+          'RESPOND_APPROVAL',
+          {
+            id: body.id || null,
+            optionIndex: body.optionIndex ?? null,
+            decision: body.decision || null,
+            waitFollowUp: !activeTurn && body.waitFollowUp !== false,
+          },
+          30_000,
+        );
+        if (Array.isArray(data.approvals)) {
+          cachedApprovals = normalizeApprovals(data.approvals, extMeta.authState, extMeta.tabUrl);
+        } else if (body.id) {
+          cachedApprovals = cachedApprovals.filter((a) => a.id !== body.id);
+        }
+        const attachments = persistReplyAttachments(data.attachments);
+        sendJson(res, 200, {
+          ok: true,
+          clickedLabel: data.clickedLabel || null,
+          followUpReply: data.followUpReply || '',
+          attachments,
+          approvals: cachedApprovals,
+        });
+        return;
+      }
+
+      if (method === 'GET' && (pathname === '/v1/agent/dom-dump' || pathname === '/v1/approvals/dom-dump')) {
+        const data = await callExtensionRpc('DUMP_DOM', {}, 10_000);
+        sendJson(res, 200, { ok: true, ...data });
+        return;
+      }
+
+      sendJson(res, 404, { error: { message: `Unknown route: ${method} ${pathname}` } });
+    } catch (err) {
+      const status = Number(err?.statusCode) || 500;
+      sendJson(res, status, {
+        error: {
+          message: err?.message || String(err),
+          code: err?.code || null,
+        },
+      });
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    if (!isLoopbackAddr(req.socket.remoteAddress)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (url.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const { hasBase, token: provided } = extractWsSubprotocolAuth(req);
+    if (!hasBase && req.headers['sec-websocket-protocol']) {
+      logger('rejected incompatible websocket subprotocol (expected gemini-agent-bridge)');
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (token && !safeTokenEqual(provided, token)) {
+      logger('rejected unauthorized extension websocket');
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const conn = acceptWebSocketUpgrade(req, socket, head, { protocol: hasBase ? WS_SUBPROTOCOL : '' });
+    if (!conn) return;
+
+    if (extConn && extConn !== conn) {
+      // Keep any in-flight turn alive across transient MV3 service-worker reconnects
+      detachExtension('replaced_by_new_connection', { preserveActiveTurn: true });
+    }
+    extConn = conn;
+    extMeta.lastSeenAt = Date.now();
+    extMeta.lastPongAt = Date.now();
+
+    conn.on('pong', () => {
+      extMeta.lastSeenAt = Date.now();
+      extMeta.lastPongAt = Date.now();
+    });
+    conn.on('message', (raw) => {
+      if (typeof raw === 'string') handleExtensionMessage(raw);
+    });
+    conn.on('error', () => {
+      if (extConn === conn) detachExtension('socket_error', { preserveActiveTurn: true });
+    });
+    conn.on('close', () => {
+      if (extConn === conn) detachExtension('socket_closed', { preserveActiveTurn: true });
+    });
+  });
+
+  function close() {
+    if (hbTimer) clearInterval(hbTimer);
+    detachExtension('daemon_shutdown');
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  return {
+    server,
+    listen: () =>
+      new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          const addr = server.address();
+          logger(`listening on http://${host}:${addr.port}/v1 (ws://${host}:${addr.port}/ws)`);
+          resolve(addr);
+        });
+      }),
+    close,
+  };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const daemon = createGeminiAgentDaemon();
+  daemon.listen().catch((err) => {
+    console.error('[gemini-agent-bridge] fatal:', err?.message || err);
+    process.exit(1);
+  });
+  const stop = () => daemon.close().finally(() => process.exit(0));
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+}

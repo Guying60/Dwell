@@ -235,6 +235,7 @@ export class OpenAIBridgeClient {
       const data = await res.json();
       const content = extractReplyText(data);
       const replyImages = await this._extractReplyImages(data, content, baseUrl);
+      const needsApproval = Boolean(data?.needs_approval || data?.needsApproval);
       const probe = this._healthProbe();
       this._lastHealth = {
         ...this._lastHealth,
@@ -246,9 +247,9 @@ export class OpenAIBridgeClient {
       };
       logger.info(
         'bridge',
-        `[${this.agentKey}] 回复完成 (${Date.now() - t0}ms, ${content.length} 字${replyImages.length ? `, ${replyImages.length} 图` : ''})`,
+        `[${this.agentKey}] 回复完成 (${Date.now() - t0}ms, ${content.length} 字${replyImages.length ? `, ${replyImages.length} 图` : ''}${needsApproval ? ', 等待授权' : ''})`,
       );
-      return { text: content, images: replyImages };
+      return { text: content, images: replyImages, needsApproval };
     } catch (err) {
       const msg = err?.name === 'AbortError' ? `请求超时 (${Math.round(timeoutMs / 1000)}s)` : err?.message || String(err);
       this._lastHealth = { ...this._lastHealth, ok: false, checkedAt: Date.now(), detail: msg };
@@ -301,15 +302,27 @@ export class OpenAIBridgeClient {
       let museLoggedIn = null;
 
       const probe = this._healthProbe();
+      let pageMode = null;
+      let authState = null;
       if (probe === 'gemini_bridge') {
         try {
           const stRes = await fetch(`${baseUrl}/bridge/status`, { headers, signal: controller.signal });
           if (stRes.ok) {
             const st = await stRes.json().catch(() => null);
             const conn = st?.extension?.connected ?? st?.extensionConnected ?? st?.connected;
+            pageMode = st?.extension?.pageMode || st?.pageMode || null;
+            authState = st?.extension?.authState || st?.authState || null;
             if (typeof conn === 'boolean') {
               extensionConnected = conn;
-              detail = conn ? '在线 · Chrome/Edge 扩展已连' : '服务在线 · 等待浏览器扩展连入';
+              detail = !conn
+                ? '服务在线 · 等待浏览器扩展连入'
+                : authState === 'UNAUTHENTICATED'
+                  ? '扩展已连 · 请在浏览器登录 Google'
+                  : authState === 'BLOCKED'
+                    ? '扩展已连 · 页面触发人机验证'
+                    : pageMode === 'agent'
+                      ? '在线 · Gemini Agent 扩展已连'
+                      : '在线 · 浏览器扩展已连';
             }
           }
         } catch {}
@@ -327,7 +340,7 @@ export class OpenAIBridgeClient {
         } catch {}
       }
 
-      this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn };
+      this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn, pageMode, authState };
     } catch (err) {
       this._lastHealth = {
         ok: false,
@@ -338,6 +351,62 @@ export class OpenAIBridgeClient {
       clearTimeout(timer);
     }
     return this._lastHealth;
+  }
+
+  async fetchApprovals() {
+    const baseUrl = this._baseUrl();
+    if (!baseUrl) return { ok: false, approvals: [] };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`${baseUrl}/approvals`, {
+        headers: this._authHeaders(),
+        signal: controller.signal,
+      });
+      if (!res.ok) return { ok: false, approvals: [] };
+      const data = await res.json().catch(() => null);
+      return {
+        ok: true,
+        approvals: Array.isArray(data?.approvals) ? data.approvals : [],
+      };
+    } catch {
+      return { ok: false, approvals: [] };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async respondApproval({ id, decision = null, optionIndex = null, waitFollowUp = true } = {}) {
+    const baseUrl = this._baseUrl();
+    if (!baseUrl) throw new Error(`[${this.agentKey}] 未配置 openai_base_url`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
+    try {
+      const res = await fetch(`${baseUrl}/approvals/respond`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...this._authHeaders(),
+        },
+        body: JSON.stringify({ id, decision, optionIndex, waitFollowUp }),
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.ok === false) {
+        const msg = data?.error?.message || data?.error || `HTTP ${res.status}`;
+        throw new Error(msg);
+      }
+      const images = await this._extractReplyImages(data, data?.followUpReply || '', baseUrl);
+      return {
+        ok: true,
+        clickedLabel: data?.clickedLabel || null,
+        followUpReply: String(data?.followUpReply || '').trim(),
+        images,
+        approvals: Array.isArray(data?.approvals) ? data.approvals : [],
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async fetchLatestAssistantMessage() {

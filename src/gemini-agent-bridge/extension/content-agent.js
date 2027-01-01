@@ -1,0 +1,1044 @@
+/* eslint-disable no-console */
+/**
+ * Self-owned content script for Google Gemini Agent (https://gemini.google.com/agent)
+ * with graceful fallback for classic /app chats.
+ *
+ * Strictly Trusted-Types / CSP compliant: zero innerHTML / outerHTML / eval.
+ */
+(() => {
+  if (globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__) return;
+  globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__ = true;
+
+  const BLOCKED_RE = /(?:captcha|recaptcha|unusual traffic|verify you are human|人机验证|异常流量)/i;
+  const APPROVE_ALWAYS_RE = /(?:always\s*allow|allow\s*always|remember|trust\s*always|始终允许|总是允许|永久允许|以后都允许)/i;
+  const APPROVE_RE = /^(?:allow|approve|confirm|continue|accept|grant|permit|proceed|run|yes|ok|authorize|允许|同意|确认|授权|继续|执行|批准|接受|好的|通过)(?:\b|\s|[（(]|$)/i;
+  const DENY_RE = /^(?:deny|reject|cancel|decline|block|stop|no|dismiss|refuse|don't\s*allow|拒绝|取消|不允许|不同意|拦截|终止|放弃)(?:\b|\s|[（(]|$)/i;
+  const IGNORE_BUTTON_RE = /^(?:reply to message|more options|thumbs up|thumbs down|good response|bad response|copy|share|edit|close sidebar|search chats|filter|toggle|open input menu|microphone|voice|use microphone|ask gemini|new chat|agent|library|images|scheduled|students|settings|help|send|send message|stop|stop response|发送|停止回答|答得好|答得不好|复制|分享)$/i;
+
+  const APPROVAL_CONTEXT_RE = /(?:permission|approve|approval|authorize|authorization|confirm|confirmation|allow\s+(?:gemini|access|this|the)|would you like|do you want|take over|action requires|wants to|请求授权|需要授权|是否允许|请确认|确认操作|确认执行|授权访问|接管)/i;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let activeAbortController = null;
+  let activeTaskId = null;
+  const approvalDomRegistry = new Map(); // approvalId -> { container, buttons: [{ index, label, role, el }] }
+  let lastApprovalSignature = '';
+
+  function getPageMode() {
+    const p = location.pathname || '';
+    if (/^\/(?:u\/\d+\/)?agent(?:\/|$)/i.test(p)) return 'agent';
+    if (/^\/(?:u\/\d+\/)?app(?:\/|$)/i.test(p)) return 'app';
+    return 'other';
+  }
+
+  function isVisible(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isEnabledButton(el) {
+    if (!el || !isVisible(el)) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    return true;
+  }
+
+  function cleanButtonLabel(el) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    return text || aria;
+  }
+
+  function stableHash(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i += 1) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  }
+
+  function findComposerInput() {
+    const selectors = [
+      'div[data-test-id="prompt-input"][data-lexical-editor="true"]',
+      '[data-test-id="prompt-input"][contenteditable="true"]',
+      'textarea[aria-label*="Ask Gemini" i]',
+      '[contenteditable="true"][aria-label*="Ask Gemini" i]',
+      '[role="textbox"][aria-label*="Ask Gemini" i]',
+      'textarea[placeholder*="Ask Gemini" i]',
+      'rich-textarea div.ql-editor[contenteditable="true"]',
+      'div[role="textbox"][aria-label*="Gemini" i]',
+      'main textarea',
+      'main [contenteditable="true"][role="textbox"]',
+      'main [contenteditable="true"]',
+      'textarea',
+    ];
+    for (const sel of selectors) {
+      const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+      if (matches.length > 0) return matches[matches.length - 1];
+    }
+    return null;
+  }
+
+  function findComposerContainer(input) {
+    if (!input) return null;
+    let cur = input.parentElement;
+    for (let depth = 0; depth < 7 && cur && cur !== document.body; depth += 1) {
+      const btns = cur.querySelectorAll('button');
+      if (btns.length >= 1 && cur.getBoundingClientRect().height < 260) {
+        if (
+          cur.tagName === 'FORM' ||
+          cur.querySelector('button[aria-label*="Open input menu" i], button[aria-label*="Send" i], button[aria-label*="发送"], button[aria-label*="Microphone" i], button[aria-label*="Voice" i]')
+        ) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return input.closest('form') || input.parentElement;
+  }
+
+  function detectAuthState() {
+    if (/accounts\.google\.com/i.test(location.href)) return 'UNAUTHENTICATED';
+    const bodyText = (document.body?.innerText || '').slice(0, 3000);
+    if (BLOCKED_RE.test(bodyText)) return 'BLOCKED';
+    if (findComposerInput()) return 'READY';
+    const signIn = document.querySelector('a[href*="accounts.google.com"], button[aria-label*="Sign in" i], button[aria-label*="登录"]');
+    if (signIn && isVisible(signIn)) return 'UNAUTHENTICATED';
+    return 'LOADING';
+  }
+
+  function readInputValue(input) {
+    if (!input) return '';
+    if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+      return String(input.value || '');
+    }
+    return String(input.innerText || input.textContent || '');
+  }
+
+  function setInputValue(input, text) {
+    input.focus();
+    if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(input, text);
+      else input.value = text;
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+
+    // contenteditable / Lexical / Quill
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(input);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.execCommand('delete', false);
+      const inserted = document.execCommand('insertText', false, text);
+      if (inserted && readInputValue(input).trim()) {
+        return;
+      }
+      input.textContent = text;
+    } catch {
+      input.textContent = text;
+    }
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  }
+
+  function reliableClick(el) {
+    if (!el) return false;
+    el.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent('mousedown', opts));
+      el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent('mouseup', opts));
+      el.click();
+      return true;
+    } catch {
+      try { el.click(); return true; } catch { return false; }
+    }
+  }
+
+  function findSendButton(composerRoot) {
+    const scope = composerRoot || document;
+    const directSelectors = [
+      'button[aria-label*="Send message" i]',
+      'button[aria-label="Send" i]',
+      'button[aria-label*="发送"]',
+      'button.send-button',
+      'button[type="submit"]',
+    ];
+    for (const sel of directSelectors) {
+      const btn = Array.from(scope.querySelectorAll(sel)).find(isEnabledButton);
+      if (btn) return btn;
+    }
+    if (composerRoot) {
+      const candidates = Array.from(composerRoot.querySelectorAll('button')).filter((b) => {
+        if (!isEnabledButton(b)) return false;
+        const lbl = cleanButtonLabel(b);
+        if (/open input menu|attach|upload|add file|microphone|voice|dictat|stop|停止|语音|麦克风/i.test(lbl)) {
+          return false;
+        }
+        return true;
+      });
+      if (candidates.length > 0) return candidates[candidates.length - 1];
+    }
+    return null;
+  }
+
+  function findStopButton() {
+    const selectors = [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="停止"]',
+      'button.stop-button',
+      '[data-testid*="stop" i]',
+    ];
+    for (const sel of selectors) {
+      const btn = Array.from(document.querySelectorAll(sel)).find(isVisible);
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  function isAgentGenerating() {
+    if (findStopButton()) return true;
+    // Also detect active spinner/progress indicator inside main conversation area
+    const main = document.querySelector('main') || document.body;
+    const progress = Array.from(
+      main.querySelectorAll('[role="progressbar"], mat-progress-spinner, [aria-busy="true"]'),
+    ).find(isVisible);
+    return Boolean(progress);
+  }
+
+  function base64ToFile(item) {
+    const bin = atob(String(item.base64 || ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], item.filename || 'image.png', { type: item.mimeType || 'image/png' });
+  }
+
+  async function attachFilesToComposer(input, composerRoot, files) {
+    if (!Array.isArray(files) || files.length === 0) return;
+    const dt = new DataTransfer();
+    for (const f of files) {
+      if (f?.base64) dt.items.add(base64ToFile(f));
+    }
+    if (dt.files.length === 0) return;
+
+    const wantsImage = files.every((f) => String(f?.mimeType || '').startsWith('image/'));
+    const allInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    const pickFileInput = () => {
+      if (composerRoot) {
+        const local = composerRoot.querySelector('input[type="file"]');
+        if (local) return local;
+      }
+      if (wantsImage) {
+        const imgInput = allInputs.find((i) => /image|\*/i.test(i.getAttribute('accept') || ''));
+        if (imgInput) return imgInput;
+      }
+      const anyInput = allInputs.find((i) => !i.getAttribute('accept') || i.getAttribute('accept') === '*/*');
+      return anyInput || allInputs[0] || null;
+    };
+
+    const fileInput = pickFileInput();
+    if (fileInput) {
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(900);
+      return;
+    }
+
+    // Fallback: synthetic paste event on the Lexical/React editor
+    input.focus();
+    const pasteEvent = new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    input.dispatchEvent(pasteEvent);
+    await sleep(900);
+  }
+
+  /**
+   * Extracts clean markdown-ish text from a message element while preserving paragraph,
+   * heading, and list-item line breaks (without mutating the live DOM).
+   */
+  function extractBubbleText(el) {
+    const clone = el.cloneNode(true);
+    if (!(clone instanceof HTMLElement)) return '';
+
+    const removeSelectors = [
+      'button',
+      '[role="toolbar"]',
+      '[aria-hidden="true"]',
+      'svg',
+      'model-thoughts',
+      '[data-thought]',
+      '.thought-process',
+      '.thinking-container',
+      'message-actions',
+    ];
+    for (const sel of removeSelectors) {
+      clone.querySelectorAll(sel).forEach((n) => n.remove());
+    }
+
+    clone.querySelectorAll('pre').forEach((pre) => {
+      const code = (pre.querySelector('code')?.textContent || pre.textContent || '').trimEnd();
+      const fenced = document.createTextNode(`\n\`\`\`\n${code}\n\`\`\`\n`);
+      pre.replaceWith(fenced);
+    });
+
+    const parts = [];
+    const BLOCK_TAGS = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'BLOCKQUOTE', 'TR']);
+    const walk = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push(node.nodeValue || '');
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName;
+      if (tag === 'BR') {
+        parts.push('\n');
+        return;
+      }
+      if (tag === 'LI') {
+        parts.push('\n- ');
+        for (const ch of node.childNodes) walk(ch);
+        parts.push('\n');
+        return;
+      }
+      const isBlock = BLOCK_TAGS.has(tag);
+      if (isBlock) parts.push('\n');
+      for (const ch of node.childNodes) walk(ch);
+      if (isBlock) parts.push('\n');
+    };
+    walk(clone);
+
+    return parts
+      .join('')
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  /**
+   * Lists ordered chat bubbles on either /agent (React + Base UI "Vega") or /app (Angular).
+   * Returns Array<{ role: 'user' | 'assistant', el: HTMLElement, text: string }>.
+   */
+  function collectConversationBubbles() {
+    const mode = getPageMode();
+
+    // New /agent DOM (Vega): official [data-testid="vega-bubble-action-row"] rows
+    const vegaRows = Array.from(document.querySelectorAll('[data-testid="vega-bubble-action-row"]')).filter(isVisible);
+    if (vegaRows.length > 0) {
+      return vegaRows.map((row) => {
+        const replyBtn = row.querySelector('button[aria-label="Reply to message"]');
+        const explicitRole = (row.getAttribute('data-role') || row.getAttribute('data-message-role') || '').toLowerCase();
+        let role = 'assistant';
+        if (explicitRole === 'user' || explicitRole === 'human') {
+          role = 'user';
+        } else if (explicitRole === 'assistant' || explicitRole === 'model') {
+          role = 'assistant';
+        } else if (replyBtn && isVisible(replyBtn)) {
+          const btnRect = replyBtn.getBoundingClientRect();
+          const contentCandidate = Array.from(row.children).find((ch) => !ch.contains(replyBtn) && isVisible(ch));
+          if (contentCandidate) {
+            const cRect = contentCandidate.getBoundingClientRect();
+            role = btnRect.right <= cRect.left + 8 ? 'user' : 'assistant';
+          } else {
+            const rowRect = row.getBoundingClientRect();
+            role = btnRect.left < rowRect.left + rowRect.width / 2 - 40 ? 'user' : 'assistant';
+          }
+        }
+        return { role, el: row, text: extractBubbleText(row) };
+      });
+    }
+
+    // Classic /app DOM
+    if (mode === 'app' || document.querySelector('model-response, user-query')) {
+      const nodes = Array.from(document.querySelectorAll('user-query, model-response')).filter(isVisible);
+      if (nodes.length > 0) {
+        return nodes.map((el) => ({
+          role: el.tagName.toLowerCase() === 'user-query' ? 'user' : 'assistant',
+          el,
+          text: extractBubbleText(el),
+        }));
+      }
+    }
+
+    // New /agent DOM (React + Base UI): anchor on per-message "Reply to message" buttons
+    const replyBtns = Array.from(document.querySelectorAll('button[aria-label="Reply to message"]')).filter(isVisible);
+    if (replyBtns.length > 0) {
+      const rows = [];
+      const seen = new Set();
+      for (const btn of replyBtns) {
+        let row = btn.parentElement;
+        for (let depth = 0; depth < 6 && row && row !== document.body; depth += 1) {
+          const replyCount = row.querySelectorAll('button[aria-label="Reply to message"]').length;
+          if (replyCount > 1) {
+            row = null;
+            break;
+          }
+          const txt = extractBubbleText(row);
+          const hasImg = row.querySelector('img');
+          if (txt.length > 0 || hasImg) {
+            // Walk one more level if parent still wraps exactly this single message
+            if (
+              row.parentElement &&
+              row.parentElement !== document.body &&
+              row.parentElement.querySelectorAll('button[aria-label="Reply to message"]').length === 1 &&
+              row.parentElement.getBoundingClientRect().width > row.getBoundingClientRect().width + 20
+            ) {
+              row = row.parentElement;
+            }
+            break;
+          }
+          row = row.parentElement;
+        }
+        if (!row || seen.has(row)) continue;
+        seen.add(row);
+
+        // Determine user vs assistant:
+        // On /agent: user bubbles are right-aligned with action buttons to the LEFT of the bubble;
+        // assistant bubbles are left-aligned with action buttons to the RIGHT of the bubble.
+        const btnRect = btn.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
+        const rowMid = rowRect.left + rowRect.width / 2;
+        const explicitRole = (row.getAttribute('data-role') || row.getAttribute('data-message-role') || '').toLowerCase();
+        let role = 'assistant';
+        if (explicitRole === 'user' || explicitRole === 'human') {
+          role = 'user';
+        } else if (explicitRole === 'assistant' || explicitRole === 'model') {
+          role = 'assistant';
+        } else {
+          // Compare text/content block X vs Reply button X
+          const contentCandidate = Array.from(row.children).find((ch) => !ch.contains(btn) && isVisible(ch));
+          if (contentCandidate) {
+            const cRect = contentCandidate.getBoundingClientRect();
+            role = btnRect.right <= cRect.left + 8 ? 'user' : 'assistant';
+          } else {
+            role = btnRect.left < rowMid - 40 ? 'user' : 'assistant';
+          }
+        }
+
+        rows.push({
+          role,
+          el: row,
+          text: extractBubbleText(row),
+        });
+      }
+      if (rows.length > 0) return rows;
+    }
+
+    // Generic fallback: [data-message-role] or [data-response-id]
+    const fallbackNodes = Array.from(
+      document.querySelectorAll('[data-message-role], [data-response-id]'),
+    ).filter(isVisible);
+    return fallbackNodes.map((el) => {
+      const r = (el.getAttribute('data-message-role') || '').toLowerCase();
+      return {
+        role: r === 'user' ? 'user' : 'assistant',
+        el,
+        text: extractBubbleText(el),
+      };
+    });
+  }
+
+  async function extractImagesFromElements(elements) {
+    const out = [];
+    const seenUrls = new Set();
+    for (const root of elements) {
+      const imgs = Array.from(root.querySelectorAll('img')).filter((img) => {
+        if (!isVisible(img)) return false;
+        const rect = img.getBoundingClientRect();
+        const w = Math.max(img.naturalWidth || 0, rect.width || 0);
+        const h = Math.max(img.naturalHeight || 0, rect.height || 0);
+        return w >= 64 && h >= 64;
+      });
+      for (const img of imgs) {
+        if (out.length >= 4) return out;
+        const src = img.currentSrc || img.src || '';
+        if (!src || seenUrls.has(src)) continue;
+        seenUrls.add(src);
+        try {
+          if (src.startsWith('data:image/')) {
+            const m = /^data:(image\/[^;]+);base64,(.+)$/i.exec(src);
+            if (m) {
+              out.push({ filename: `gemini_${out.length + 1}.png`, mimeType: m[1], base64: m[2], kind: 'image' });
+            }
+            continue;
+          }
+          const res = await fetch(src, { credentials: 'include' });
+          if (!res.ok) continue;
+          const mime = res.headers.get('content-type') || 'image/png';
+          if (!mime.startsWith('image/')) continue;
+          const buf = new Uint8Array(await res.arrayBuffer());
+          if (buf.length < 64 || buf.length > 15 * 1024 * 1024) continue;
+          let binary = '';
+          const CHUNK = 0x8000;
+          for (let i = 0; i < buf.length; i += CHUNK) {
+            binary += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
+          }
+          const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : '.png';
+          out.push({
+            filename: `gemini_${out.length + 1}${ext}`,
+            mimeType: mime.split(';')[0].trim(),
+            base64: btoa(binary),
+            kind: 'image',
+          });
+        } catch {}
+      }
+    }
+    return out;
+  }
+
+  function classifyApprovalButtonRole(label) {
+    if (APPROVE_ALWAYS_RE.test(label)) return 'approve_always';
+    if (APPROVE_RE.test(label)) return 'approve';
+    if (DENY_RE.test(label)) return 'deny';
+    return 'other';
+  }
+
+  /**
+   * Scans the live DOM for interactive approval / confirmation / permission cards or dialogs.
+   * Deliberately conservative to avoid false positives on regular chat controls.
+   */
+  function scanApprovals() {
+    approvalDomRegistry.clear();
+    const results = [];
+    const seenContainers = new Set();
+
+    const candidateContainers = new Set();
+
+    // 1. Explicit dialogs / alertdialogs
+    for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], mat-dialog-container')) {
+      if (isVisible(dlg)) candidateContainers.add(dlg);
+    }
+
+    // 2. Explicit approval/confirmation containers (if Google uses semantic data attributes/tags)
+    for (const node of document.querySelectorAll('[data-approval], [data-testid*="approv" i], [data-testid*="confirm" i], [data-testid*="permission" i], [class*="approval" i], [class*="confirmation" i]')) {
+      if (isVisible(node)) candidateContainers.add(node);
+    }
+
+    // 3. Semantic button cluster detection inside main / near composer:
+    //    If a compact container holds an approve-like button paired with a deny-like button (or explicit approval text),
+    //    treat it as an interactive approval card.
+    const mainScope = document.querySelector('main') || document.body;
+    const allActionButtons = Array.from(mainScope.querySelectorAll('button')).filter((b) => {
+      if (!isEnabledButton(b)) return false;
+      if (b.closest('nav, [aria-label="Side Navigation"]')) return false;
+      const lbl = cleanButtonLabel(b);
+      if (!lbl || lbl.length > 48 || IGNORE_BUTTON_RE.test(lbl)) return false;
+      const role = classifyApprovalButtonRole(lbl);
+      return role !== 'other';
+    });
+
+    for (const btn of allActionButtons) {
+      let box = btn.parentElement;
+      for (let depth = 0; depth < 6 && box && box !== document.body && box !== mainScope; depth += 1) {
+        const rect = box.getBoundingClientRect();
+        if (rect.height > 720) break;
+        const buttonsInBox = Array.from(box.querySelectorAll('button')).filter((b) => {
+          if (!isEnabledButton(b)) return false;
+          const lbl = cleanButtonLabel(b);
+          return lbl && lbl.length <= 48 && !IGNORE_BUTTON_RE.test(lbl);
+        });
+        const roles = new Set(buttonsInBox.map((b) => classifyApprovalButtonRole(cleanButtonLabel(b))));
+        const hasApprove = roles.has('approve') || roles.has('approve_always');
+        const hasDeny = roles.has('deny');
+        const text = (box.innerText || '').trim();
+        if ((hasApprove && hasDeny) || (hasApprove && APPROVAL_CONTEXT_RE.test(text) && text.length >= 12)) {
+          candidateContainers.add(box);
+          break;
+        }
+        box = box.parentElement;
+      }
+    }
+
+    for (const container of candidateContainers) {
+      if (!isVisible(container)) continue;
+      // Avoid nested duplicates: prefer the tightest relevant container
+      if (Array.from(seenContainers).some((other) => other.contains(container) || container.contains(other))) {
+        continue;
+      }
+
+      const rawButtons = Array.from(container.querySelectorAll('button')).filter((b) => {
+        if (!isEnabledButton(b)) return false;
+        const lbl = cleanButtonLabel(b);
+        return lbl && lbl.length <= 60 && !IGNORE_BUTTON_RE.test(lbl);
+      });
+      if (rawButtons.length === 0 || rawButtons.length > 6) continue;
+
+      const options = rawButtons.map((el, index) => {
+        const label = cleanButtonLabel(el);
+        return { index, label, role: classifyApprovalButtonRole(label), el };
+      });
+      const hasKnownDecision = options.some((o) => o.role === 'approve' || o.role === 'approve_always' || o.role === 'deny');
+      const fullText = (container.innerText || '').replace(/\r\n/g, '\n').trim();
+      if (!hasKnownDecision && !APPROVAL_CONTEXT_RE.test(fullText)) continue;
+
+      // Skip harmless non-approval dialogs (e.g. image lightbox / settings / search)
+      if (/image preview|图片预览|search chats|settings|设置|keyboard shortcuts/i.test(fullText) && !APPROVAL_CONTEXT_RE.test(fullText)) {
+        continue;
+      }
+
+      seenContainers.add(container);
+
+      const heading = container.querySelector('h1, h2, h3, h4, [role="heading"]');
+      const lines = fullText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !options.some((o) => o.label === l));
+      const title = (heading?.textContent?.trim() || lines[0] || 'Gemini Agent 请求授权确认').slice(0, 140);
+      const description = (lines.length > 1 ? lines.slice(1).join('\n') : lines[0] || '').slice(0, 800);
+      const id = `gem_${stableHash(`${title}|${description}|${options.map((o) => o.label).join('|')}`)}`;
+
+      approvalDomRegistry.set(id, { container, buttons: options });
+      results.push({
+        id,
+        agent: 'gemini',
+        kind: 'tool_approval',
+        title,
+        description,
+        options: options.map(({ index, label, role }) => ({ index, label, role })),
+        url: location.href,
+        detectedAt: Date.now(),
+      });
+    }
+
+    return results;
+  }
+
+  function pushApprovalsIfChanged(force = false) {
+    const approvals = scanApprovals();
+    const authState = detectAuthState();
+    const sig = JSON.stringify([authState, approvals.map((a) => [a.id, a.options.map((o) => o.label)])]);
+    if (!force && sig === lastApprovalSignature) return approvals;
+    lastApprovalSignature = sig;
+    try {
+      chrome.runtime.sendMessage({
+        type: 'CONTENT_APPROVALS_UPDATE',
+        tabUrl: location.href,
+        pageMode: getPageMode(),
+        authState,
+        approvals,
+      });
+    } catch {}
+    return approvals;
+  }
+
+  async function respondToApproval({ id, optionIndex, decision, waitFollowUp = false }) {
+    scanApprovals();
+    let entry = id ? approvalDomRegistry.get(id) : null;
+    if (!entry && approvalDomRegistry.size === 1) {
+      entry = Array.from(approvalDomRegistry.values())[0];
+    }
+    if (!entry) {
+      return { ok: false, error: '当前页面未找到对应的待审批卡片（可能已被处理或关闭）' };
+    }
+
+    let chosen = null;
+    if (Number.isInteger(optionIndex) && optionIndex >= 0 && optionIndex < entry.buttons.length) {
+      chosen = entry.buttons[optionIndex];
+    } else if (decision === 'approve_always') {
+      chosen = entry.buttons.find((b) => b.role === 'approve_always') || entry.buttons.find((b) => b.role === 'approve');
+    } else if (decision === 'approve') {
+      chosen = entry.buttons.find((b) => b.role === 'approve') || entry.buttons.find((b) => b.role === 'approve_always');
+    } else if (decision === 'deny') {
+      chosen = entry.buttons.find((b) => b.role === 'deny');
+    }
+    if (!chosen) {
+      return { ok: false, error: '未在审批卡片中找到匹配的操作按钮' };
+    }
+
+    const beforeBubbles = collectConversationBubbles();
+    const beforeAssistantCount = beforeBubbles.filter((b) => b.role === 'assistant').length;
+    const beforeLastAssistantText = beforeBubbles.filter((b) => b.role === 'assistant').at(-1)?.text || '';
+
+    const clicked = reliableClick(chosen.el);
+    if (!clicked) {
+      return { ok: false, error: `点击按钮「${chosen.label}」失败` };
+    }
+
+    await sleep(600);
+    const remaining = pushApprovalsIfChanged(true);
+
+    let followUpReply = '';
+    let attachments = [];
+    if (waitFollowUp && decision !== 'deny') {
+      const waitRes = await waitForAssistantCompletion({
+        beforeAssistantCount,
+        beforeLastAssistantText,
+        timeoutMs: 25_000,
+        quietWindowMs: 1800,
+        signal: null,
+        allowEmptyOnIdle: true,
+      });
+      followUpReply = waitRes.text;
+      attachments = waitRes.attachments;
+    }
+
+    return {
+      ok: true,
+      clickedLabel: chosen.label,
+      followUpReply,
+      attachments,
+      approvals: remaining,
+    };
+  }
+
+  async function waitForAssistantCompletion({
+    beforeAssistantCount,
+    beforeLastAssistantText,
+    timeoutMs = 240_000,
+    quietWindowMs = 2000,
+    signal = null,
+    allowEmptyOnIdle = false,
+  }) {
+    const startAt = Date.now();
+    let deadline = startAt + timeoutMs;
+    let lastCombinedText = '';
+    let lastChangeAt = startAt;
+    let sawGeneration = false;
+    let sawNewContent = false;
+    let sawApproval = false;
+    let lastApprovalCheck = 0;
+
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
+      }
+
+      const now = Date.now();
+      const generating = isAgentGenerating();
+      if (generating) sawGeneration = true;
+
+      if (now - lastApprovalCheck >= 800) {
+        lastApprovalCheck = now;
+        const approvals = pushApprovalsIfChanged(false);
+        if (approvals.length > 0) {
+          sawApproval = true;
+          // Keep extending stability while waiting for the owner to approve remotely
+          lastChangeAt = now;
+          deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
+          await sleep(400);
+          continue;
+        }
+      }
+
+      const bubbles = collectConversationBubbles();
+      const assistantBubbles = bubbles.filter((b) => b.role === 'assistant');
+      let newBubbles = [];
+      if (assistantBubbles.length > beforeAssistantCount) {
+        newBubbles = assistantBubbles.slice(beforeAssistantCount);
+      } else if (assistantBubbles.length > 0) {
+        const last = assistantBubbles[assistantBubbles.length - 1];
+        if (last.text && last.text !== beforeLastAssistantText) {
+          newBubbles = [last];
+        }
+      }
+
+      const combined = newBubbles.map((b) => b.text).filter(Boolean).join('\n\n').trim();
+      const hasNewImgs = newBubbles.some((b) => b.el.querySelector('img'));
+      if (combined !== lastCombinedText) {
+        lastCombinedText = combined;
+        lastChangeAt = now;
+        if (combined.length > 0) sawNewContent = true;
+      } else if (hasNewImgs && !sawNewContent) {
+        sawNewContent = true;
+        lastChangeAt = now;
+      }
+
+      const idleMs = now - lastChangeAt;
+      if (!generating && sawNewContent && idleMs >= quietWindowMs) {
+        const attachments = await extractImagesFromElements(newBubbles.map((b) => b.el));
+        return { text: lastCombinedText, attachments, needsApproval: false };
+      }
+      if (allowEmptyOnIdle && !generating && !sawGeneration && !sawApproval && now - startAt >= 4500) {
+        return { text: '', attachments: [], needsApproval: false };
+      }
+
+      await sleep(300);
+    }
+
+    const finalApprovals = pushApprovalsIfChanged(true);
+    const bubbles = collectConversationBubbles();
+    const assistantBubbles = bubbles.filter((b) => b.role === 'assistant');
+    const newBubbles = assistantBubbles.length > beforeAssistantCount ? assistantBubbles.slice(beforeAssistantCount) : [];
+    const attachments = await extractImagesFromElements(newBubbles.map((b) => b.el));
+    if (lastCombinedText || attachments.length > 0 || finalApprovals.length > 0) {
+      return { text: lastCombinedText, attachments, needsApproval: finalApprovals.length > 0 };
+    }
+    throw Object.assign(new Error(`Gemini Agent 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'TIMEOUT' });
+  }
+
+  async function waitForComposerReady(timeoutMs = 15_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const authState = detectAuthState();
+      if (authState === 'UNAUTHENTICATED' || authState === 'BLOCKED') {
+        return { input: null, authState };
+      }
+      const input = findComposerInput();
+      if (input) return { input, authState: 'READY' };
+      await sleep(300);
+    }
+    return { input: findComposerInput(), authState: detectAuthState() };
+  }
+
+  async function runTurn({ taskId, prompt, files = [], timeoutMs = 240_000 }) {
+    const { input, authState } = await waitForComposerReady(15_000);
+    if (authState === 'UNAUTHENTICATED') {
+      return { ok: false, code: 'AUTH_REQUIRED', error: 'Gemini 尚未登录，请先在浏览器完成 Google 登录' };
+    }
+    if (authState === 'BLOCKED') {
+      return { ok: false, code: 'GEMINI_BLOCKED', error: 'Gemini 页面触发人机验证，请在浏览器处理后重试' };
+    }
+    if (!input) {
+      return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Gemini 页面找到输入框（请确认已打开 https://gemini.google.com/agent）' };
+    }
+
+    if (activeAbortController) {
+      try { activeAbortController.abort(); } catch {}
+    }
+    const ctrl = new AbortController();
+    activeAbortController = ctrl;
+    activeTaskId = taskId;
+
+    try {
+      const composerRoot = findComposerContainer(input);
+      const beforeBubbles = collectConversationBubbles();
+      const beforeAssistantCount = beforeBubbles.filter((b) => b.role === 'assistant').length;
+      const beforeLastAssistantText = beforeBubbles.filter((b) => b.role === 'assistant').at(-1)?.text || '';
+
+      if (files.length > 0) {
+        await attachFilesToComposer(input, composerRoot, files);
+      }
+
+      if (prompt) {
+        setInputValue(input, prompt);
+        await sleep(200);
+      }
+
+      // Submit via Enter first, or click Send button if input did not clear
+      const sendBtn = findSendButton(composerRoot);
+      if (sendBtn) {
+        reliableClick(sendBtn);
+      } else {
+        input.focus();
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      }
+
+      // Verify submission left the composer; fallback to alternate send action
+      await sleep(500);
+      if (prompt && readInputValue(input).trim() === prompt.trim()) {
+        const retryBtn = findSendButton(composerRoot);
+        if (retryBtn) reliableClick(retryBtn);
+        else {
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+        }
+      }
+
+      const result = await waitForAssistantCompletion({
+        beforeAssistantCount,
+        beforeLastAssistantText,
+        timeoutMs,
+        signal: ctrl.signal,
+      });
+
+      const approvals = pushApprovalsIfChanged(false);
+      const donePayload = {
+        ok: true,
+        text: result.text,
+        attachments: result.attachments,
+        needsApproval: result.needsApproval || approvals.length > 0,
+        approvals,
+        tabUrl: location.href,
+        pageMode: getPageMode(),
+        authState: detectAuthState(),
+      };
+      // Also push directly to background so completion survives an MV3 service-worker restart
+      try {
+        chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });
+      } catch {}
+      return donePayload;
+    } catch (err) {
+      const errPayload = {
+        ok: false,
+        code: err?.code || 'TASK_ERROR',
+        error: String(err?.message || err),
+      };
+      try {
+        chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...errPayload });
+      } catch {}
+      return errPayload;
+    } finally {
+      if (activeTaskId === taskId) {
+        activeAbortController = null;
+        activeTaskId = null;
+      }
+    }
+  }
+
+  /**
+   * Produces a structured DOM diagnostic snapshot (tags, roles, aria-labels, data-*, classes, geometry)
+   * without using innerHTML/outerHTML, so selectors can be verified directly against live /agent pages.
+   */
+  function dumpDomDiagnostics() {
+    const summarizeEl = (el) => {
+      if (!el || !(el instanceof HTMLElement)) return null;
+      const r = el.getBoundingClientRect();
+      const attrs = {};
+      for (const a of el.attributes) {
+        if (/^(id|role|type|name|placeholder|contenteditable|aria-label|aria-modal|aria-pressed|aria-busy|data-.+)$/i.test(a.name)) {
+          attrs[a.name] = a.value.slice(0, 120);
+        }
+      }
+      return {
+        tag: el.tagName.toLowerCase(),
+        classes: Array.from(el.classList).slice(0, 8),
+        attrs,
+        rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+        textPreview: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+      };
+    };
+
+    const input = findComposerInput();
+    const composerRoot = findComposerContainer(input);
+    const bubbles = collectConversationBubbles();
+    const approvals = scanApprovals();
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'))
+      .filter(isVisible)
+      .map(summarizeEl);
+    const composerButtons = composerRoot
+      ? Array.from(composerRoot.querySelectorAll('button')).filter(isVisible).map(summarizeEl)
+      : [];
+
+    return {
+      ok: true,
+      url: location.href,
+      title: document.title,
+      pageMode: getPageMode(),
+      authState: detectAuthState(),
+      isGenerating: isAgentGenerating(),
+      composerInput: summarizeEl(input),
+      composerRoot: summarizeEl(composerRoot),
+      composerButtons,
+      fileInputs: Array.from(document.querySelectorAll('input[type="file"]')).map((i) => ({
+        accept: i.getAttribute('accept') || '',
+        multiple: Boolean(i.multiple),
+        id: i.id || '',
+      })),
+      bubbleCount: bubbles.length,
+      recentBubbles: bubbles.slice(-6).map((b) => ({
+        role: b.role,
+        textPreview: b.text.slice(0, 160),
+        imgCount: b.el.querySelectorAll('img').length,
+        node: summarizeEl(b.el),
+      })),
+      dialogs,
+      approvals,
+    };
+  }
+
+  // Observe DOM mutations so background/idle approval cards surface immediately
+  let approvalTimer = null;
+  const observer = new MutationObserver(() => {
+    if (approvalTimer) return;
+    approvalTimer = setTimeout(() => {
+      approvalTimer = null;
+      pushApprovalsIfChanged(false);
+    }, 600);
+  });
+  if (document.body) {
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || typeof msg !== 'object') return false;
+
+    if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
+      sendResponse({
+        ok: true,
+        tabUrl: location.href,
+        pageMode: getPageMode(),
+        authState: detectAuthState(),
+        approvals: scanApprovals(),
+      });
+      return false;
+    }
+
+    if (msg.type === 'CANCEL_TASK') {
+      if (activeAbortController && (!msg.taskId || msg.taskId === activeTaskId)) {
+        activeAbortController.abort();
+      }
+      const stopBtn = findStopButton();
+      if (stopBtn) reliableClick(stopBtn);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (msg.type === 'RUN_TURN') {
+      runTurn(msg)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+
+    if (msg.type === 'GET_MESSAGES') {
+      const max = Math.max(1, Math.min(50, Number(msg.max || 10)));
+      const bubbles = collectConversationBubbles().slice(-max);
+      sendResponse({
+        ok: true,
+        tabUrl: location.href,
+        pageMode: getPageMode(),
+        messages: bubbles.map((b) => ({ role: b.role, content: b.text })),
+      });
+      return false;
+    }
+
+    if (msg.type === 'GET_APPROVALS') {
+      sendResponse({
+        ok: true,
+        tabUrl: location.href,
+        pageMode: getPageMode(),
+        authState: detectAuthState(),
+        approvals: scanApprovals(),
+      });
+      return false;
+    }
+
+    if (msg.type === 'RESPOND_APPROVAL') {
+      respondToApproval(msg)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+
+    if (msg.type === 'DUMP_DOM') {
+      sendResponse(dumpDomDiagnostics());
+      return false;
+    }
+
+    return false;
+  });
+
+  // Initial scan on load
+  setTimeout(() => pushApprovalsIfChanged(true), 1200);
+})();

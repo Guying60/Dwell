@@ -39,12 +39,12 @@
       "aliases": ["gemini", "双子", "谷歌", "小G"],
       "openai_base_url": "http://127.0.0.1:8765/v1",
       "api_key": "gemini-bridge",
-      "model": "gemini-web",
+      "model": "gemini-agent",
       "timeout_ms": 240000,
       "extra_headers": {},
       "proactive_poll": {
         "enabled": false,
-        "endpoint": "",
+        "endpoint": "http://127.0.0.1:8765/v1/agent/messages?max=5",
         "interval_ms": 20000
       }
     }

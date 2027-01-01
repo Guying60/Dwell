@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { ApprovalManager } from './approval-manager.mjs';
 import { normalizeConfig } from './config-store.mjs';
 import { logger } from './logger.mjs';
 import { TranscriptStore } from './transcript-store.mjs';
@@ -73,13 +74,20 @@ function sleep(ms) {
 }
 
 export class GroupOrchestrator extends EventEmitter {
-  constructor({ config, onebot, bridges, transcriptPath = null, mediaStore = null }) {
+  constructor({ config, onebot, bridges, transcriptPath = null, mediaStore = null, approvalManager = null }) {
     super();
     this.config = normalizeConfig(config);
     this.onebot = onebot;
     this.bridges = bridges;
     this.mediaStore = mediaStore;
     this.transcriptStore = new TranscriptStore(transcriptPath);
+    this.approvals =
+      approvalManager ||
+      new ApprovalManager({
+        config: this.config,
+        bridges: this.bridges,
+        mediaStore: this.mediaStore,
+      });
 
     this.agentKeys = Object.keys(this.config.agents);
     this.unread = {};
@@ -118,6 +126,89 @@ export class GroupOrchestrator extends EventEmitter {
         this.recordSystemNotice(`处理 QQ 消息异常: ${err.message}`, 'error');
       });
     });
+
+    this.approvals.on('added', (approval) => {
+      this._handleApprovalAdded(approval).catch((err) => {
+        logger.warn('approval', `广播审批提醒异常: ${err.message}`);
+      });
+    });
+    this.approvals.on('resolved', (payload) => {
+      this._handleApprovalResolved(payload).catch((err) => {
+        logger.warn('approval', `广播审批结果异常: ${err.message}`);
+      });
+    });
+    this.approvals.on('cleared', (approval) => {
+      this.recordSystemNotice(`授权 #${approval.shortId}（${approval.agentName}）已在浏览器端完成或关闭`, 'info');
+      this._emitEvent('state', this.getState());
+    });
+    this.approvals.on('change', () => {
+      this._emitEvent('state', this.getState());
+    });
+  }
+
+  startApprovalMonitor() {
+    this.approvals.start();
+  }
+
+  async _sendHubQqNotice(preferredAgentKey, text, images = []) {
+    const senderKey =
+      (preferredAgentKey && this.onebot.isConnected(preferredAgentKey) ? preferredAgentKey : null) ||
+      this.agentKeys.find((k) => this.onebot.isConnected(k));
+    if (!senderKey) return false;
+
+    const sendableImages = (images || [])
+      .map((img) => (img?.id && this.mediaStore ? this.mediaStore.resolveFile(img.id) : null))
+      .filter(Boolean);
+
+    if (text) this._recordSelfSent(senderKey, text);
+    if (sendableImages.length > 0) {
+      this._recordSelfSent(senderKey, `${text}${'[图片]'.repeat(sendableImages.length)}`);
+    }
+
+    try {
+      const res = await this.onebot.sendGroupMessage(
+        senderKey,
+        this.config.qq.group_id,
+        text,
+        this.config.qq.owner_qq || null,
+        sendableImages,
+      );
+      if (res?.message_id != null) {
+        this._recordSelfSentMessageId(String(res.message_id));
+      }
+      return true;
+    } catch (err) {
+      logger.warn('approval', `发送 QQ 授权通知失败: ${err.message}`);
+      return false;
+    }
+  }
+
+  async _handleApprovalAdded(approval) {
+    const notice = this.approvals.formatQqNotice(approval);
+    this.recordSystemNotice(`待授权 #${approval.shortId} · ${approval.agentName}：${approval.title}`, 'warn');
+    await this._sendHubQqNotice(approval.agent, notice, approval.screenshot ? [approval.screenshot] : []);
+    this._emitEvent('state', this.getState());
+  }
+
+  async _handleApprovalResolved({ approval, clickedLabel, followUpReply, images, actor }) {
+    const actorText = actor === 'qq' ? 'QQ 群指令' : '控制台';
+    const doneMsg = `[授权中心] 已通过${actorText}为 ${approval.agentName} 处理 #${approval.shortId}：${clickedLabel}`;
+    this.recordSystemNotice(doneMsg, 'info');
+    if (actor !== 'qq') {
+      await this._sendHubQqNotice(approval.agent, doneMsg);
+    }
+
+    const cleanedFollowUp = cleanAgentReply(followUpReply, approval.agentName);
+    const hasImgs = Array.isArray(images) && images.length > 0;
+    if ((cleanedFollowUp && !isPassReply(cleanedFollowUp)) || hasImgs) {
+      await this._deliverAgentReply(approval.agent, cleanedFollowUp, {
+        source: 'approval_followup',
+        allowFollowUp: false,
+        isBotToBotTurn: false,
+        epoch: this.conversationEpoch,
+        images: hasImgs ? images : [],
+      });
+    }
   }
 
   get transcript() {
@@ -201,6 +292,7 @@ export class GroupOrchestrator extends EventEmitter {
   stop() {
     this._stopped = true;
     this._pollGeneration += 1;
+    this.approvals.stop();
     if (this._debounceTimer) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
@@ -241,6 +333,7 @@ export class GroupOrchestrator extends EventEmitter {
         bot_hops: this.botHops,
         conversation_epoch: this.conversationEpoch,
       },
+      approvals: this.approvals.list(),
       transcript: this.transcriptStore.recent(80),
     };
   }
@@ -552,6 +645,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     this._thinkingCounts[agentKey] += 1;
     this._emitEvent('state', this.getState());
+    this.approvals.poke(agentKey);
 
     let turnResult;
     try {
@@ -561,10 +655,14 @@ export class GroupOrchestrator extends EventEmitter {
       // Unread items remain intact in chronological order for retry
       this.recordSystemNotice(`${agentCfg.display_name} 调用失败: ${err.message}`, 'error', { retryAgent: agentKey });
       this._emitEvent('state', this.getState());
+      this.approvals.poke(agentKey);
       return { published: false, followUpKey: null };
     }
 
     this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
+    if (turnResult?.needsApproval) {
+      this.approvals.poke(agentKey);
+    }
 
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
       // Preserve unread items so a newer turn still has the unanswered messages
@@ -762,6 +860,46 @@ export class GroupOrchestrator extends EventEmitter {
         return true;
       }
       reply = `[中枢] 用法：${this.agentKeys.map((k) => `/call ${k}`).join(' 或 ')}`;
+    } else if (cmd === '/auth' || cmd === '/approvals') {
+      await this.approvals.pollAll();
+      reply = this.approvals.formatSummaryList();
+    } else if (cmd === '/ok' || cmd === '/approve' || cmd === '/always' || cmd === '/no' || cmd === '/deny') {
+      const decision = cmd === '/always' ? 'approve_always' : cmd === '/no' || cmd === '/deny' ? 'deny' : 'approve';
+      try {
+        const res = await this.approvals.respond({
+          target: arg || null,
+          decision,
+          actor: isSimulated ? 'web' : 'qq',
+        });
+        reply = `[授权中心] 已为 ${res.approval.agentName} 执行 #${res.approval.shortId}：${res.clickedLabel}`;
+      } catch (err) {
+        reply = `[授权中心] ${err.message}`;
+      }
+    } else if (cmd === '/pick') {
+      const p1 = parts[1];
+      const p2 = parts[2];
+      let target = null;
+      let optNum = null;
+      if (p1 && p2) {
+        target = p1;
+        optNum = Number(p2);
+      } else if (p1) {
+        optNum = Number(p1);
+      }
+      if (!Number.isInteger(optNum) || optNum < 1) {
+        reply = '[授权中心] 用法：/pick <序号> 或 /pick <授权编号> <选项序号>（序号从 1 开始）';
+      } else {
+        try {
+          const res = await this.approvals.respond({
+            target,
+            optionIndex: optNum - 1,
+            actor: isSimulated ? 'web' : 'qq',
+          });
+          reply = `[授权中心] 已为 ${res.approval.agentName} 执行 #${res.approval.shortId}：${res.clickedLabel}`;
+        } catch (err) {
+          reply = `[授权中心] ${err.message}`;
+        }
+      }
     } else {
       return false;
     }

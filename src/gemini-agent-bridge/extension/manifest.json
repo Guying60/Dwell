@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "QQ Agent Hub · Gemini Agent Bridge",
+  "version": "1.0.0",
+  "description": "Self-owned local bridge connecting Google Gemini Agent (gemini.google.com/agent) to QQ Agent Hub with live approval controls.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*"
+  ],
+  "action": {
+    "default_title": "Gemini Agent Bridge",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content-agent.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

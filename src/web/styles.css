@@ -994,6 +994,127 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
   .cfg-accounts .cfg-grid { grid-template-columns: minmax(0,1fr) minmax(0,1.3fr); }
 }
 
+/* ─────────────────────────── Approval Dock ─────────────────────────── */
+.approval-dock {
+  flex: none;
+  padding: 8px 24px 0;
+  background: var(--bg);
+}
+.ap-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--line));
+  box-shadow: var(--shadow);
+  animation: pop 0.25s var(--ease) both;
+}
+.ap-card.err {
+  border-color: color-mix(in srgb, var(--err) 45%, var(--line));
+}
+.ap-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.ap-head > .av { --s: 34px; flex: none; }
+.ap-meta { flex: 1; min-width: 0; }
+.ap-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.ap-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warn) 18%, var(--card));
+  color: var(--warn);
+}
+.ap-card.err .ap-id {
+  background: color-mix(in srgb, var(--err) 18%, var(--card));
+  color: var(--err);
+}
+.ap-kind {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn);
+}
+.ap-card.err .ap-kind { color: var(--err); }
+.ap-title {
+  margin-top: 3px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.ap-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.ap-desc {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  max-height: 92px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.ap-shot {
+  width: 96px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  cursor: zoom-in;
+  flex: none;
+}
+.ap-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ap-actions .btn.sm { height: 32px; padding: 0 12px; font-size: 12.5px; }
+.ap-actions .btn.ok-btn {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 8%, var(--card));
+}
+.ap-actions .btn.ok-btn:hover {
+  background: color-mix(in srgb, var(--ok) 15%, var(--card));
+}
+.ap-qq-hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.ap-qq-hint code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--code-bg);
+  color: var(--text-2);
+}
+
 /* ─────────────────────────── Toasts & drawers ─────────────────────────── */
 .toasts { position: fixed; top: 18px; left: 50%; transform: translateX(-50%); z-index: 100; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
 .toast {

@@ -210,7 +210,7 @@ export class SimpleWsConnection extends EventEmitter {
 /**
  * Accepts an HTTP upgrade request and returns a SimpleWsConnection.
  */
-export function acceptWebSocketUpgrade(req, socket, head) {
+export function acceptWebSocketUpgrade(req, socket, head, { protocol = '' } = {}) {
   const upgrade = String(req.headers.upgrade || '').toLowerCase();
   const key = req.headers['sec-websocket-key'];
   if (upgrade !== 'websocket' || !key || typeof key !== 'string') {
@@ -224,15 +224,16 @@ export function acceptWebSocketUpgrade(req, socket, head) {
     .update(key.trim() + WS_GUID)
     .digest('base64');
 
-  socket.write(
-    [
-      'HTTP/1.1 101 Switching Protocols',
-      'Upgrade: websocket',
-      'Connection: Upgrade',
-      `Sec-WebSocket-Accept: ${accept}`,
-      '\r\n',
-    ].join('\r\n'),
-  );
+  const lines = [
+    'HTTP/1.1 101 Switching Protocols',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    `Sec-WebSocket-Accept: ${accept}`,
+  ];
+  if (protocol) lines.push(`Sec-WebSocket-Protocol: ${protocol}`);
+  lines.push('\r\n');
+
+  socket.write(lines.join('\r\n'));
 
   const conn = new SimpleWsConnection(socket, req);
   conn.feedInitialData(head);

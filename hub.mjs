@@ -130,6 +130,7 @@ server.listen(port, host, () => {
   startTray();
   onebot.startForwardClients();
   orchestrator.startProactivePollers();
+  orchestrator.startApprovalMonitor();
 
   if (!process.argv.includes('--no-bridges')) {
     bridgeManager.ensureAll();

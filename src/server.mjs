@@ -338,6 +338,39 @@ export function createHubServer({
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/approvals') {
+      sendJson(res, 200, { ok: true, approvals: orchestrator.approvals.list() });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/approvals/refresh') {
+      const approvals = await orchestrator.approvals.pollAll();
+      broadcastState();
+      sendJson(res, 200, { ok: true, approvals });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/approvals/respond') {
+      const body = await readJsonBody(req);
+      const optionIndex =
+        body.optionIndex !== undefined && body.optionIndex !== null && body.optionIndex !== ''
+          ? Number(body.optionIndex)
+          : null;
+      const result = await orchestrator.approvals.respond({
+        target: body.shortId ?? body.target ?? body.id ?? null,
+        decision: body.decision || null,
+        optionIndex: Number.isInteger(optionIndex) ? optionIndex : null,
+        actor: 'web',
+      });
+      broadcastState();
+      sendJson(res, 200, {
+        ok: true,
+        clickedLabel: result.clickedLabel,
+        approvals: orchestrator.approvals.list(),
+      });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/simulate') {
       const body = await readJsonBody(req, 16 * 1024 * 1024);
       const text = String(body.text || '').trim();
