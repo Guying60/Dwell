@@ -1,4 +1,4 @@
-/* Agent Hub · QQ 三人小群中枢 — Web UI（零依赖，原生 ES Module） */
+/* Dwell · QQ 群聊中枢 — Web UI（零依赖，原生 ES Module） */
 import { md } from './markdown.js';
 import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
 import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
@@ -246,7 +246,7 @@ async function reloadBrowserExtension(key) {
   pendingExtensionReloads.add(key);
   renderLinks();
   try {
-    const result = await post('/api/bridge/reload-extension', { agent: key }, { 'X-Qunxi-Action': 'reload-extension' });
+    const result = await post('/api/bridge/reload-extension', { agent: key }, { 'X-Dwell-Action': 'reload-extension' });
     const ready = result.reconnected && !result.refreshRequired;
     toast(ready ? '扩展已重载，原网页已就绪。'
       : result.refreshRequired ? '扩展已连接，原网页尚未就绪。请确认任务已结束，保存草稿并刷新原网页。'
@@ -278,7 +278,7 @@ function webDiagnostic(channel, result) {
   if (webDiagnosticCount >= 100 || webDiagnosticStates.get(channel) === result) return;
   webDiagnosticStates.set(channel, result);
   webDiagnosticCount++;
-  console.debug('[qunxi]', channel, result);
+  console.debug('[dwell]', channel, result);
 }
 
 function connect() {
@@ -412,7 +412,7 @@ async function requestHistory(qq, before = null) {
   if (!scope) throw new Error('当前群聊未就绪');
   const query = new URLSearchParams({ ownerQq: String(scope.ownerQq), groupId: String(scope.groupId), limit: String(HISTORY_PAGE_SIZE) });
   if (before != null) query.set('before', String(before));
-  const res = await fetch(`/api/history?${query}`, { headers: { 'X-Qunxi-Action': 'history' }, cache: 'no-store' });
+  const res = await fetch(`/api/history?${query}`, { headers: { 'X-Dwell-Action': 'history' }, cache: 'no-store' });
   const data = await res.json();
   if (!res.ok || data.ok !== true || !Array.isArray(data.entries)) throw new Error(data.error || '读取聊天记录失败');
   return data;
@@ -1503,7 +1503,7 @@ async function checkPending() {
   if (!pending || S.draftBusy || !S.draftReady) return;
   S.draftBusy = true; S.pendingState = 'checking'; syncSend();
   try {
-    const res = await fetch(draft.statusUrl(), { cache: 'no-store', headers: { 'X-Qunxi-Action': 'simulate-status' } });
+    const res = await fetch(draft.statusUrl(), { cache: 'no-store', headers: { 'X-Dwell-Action': 'simulate-status' } });
     const status = await res.json();
     if (!res.ok || !status.ok || status.clientMessageId !== pending.id) throw new Error(status.error || '无法读取提交记录');
     if (status.accepted) {
@@ -1604,7 +1604,7 @@ async function send(textArg) {
   renderAttachments(); syncSend();
   hidePalette();
   try {
-    const result = await post('/api/simulate', draft.requestBody(images), { 'X-Qunxi-Action': 'simulate-message' });
+    const result = await post('/api/simulate', draft.requestBody(images), { 'X-Dwell-Action': 'simulate-message' });
     if (result.accepted !== true || result.clientMessageId !== requestId) throw new Error('中枢尚未确认本次消息');
     await draft.accept(requestId);
     if (S.draft === draft) {
@@ -2424,7 +2424,7 @@ function bind() {
     if (t.dataset.retryMessage) {
       const k = t.dataset.retryTarget;
       t.disabled = true;
-      post('/api/messages/retry', { id: t.dataset.retryMessage, agent: k, attempt: Number(t.dataset.retryAttempt) }, { 'X-Qunxi-Action': 'retry-message' })
+      post('/api/messages/retry', { id: t.dataset.retryMessage, agent: k, attempt: Number(t.dataset.retryAttempt) }, { 'X-Dwell-Action': 'retry-message' })
         .then(() => toast(`正在将这条消息重新提交给 ${agentName(k)}…`, 'info'))
         .catch((err) => { t.disabled = false; toast(`重试失败：${err.message}`, 'err'); });
       return;
@@ -2527,13 +2527,13 @@ function bind() {
     button.disabled = true;
     try {
       const query = new URLSearchParams({ownerQq: String(scope.ownerQq), groupId: String(scope.groupId)});
-      const response = await fetch(`/api/history/export?${query}`, { headers: {'X-Qunxi-Action':'history-export'}, cache: 'no-store' });
+      const response = await fetch(`/api/history/export?${query}`, { headers: {'X-Dwell-Action':'history-export'}, cache: 'no-store' });
       if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.error || `HTTP ${response.status}`); }
       const blob = await response.blob();
-      const count = response.headers.get('X-Qunxi-Export-Count');
+      const count = response.headers.get('X-Dwell-Export-Count');
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `qq-group-${scope.groupId}-${new Date().toISOString().slice(0, 10)}.md`;
+      a.download = `dwell-chat-${scope.groupId}-${new Date().toISOString().slice(0, 10)}.md`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       toast(`已导出${count == null ? '完整聊天记录' : ` ${count} 条完整聊天记录`}（图片为本地链接）`, 'ok', 5000);

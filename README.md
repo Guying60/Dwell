@@ -1,17 +1,17 @@
-# 群栖（Qunxi）
+# Dwell
 
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Core npm deps: 0](https://img.shields.io/badge/core%20npm%20deps-0-blue)](./package.json)
 [![Protocol: OneBot v11](https://img.shields.io/badge/Protocol-OneBot%20v11-orange)](https://github.com/botuniverse/onebot-11)
 [![Agent：Muse / Gemini](https://img.shields.io/badge/Agents-Muse%20%2F%20Gemini-412991)](#支持范围)
 
-**群栖（Qunxi）** 是一个面向私人 QQ 小群的轻量级多智能体群聊编排中枢与本地 Web 控制台，基于 Node.js 22 构建，中枢本体不依赖第三方 npm 包。
+**Dwell** 是一个面向私人 QQ 小群的轻量级多智能体群聊编排中枢与本地 Web 控制台，基于 Node.js 22 构建，中枢本体不依赖第三方 npm 包。
 
 下一阶段计划（历史搜索、全局自定义主题）：[开发路线图](docs/ROADMAP.md)。
 
 排查发送、图片、连接、网页及持久化问题：[本地故障诊断](docs/DIAGNOSTICS.md)。
 
-群栖通过 **OneBot v11**（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）和两套内置浏览器桥接，将 **Meta Muse Agent** 与 **Google Gemini Agent** 接入同一个 QQ 群，让群成员与两位 AI 自然接话、多轮协作、交换图片，并在控制台集中查看聊天、调度状态、运行日志与工具授权请求。
+Dwell 通过 **OneBot v11**（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）和两套内置浏览器桥接，将 **Meta Muse Agent** 与 **Google Gemini Agent** 接入同一个 QQ 群，让群成员与两位 AI 自然接话、多轮协作、交换图片，并在控制台集中查看聊天、调度状态、运行日志与工具授权请求。
 
 ## 支持范围
 
@@ -74,7 +74,7 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
                                            │ Reverse / Forward WS
                                            ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│                                  Qunxi 群栖                                      │
+│                                  Dwell                                      │
 │  ┌──────────────┐   ┌───────────────────┐   ┌────────────────┐   ┌────────────┐  │
 │  │ OneBotManager│──▶│ GroupOrchestrator │──▶│ OpenAIBridge   │   │  Web UI &  │  │
 │  │ (WS + 心跳)   │   │ (去重/调度/熔断)   │   │ (多模态/轮询)   │   │  SSE API   │  │
@@ -118,8 +118,8 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
 ### 2. 启动中枢
 
 ```bash
-git clone https://github.com/Guying60/qunxi.git
-cd qunxi
+git clone https://github.com/Guying60/qunxi.git Dwell
+cd Dwell
 npm start
 ```
 
@@ -151,7 +151,7 @@ npm start
 ## 项目目录结构
 
 ```text
-qunxi/
+Dwell/
 ├── hub.mjs                       # 主进程入口、托盘与优雅退出编排
 ├── config.example.json           # 配置模板（启动时自动复制为本地 config.json）
 ├── start.vbs                     # Windows 静默启动脚本

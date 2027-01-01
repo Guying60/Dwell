@@ -33,7 +33,7 @@ export async function runConfirmedControl(action, state, { confirm, post }) {
   const blocker = controlBlocker(action, state);
   if (blocker) throw new Error(blocker);
   if (!confirm(controlPrompt(action, state))) return { cancelled: true };
-  const grant = await post('/api/control/confirm', { action, scope }, { 'X-Qunxi-Action': 'control-confirm' });
+  const grant = await post('/api/control/confirm', { action, scope }, { 'X-Dwell-Action': 'control-confirm' });
   if (grant?.ok !== true || typeof grant.challenge !== 'string' || !grant.challenge) throw new Error('未取得有效确认，请重试');
-  return post(config.path, { ...config.body, challenge: grant.challenge }, { 'X-Qunxi-Action': `control-${action}` });
+  return post(config.path, { ...config.body, challenge: grant.challenge }, { 'X-Dwell-Action': `control-${action}` });
 }

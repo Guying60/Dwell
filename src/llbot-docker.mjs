@@ -192,8 +192,10 @@ export class LlbotDockerHelper {
       const { stdout } = await execFileAsync('docker', ['inspect', '--format', format, `llbot-${key}`], { windowsHide: true, timeout: 4000 });
       const [running, ports, dir, service] = stdout.trim().split('|').map(x => JSON.parse(x));
       const bindings = ports?.['3080/tcp'];
+      // Resolve directory junctions so existing containers remain associated
+      // with the same data after a Windows project directory rename.
       const sameDir = typeof dir === 'string' && (process.platform === 'win32'
-        ? path.resolve(dir).toLowerCase() === path.resolve(this.llbotDir).toLowerCase()
+        ? fs.realpathSync.native(dir).toLowerCase() === fs.realpathSync.native(this.llbotDir).toLowerCase()
         : path.resolve(dir) === path.resolve(this.llbotDir));
       if (!running || !sameDir || service !== `llbot-${key}` || bindings?.length !== 1 ||
           bindings[0].HostIp !== '127.0.0.1' || bindings[0].HostPort !== String(bot.webPort)) {

@@ -47,7 +47,7 @@ test('Hub rejects a foreign origin, arbitrary image URL, busy or unmanaged diagn
   const bridgeManager=Object.assign(new EventEmitter(),{getStatus:()=>({gemini:{managed,state:'running',pid:100,port:8765}})});
   const server=createHubServer({config,onebot,bridges,orchestrator,bridgeManager,setupService:{getStatus:()=>({}),dispose() {}}});
   const port=await listen(t,server), base=`http://127.0.0.1:${port}`;
-  const post=(body,origin=base)=>fetch(base+'/api/bridge/diagnose-image',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Qunxi-Action':'diagnose-generated-image'},body:JSON.stringify(body)});
+  const post=(body,origin=base)=>fetch(base+'/api/bridge/diagnose-image',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Dwell-Action':'diagnose-generated-image'},body:JSON.stringify(body)});
   assert.equal((await post({},'https://example.invalid')).status,403);
   assert.equal((await post({url:'https://example.invalid/image'})).status,400);
   managed=false;assert.equal((await post({})).status,409);managed=true;

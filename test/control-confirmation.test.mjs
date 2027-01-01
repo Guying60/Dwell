@@ -24,7 +24,7 @@ async function fixture(t){
   server.listen(0,'127.0.0.1');await once(server,'listening');
   t.after(async()=>{server.dispose();server.closeAllConnections?.();await new Promise(r=>server.close(r));f.orch.stop();});
   const base='http://127.0.0.1:'+server.address().port;
-  const post=(path,body,action,headers={})=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,...(action?{'X-Qunxi-Action':action}:{}),...headers},body:JSON.stringify(body)});
+  const post=(path,body,action,headers={})=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,...(action?{'X-Dwell-Action':action}:{}),...headers},body:JSON.stringify(body)});
   const confirm=(action,overrides={},headers={})=>post('/api/control/confirm',{action,scope,...overrides},'control-confirm',headers);
   const run=(action,challenge,headers={},extra={})=>action==='clear'?post('/api/setup/action',{action:'clear_chat',challenge,...extra},'control-clear',headers):
     action==='reset'?post('/api/action',{action:'reset',challenge,...extra},'control-reset',headers):post('/api/shutdown',{challenge,...extra},'control-shutdown',headers);

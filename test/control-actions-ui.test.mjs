@@ -19,7 +19,7 @@ test('second confirmation requests a single action-scoped challenge then uses ma
     const calls=[];
     const result=await runConfirmedControl(action,state(),{ confirm:()=>true, async post(url,body,headers){calls.push({url,body,headers}); if(calls.length===1)return {ok:true,challenge:'fixture-one-time'}; return {ok:true};} });
     assert.equal(result.ok,true);
-    assert.deepEqual(calls,[{url:'/api/control/confirm',body:{action,scope:{ownerQq:456,groupId:123}},headers:{'X-Qunxi-Action':'control-confirm'}},{url:expected[action][0],body:{...expected[action][1],challenge:'fixture-one-time'},headers:{'X-Qunxi-Action':`control-${action}`}}]);
+    assert.deepEqual(calls,[{url:'/api/control/confirm',body:{action,scope:{ownerQq:456,groupId:123}},headers:{'X-Dwell-Action':'control-confirm'}},{url:expected[action][0],body:{...expected[action][1],challenge:'fixture-one-time'},headers:{'X-Dwell-Action':`control-${action}`}}]);
   }
 });
 
@@ -49,7 +49,7 @@ test('prompts distinguish actual effects, including queued context versus histor
 test('dashboard uses full history export API and shared confirm path for all dangerous buttons', async () => {
   const src=await fs.readFile(new URL('../src/web/app.js',import.meta.url),'utf8');
   assert.match(src,/fetch\(`\/api\/history\/export\?\$\{query\}`/);
-  assert.match(src,/'X-Qunxi-Action':'history-export'/);
+  assert.match(src,/'X-Dwell-Action':'history-export'/);
   assert.match(src,/const blob = await response\.blob\(\)/);
   assert.match(src,/图片为本地链接/);
   assert.doesNotMatch(src,/const rows = S\.transcript\.filter\(\(m\) => m\.role !== 'system'\)/);
@@ -57,7 +57,7 @@ test('dashboard uses full history export API and shared confirm path for all dan
   const tray=await fs.readFile(new URL('../src/tray.ps1',import.meta.url),'utf8');
   assert.doesNotMatch(tray,/MessageBoxButtons\]::YesNo|确认关闭中枢/);
   assert.match(tray,/\/api\/control\/confirm/);
-  assert.match(tray,/'X-Qunxi-Action' = 'control-shutdown'/);
+  assert.match(tray,/'X-Dwell-Action' = 'control-shutdown'/);
   assert.match(tray,/if \(-not \$grant.ok -or -not \$grant.challenge\) \{ throw/);
   assert.match(tray,/if \(-not \$result.ok\) \{ throw/);
   assert.match(tray,/MessageBox\]::Show\(\$message, '未关闭中枢'[\s\S]*?return\s*\}/);

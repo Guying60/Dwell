@@ -37,7 +37,7 @@ function isLoopbackAddress(addr) {
 }
 
 function isLocalActionRequest(req, action) {
-  if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers['x-qunxi-action'] !== action) return false;
+  if (!isLoopbackAddress(req.socket.remoteAddress) || (req.headers['x-dwell-action'] ?? req.headers['x-qunxi-action']) !== action) return false;
   if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') return false;
   if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return false;
   try {
@@ -48,7 +48,7 @@ function isLocalActionRequest(req, action) {
 }
 
 function isLocalReadRequest(req, action) {
-  if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers['x-qunxi-action'] !== action) return false;
+  if (!isLoopbackAddress(req.socket.remoteAddress) || (req.headers['x-dwell-action'] ?? req.headers['x-qunxi-action']) !== action) return false;
   if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return false;
   try {
     const host = new URL('http://' + (req.headers.host || ''));

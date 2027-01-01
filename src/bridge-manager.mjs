@@ -108,7 +108,7 @@ export function prepareGeminiExtension(extDir, port, token) {
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'gemini-bridge');
   const next = [
-    '// Auto-managed by qq-agent-hub BridgeManager / SetupService.',
+    '// Auto-managed by Dwell BridgeManager / SetupService.',
     `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok, preferMode: 'agent' }, null, 2)};`,
     '',
   ].join('\n');
@@ -128,7 +128,7 @@ export function prepareMuseExtension(extDir, port, token) {
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'muse-local');
   const next = [
-    '// Auto-managed by qq-agent-hub BridgeManager / SetupService.',
+    '// Auto-managed by Dwell BridgeManager / SetupService.',
     `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok }, null, 2)};`,
     '',
   ].join('\n');

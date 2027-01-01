@@ -1,4 +1,4 @@
-// Auto-managed by qq-agent-hub BridgeManager / SetupService.
+// Auto-managed by Dwell BridgeManager / SetupService.
 export const DEFAULT_BRIDGE_CONFIG = {
   "enabled": true,
   "wsUrl": "ws://127.0.0.1:8765/ws",

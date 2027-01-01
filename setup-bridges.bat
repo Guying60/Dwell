@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title 初始化 QQ Agent Hub 本地配置与内置扩展检查
+title 初始化 Dwell 本地配置与内置扩展检查
 cd /d "%~dp0"
 
 where node >nul 2>nul

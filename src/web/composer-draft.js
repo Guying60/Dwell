@@ -3,6 +3,7 @@
 export const DRAFT_TTL = 30 * 24 * 60 * 60 * 1000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024 - 8192;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+// Keep the original browser storage namespace so Dwell upgrades retain drafts.
 
 export async function claimDraftTab(storage = sessionStorage, locks = navigator.locks, uuid = () => crypto.randomUUID()) {
   let id = storage.getItem('qunxi-draft-tab');

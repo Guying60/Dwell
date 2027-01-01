@@ -133,7 +133,7 @@ test('retry endpoint rejects foreign origin, arbitrary payload and stale attempt
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.dispose(); server.close(); server.closeAllConnections(); });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const post = (body, headers = {}) => fetch(base + '/api/messages/retry', {method:'POST', headers:{'Content-Type':'application/json','X-Qunxi-Action':'retry-message',Origin:base,...headers},body:JSON.stringify(body)});
+  const post = (body, headers = {}) => fetch(base + '/api/messages/retry', {method:'POST', headers:{'Content-Type':'application/json','X-Dwell-Action':'retry-message',Origin:base,...headers},body:JSON.stringify(body)});
   const data = { id:m.id, agent:'muse', attempt:m.deliveries.muse.attempt };
   assert.equal((await post(data, {Origin:'https://attacker.invalid'})).status, 403);
   assert.equal((await post({...data,text:'different content'})).status, 400);

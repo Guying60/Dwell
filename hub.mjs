@@ -123,7 +123,7 @@ server.on('error', (err) => {
 server.listen(port, host, () => {
   logger.info('hub', diagnostic('HUB_STARTUP', { result: 'listening', port }));
   console.log('======================================================');
-  console.log('  QQ 三人 Agent 小群中枢已启动 (零第三方依赖)');
+  console.log('  Dwell 已启动 (零第三方依赖)');
   console.log(`  本地控制台:     ${uiUrl}`);
   console.log(`  日志文件:       ${logger.getCurrentLogFile()}`);
   for (const [key, agentCfg] of Object.entries(config.agents)) {

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "QQ Agent Hub · Gemini Agent Bridge",
+  "name": "Dwell · Gemini Agent Bridge",
   "version": "1.0.5",
-  "description": "Self-owned local bridge connecting Google Gemini Agent (gemini.google.com/agent) to QQ Agent Hub with live approval controls.",
+  "description": "Self-owned local bridge connecting Google Gemini Agent (gemini.google.com/agent) to Dwell with live approval controls.",
   "permissions": [
     "tabs",
     "storage",

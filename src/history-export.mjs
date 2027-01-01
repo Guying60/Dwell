@@ -10,7 +10,7 @@ export async function streamHistoryExport(res, store, scope, origin) {
   let count = 0, imageCount = 0;
   const entries = store.exportEntries(scope);
   async function* markdown() {
-    yield `# QQ 三人群聊记录（群 ${scope.groupId}）\n导出时间：${fullTime(now)}\n\n图片以本地链接保留，需要中枢服务和原图片文件；未嵌入图片数据。\n\n`;
+    yield `# Dwell 群聊记录（群 ${scope.groupId}）\n导出时间：${fullTime(now)}\n\n图片以本地链接保留，需要中枢服务和原图片文件；未嵌入图片数据。\n\n`;
     for await (const message of entries) {
       if (message.role === 'system') continue;
       const images = (Array.isArray(message.images) ? message.images : []).flatMap(image => {
@@ -25,7 +25,7 @@ export async function streamHistoryExport(res, store, scope, origin) {
   }
   res.writeHead(200, {
     'Content-Type': 'text/markdown;charset=utf-8',
-    'Content-Disposition': `attachment; filename="qq-group-chat-${now.toISOString().slice(0, 10)}.md"`,
+    'Content-Disposition': `attachment; filename="dwell-chat-${now.toISOString().slice(0, 10)}.md"`,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
   });

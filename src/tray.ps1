@@ -25,7 +25,7 @@ $icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = $icon
-$tray.Text = "QQ 三人 Agent 小群中枢"
+$tray.Text = "Dwell"
 $tray.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -44,9 +44,9 @@ $miExit.Add_Click({
     $origin = ([Uri]$Url).GetLeftPart([UriPartial]::Authority)
     $cfg = Invoke-RestMethod -Method Get -Uri "$origin/api/config" -TimeoutSec 3
     $scope = @{ ownerQq = [long]$cfg.qq.owner_qq; groupId = [long]$cfg.qq.group_id }
-    $grant = Invoke-RestMethod -Method Post -Uri "$origin/api/control/confirm" -Headers @{ Origin = $origin; 'X-Qunxi-Action' = 'control-confirm' } -ContentType 'application/json' -Body (@{ action = 'shutdown'; scope = $scope } | ConvertTo-Json -Compress) -TimeoutSec 3
+    $grant = Invoke-RestMethod -Method Post -Uri "$origin/api/control/confirm" -Headers @{ Origin = $origin; 'X-Dwell-Action' = 'control-confirm' } -ContentType 'application/json' -Body (@{ action = 'shutdown'; scope = $scope } | ConvertTo-Json -Compress) -TimeoutSec 3
     if (-not $grant.ok -or -not $grant.challenge) { throw '未取得关闭确认凭证' }
-    $result = Invoke-RestMethod -Method Post -Uri "$origin/api/shutdown" -Headers @{ Origin = $origin; 'X-Qunxi-Action' = 'control-shutdown' } -ContentType 'application/json' -Body (@{ challenge = $grant.challenge } | ConvertTo-Json -Compress) -TimeoutSec 3
+    $result = Invoke-RestMethod -Method Post -Uri "$origin/api/shutdown" -Headers @{ Origin = $origin; 'X-Dwell-Action' = 'control-shutdown' } -ContentType 'application/json' -Body (@{ challenge = $grant.challenge } | ConvertTo-Json -Compress) -TimeoutSec 3
     if (-not $result.ok) { throw '中枢未确认关闭' }
   } catch {
     $message = '中枢未确认关闭，请在控制台检查是否仍有消息或授权正在处理。'

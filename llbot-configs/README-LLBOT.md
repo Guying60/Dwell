@@ -2,7 +2,7 @@
 
 给两个 QQ 备用小号分别挂上 **[LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)**，支持 **Docker Desktop 一键双开（推荐）** 和 **Windows 桌面版双开** 两种方式，任选其一即可。
 
-> 如 LuckyLilliaBot 后续提示需要签名服务 Auth Token，请按 LLBot WebUI 的登录提示配置，无需在群栖控制台重复输入。已有凭证保持不变。
+> 如 LuckyLilliaBot 后续提示需要签名服务 Auth Token，请按 LLBot WebUI 的登录提示配置，无需在Dwell控制台重复输入。已有凭证保持不变。
 
 ---
 
@@ -16,7 +16,7 @@
    - 拉起官方镜像 `linyuchen/llbot:latest` 的双容器（`llbot-muse` → `http://127.0.0.1:3081`，`llbot-gemini` → `http://127.0.0.1:3082`）。
 4. 点「复制 WebUI 密码」，再分别点两个小号的「扫码登录」进入 WebUI，粘贴密码登录后用手机 QQ 扫码即可自动连通！
 
-启用群栖「设置 → 断网恢复后自动快速登录（Docker）」后，曾在线的小号在检测到网络中断并恢复稳定时，会先等待 LLBot 自己重连；仍离线且保存的快速登录账号与配置一致时，才尝试一次 LLBot 原生快速登录。不需要额外保存 QQ 密码，必须有效的现有 WebUI 密码及快速登录缓存；如登录态失效或需要验证，请按界面提示手动登录。中枢重启期间未观测到的断网不触发自动登录。
+启用Dwell「设置 → 断网恢复后自动快速登录（Docker）」后，曾在线的小号在检测到网络中断并恢复稳定时，会先等待 LLBot 自己重连；仍离线且保存的快速登录账号与配置一致时，才尝试一次 LLBot 原生快速登录。不需要额外保存 QQ 密码，必须有效的现有 WebUI 密码及快速登录缓存；如登录态失效或需要验证，请按界面提示手动登录。中枢重启期间未观测到的断网不触发自动登录。
 
 ---
 

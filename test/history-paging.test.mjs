@@ -116,7 +116,7 @@ test('old delivery retry and image file survive beyond recent cache, startup rec
     assert.equal(orch.transcriptStore.findById(uncertain).deliveries.muse.state,'unknown');
     assert.equal(orch.getState().historyHasMore,true);
     const base='http://127.0.0.1:'+server.address().port;
-    const get=(query,headers={'X-Qunxi-Action':'history'})=>fetch(base+'/api/history?'+query,{headers});
+    const get=(query,headers={'X-Dwell-Action':'history'})=>fetch(base+'/api/history?'+query,{headers});
     assert.equal((await get('ownerQq=456&groupId=123',{})).status,403);
     assert.equal((await get('ownerQq=999&groupId=123')).status,409);
     const newest=await(await get('ownerQq=456&groupId=123&limit=999')).json();

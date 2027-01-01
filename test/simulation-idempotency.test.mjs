@@ -36,9 +36,9 @@ async function fixture(dir, waitFor = null) {
   server.listen(0,'127.0.0.1');await once(server,'listening');
   const base = 'http://127.0.0.1:'+server.address().port;
   const post = (payload,headers={})=>fetch(base+'/api/simulate',{
-    method:'POST',headers:{'Content-Type':'application/json','X-Qunxi-Action':'simulate-message',Origin:base,...headers},body:JSON.stringify(payload)
+    method:'POST',headers:{'Content-Type':'application/json','X-Dwell-Action':'simulate-message',Origin:base,...headers},body:JSON.stringify(payload)
   });
-  const get = (payload,headers={})=>fetch(base+'/api/simulate/status?'+new URLSearchParams({clientMessageId:payload.clientMessageId,clientCreatedAt:String(payload.clientCreatedAt),ownerQq:String(payload.scope.ownerQq),groupId:String(payload.scope.groupId)}),{headers:{'X-Qunxi-Action':'simulate-status',...headers}});
+  const get = (payload,headers={})=>fetch(base+'/api/simulate/status?'+new URLSearchParams({clientMessageId:payload.clientMessageId,clientCreatedAt:String(payload.clientCreatedAt),ownerQq:String(payload.scope.ownerQq),groupId:String(payload.scope.groupId)}),{headers:{'X-Dwell-Action':'simulate-status',...headers}});
   const close = async()=>{server.dispose();orchestrator.stop();server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));};
   const setScope = () => fetch(base+'/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({qq:{group_id:999}})});
   return {post,get,setScope,orchestrator,close,calls:()=>calls};
@@ -52,7 +52,7 @@ test('simulation idempotency covers concurrent refresh, images, scope and durabl
   let f=await fixture(dir,gate);
   t.after(async()=>{release();if(f)await f.close();fs.rmSync(dir,{recursive:true,force:true});});
   const msg=body('fixture with image',[{filename:'sample.png',dataUrl:png}]);
-  assert.equal((await f.get(msg,{'X-Qunxi-Action':'wrong'})).status,403);
+  assert.equal((await f.get(msg,{'X-Dwell-Action':'wrong'})).status,403);
   assert.equal((await f.get(msg,{'Sec-Fetch-Site':'cross-site'})).status,403);
   assert.equal((await f.post(msg,{Origin:'https://attacker.invalid'})).status,403);
   assert.equal((await (await f.get(msg)).json()).state,'not_found');

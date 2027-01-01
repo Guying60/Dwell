@@ -284,7 +284,7 @@ test('end-to-end: dual NapCat dedup, 3-way banter, anti-loop circuit breaker, [P
   const indexRes = await fetch(`http://127.0.0.1:${hubPort}/`);
   assert.equal(indexRes.status, 200);
   assert.match(indexRes.headers.get('content-type') || '', /text\/html/);
-  assert.match(await indexRes.text(), /Agent Hub/);
+  assert.match(await indexRes.text(), /Dwell/);
 
   const cssRes = await fetch(`http://127.0.0.1:${hubPort}/styles.css`);
   assert.equal(cssRes.status, 200);
@@ -408,13 +408,13 @@ test('end-to-end: dual NapCat dedup, 3-way banter, anti-loop circuit breaker, [P
   await waitUntil(() => !orchestrator.extensionReloadBlocker(), 'step9 idle');
   const controlBase = 'http://127.0.0.1:' + hubPort;
   const confirmed = await fetch(controlBase + '/api/control/confirm', {
-    method: 'POST', headers: {'Content-Type':'application/json', 'X-Qunxi-Action':'control-confirm', Origin:controlBase},
+    method: 'POST', headers: {'Content-Type':'application/json', 'X-Dwell-Action':'control-confirm', Origin:controlBase},
     body: JSON.stringify({action:'shutdown',scope:{ownerQq:config.qq.owner_qq,groupId:config.qq.group_id}})
   });
   assert.equal(confirmed.status, 200);
   const {challenge} = await confirmed.json();
   const sdRes = await fetch(controlBase + '/api/shutdown', {
-    method: 'POST', headers: {'Content-Type':'application/json', 'X-Qunxi-Action':'control-shutdown', Origin:controlBase},
+    method: 'POST', headers: {'Content-Type':'application/json', 'X-Dwell-Action':'control-shutdown', Origin:controlBase},
     body: JSON.stringify({challenge})
   }).then(r=>r.json());
   assert.equal(sdRes.ok, true);

@@ -56,5 +56,5 @@ test('UI uses exclusive cursor, stable scroll anchor, bounded window and read-on
   assert.match(source,/mergeReconnect\(S\.transcript/);
   assert.match(source,/S\.historyDetached\) \{ void loadLatestHistory\(\); return; \}/);
   assert.match(markup,/id="historyMore"/);
-  assert.match(source,/headers: \{ 'X-Qunxi-Action': 'history' \}/);
+  assert.match(source,/headers: \{ 'X-Dwell-Action': 'history' \}/);
 });

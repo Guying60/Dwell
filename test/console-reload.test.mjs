@@ -25,7 +25,7 @@ async function fixture(t) {
   t.after(() => { server.dispose(); server.close(); server.closeAllConnections(); orchestrator.stop(); onebot.stop(); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const post = (body = { agent: 'muse' }, headers = {}, pathname = '/api/bridge/reload-extension') => fetch(base + pathname, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Qunxi-Action': 'reload-extension', Origin: base, ...headers }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dwell-Action': 'reload-extension', Origin: base, ...headers }, body: JSON.stringify(body),
   });
   return { base, store, orchestrator, calls, post };
 }
@@ -33,7 +33,7 @@ async function fixture(t) {
 test('reload endpoint permits only explicit same-origin local UI action and idle managed named bridge', async t => {
   const f = await fixture(t);
   assert.equal((await f.post(undefined, { Origin: 'https://attacker.invalid' })).status, 403);
-  assert.equal((await f.post(undefined, { 'X-Qunxi-Action': 'other' })).status, 403);
+  assert.equal((await f.post(undefined, { 'X-Dwell-Action': 'other' })).status, 403);
   assert.equal((await f.post(undefined, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
   assert.equal((await f.post({ agent: 'other' })).status, 400);
   assert.equal((await f.post({ agent: 'muse', target: 'https://other.invalid' })).status, 400);

@@ -219,7 +219,7 @@ export function createGeminiAgentDaemon({
   port = Number(process.env.GEMINI_BRIDGE_PORT || 8765),
   token = process.env.GEMINI_BRIDGE_TOKEN || 'gemini-bridge',
   attachmentsDir = process.env.GEMINI_BRIDGE_ATTACHMENTS_DIR ||
-    path.join(os.tmpdir(), 'qq-agent-hub-gemini-attachments'),
+    path.join(os.tmpdir(), 'dwell-gemini-attachments'),
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
   logger = (...args) => console.error('[gemini-agent-bridge]', ...args),

@@ -33,12 +33,12 @@ test('web request receipt, draft poll and confirmed-control diagnostics are corr
   t.after(async () => { logger.off('entry', capture); server.dispose(); orchestrator.stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const payload = { scope, clientMessageId: randomUUID(), clientCreatedAt: Date.now(), text: 'PRIVATE_FIXTURE_BODY_NEVER_LOG' };
-  const post = (route, body, action, headers = {}) => fetch(base + route, { method: 'POST', body: JSON.stringify(body), headers: { Origin: base, 'Content-Type': 'application/json', 'X-Qunxi-Action': action, ...headers } });
+  const post = (route, body, action, headers = {}) => fetch(base + route, { method: 'POST', body: JSON.stringify(body), headers: { Origin: base, 'Content-Type': 'application/json', 'X-Dwell-Action': action, ...headers } });
   const accepted = await (await post('/api/simulate', payload, 'simulate-message')).json();
   assert.equal(accepted.accepted, true);
   assert.equal((await post('/api/simulate', payload, 'simulate-message')).status, 200);
   const url = '/api/simulate/status?' + new URLSearchParams({ ...scope, clientMessageId: payload.clientMessageId, clientCreatedAt: payload.clientCreatedAt, secret: 'PRIVATE_QUERY_NEVER_LOG' });
-  for (let i = 0; i < 5; i++) assert.equal((await fetch(base + url, { headers: { 'X-Qunxi-Action': 'simulate-status' } })).status, 200);
+  for (let i = 0; i < 5; i++) assert.equal((await fetch(base + url, { headers: { 'X-Dwell-Action': 'simulate-status' } })).status, 200);
   assert.equal((await post('/api/control/confirm', { action: 'reset', scope }, 'control-confirm', { Origin: 'https://example.invalid' })).status, 403);
   const confirmation = await (await post('/api/control/confirm', { action: 'reset', scope }, 'control-confirm')).json();
   assert.ok(confirmation.challenge);

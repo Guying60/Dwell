@@ -278,7 +278,7 @@ export function createMuseAgentDaemon({
   port = Number(process.env.MUSE_BRIDGE_PORT || process.env.MUSE_SHIM_PORT || 8787),
   token = process.env.MUSE_BRIDGE_TOKEN ?? 'muse-local',
   attachmentsDir = process.env.MUSE_BRIDGE_ATTACHMENTS_DIR ||
-    path.join(os.tmpdir(), 'qq-agent-hub-muse-attachments'),
+    path.join(os.tmpdir(), 'dwell-muse-attachments'),
   models = DEFAULT_MODELS,
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
