@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.8';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.9';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;

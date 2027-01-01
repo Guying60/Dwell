@@ -101,8 +101,8 @@ export function normalizeConfig(raw) {
   r.proactive_bot_to_bot = r.proactive_bot_to_bot !== undefined ? Boolean(r.proactive_bot_to_bot) : true;
   r.max_bot_hops = clampInt(r.max_bot_hops, 0, 20, 3);
   r.debounce_ms = clampInt(r.debounce_ms, 0, 15000, 2500);
-  r.send_delay_min_ms = clampInt(r.send_delay_min_ms, 0, 60000, 1500);
-  r.send_delay_max_ms = clampInt(r.send_delay_max_ms, r.send_delay_min_ms, 60000, Math.max(r.send_delay_min_ms, 3500));
+  r.send_delay_min_ms = clampInt(r.send_delay_min_ms, 0, 60000, 0);
+  r.send_delay_max_ms = clampInt(r.send_delay_max_ms, r.send_delay_min_ms, 60000, r.send_delay_min_ms);
   r.max_chunk_chars = clampInt(r.max_chunk_chars, 0, 10000, 800);
   r.max_unread_context = clampInt(r.max_unread_context, 1, 100, 12);
 

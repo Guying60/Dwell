@@ -56,8 +56,8 @@
     "proactive_bot_to_bot": true,
     "max_bot_hops": 3,
     "debounce_ms": 2500,
-    "send_delay_min_ms": 1500,
-    "send_delay_max_ms": 3500,
+    "send_delay_min_ms": 0,
+    "send_delay_max_ms": 0,
     "max_chunk_chars": 800,
     "max_unread_context": 12
   }

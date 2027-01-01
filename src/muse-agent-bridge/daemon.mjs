@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.8';
-const EXPECTED_EXTENSION_VERSION = '1.0.8';
+const BRIDGE_VERSION = '1.0.9';
+const EXPECTED_EXTENSION_VERSION = '1.0.9';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -43,7 +43,7 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
+  'generation_observed', 'generation_state', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'reply_finished', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
@@ -52,7 +52,7 @@ const RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','R
 export function formatTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
   const result = { taskId: msg.taskId, stage: msg.stage };
-  for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId', 'queueWaitMs', 'queuedTurns', 'inputChars', 'replyChars', 'attachmentCount', 'approvalCount', 'timeoutMs']) {
+  for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'stableMs', 'tabId', 'queueWaitMs', 'queuedTurns', 'inputChars', 'replyChars', 'attachmentCount', 'approvalCount', 'timeoutMs']) {
     if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
   }
   if (['image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'media_captured'].includes(msg.stage)) {

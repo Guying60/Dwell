@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.8';
+  const CONTENT_VERSION = '1.0.9';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -1248,6 +1248,7 @@
       const startAt = Date.now();
       let deadline = startAt + timeoutMs;
       let sawGeneration = false;
+      let prevGenerating = null;
       let sawAnchor = false;
       let sawNewContent = false;
       let lastCombinedText = '';
@@ -1275,6 +1276,10 @@
         const now = Date.now();
         const generating = isMuseGenerating();
         if (generating && !sawGeneration) trace('generation_observed');
+        if (prevGenerating !== generating) {
+          prevGenerating = generating;
+          trace('generation_state', { generating });
+        }
         if (generating) sawGeneration = true;
 
         const msgs = collectMuseMessages();
@@ -1359,15 +1364,17 @@
         else if(!mediaWait.waiting)blocker='WAKE_PASS_OR_DEADLINE';
         const waitingForCardSource=hasPendingCard&&!blocker;
         if(waitingForCardSource)imageSourceSince??=now;else imageSourceSince=null;
-        const idleMs=now-lastChangeAt,quietThreshold=sawGeneration?1400:2200;
+        const idleMs=now-lastChangeAt;
+        const fastTextSettle=sawGeneration&&!imageExpected&&media.candidates===0&&media.generatedCards===0;
+        const quietThreshold=fastTextSettle?650:sawGeneration?1400:2200;
         if(!blocker){if(wakeCount>=2)blocker='WAKE_BUDGET';else if(cooldownMs>0)blocker='WAKE_COOLDOWN';else if(!sawNewContent||idleMs<quietThreshold||imageSourceSince==null||now-imageSourceSince<1500)blocker='WAKE_SETTLING';}
         if(hasPendingCard){
           lastWakeGate=gates;lastWakeCounters=counters;lastWakeBlockCode=blocker||'';
           if(blocker)traceWakeBlocked(blocker,gates,counters);
         }
-        if(resolved.nextUser)break;
+        if(resolved.nextUser){trace('reply_finished',{stableMs:idleMs,generating,anchored:resolved.anchored});break;}
         if(!generating&&sawNewContent&&idleMs>=quietThreshold){
-          if(!mediaWait.waiting)break;
+          if(!mediaWait.waiting){trace('reply_finished',{stableMs:idleMs,generating:false,anchored:resolved.anchored});break;}
           if(firstMediaOrTextAt==null)firstMediaOrTextAt=now;
           if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{...counters,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
           if(waitingForCardSource&&!blocker){
@@ -1378,7 +1385,7 @@
           }
         }
 
-        await waitNextTick(300, ctrl.signal);
+        await waitNextTick(!generating && sawNewContent && fastTextSettle ? 150 : 300, ctrl.signal);
       }
 
       // Final read from anchored assistant bubbles

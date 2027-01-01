@@ -132,3 +132,27 @@ test('real reply keeps replying active across send_delay until the message is pu
   assert.equal(events.slice(msgIdx + 1).some(e => e.type === 'state' && !e.payload.agents.gemini.replying), true);
   assert.equal(orch.getState().agents.gemini.replying, false);
 });
+
+test('web UI receives AI reply immediately without waiting for slow QQ forwarding; failure downgrades source', async t => {
+  let releaseQq;
+  const onebot = Object.assign(new EventEmitter(), {
+    getStatus: () => ({ gemini: { connected: true, qqOnline: true } }),
+    isConnected: () => true,
+    async sendGroupMessage() { return await new Promise((resolve, reject) => { releaseQq = { resolve, reject }; }); },
+  });
+  const config = { qq:{ group_id:123, owner_qq:456, owner_name:'fixture' }, agents:{ muse:{display_name:'Muse',qq:101}, gemini:{display_name:'Gemini',qq:102} }, routing:{ default_first_responder:'gemini', proactive_bot_to_bot:false, debounce_ms:0, send_delay_min_ms:0, send_delay_max_ms:0 } };
+  const bridges = { muse:{isBusy:false}, gemini:{isBusy:false, async sendTurn(){ return { text:'立刻推送到网页', images:[] }; }} };
+  const orch = new GroupOrchestrator({ config, onebot, bridges });
+  t.after(() => orch.stop());
+  const events = [];
+  orch.on('hub_event', e => events.push(e));
+  const pending = orch.handleSimulatedOwnerMessage('hi');
+  while (!releaseQq) await new Promise(r => setImmediate(r));
+  // Before QQ OneBot resolves, Web UI has already received the AI message and cleared replying.
+  assert.ok(events.some(e => e.type === 'message' && e.payload.role === 'gemini' && e.payload.text === '立刻推送到网页'));
+  assert.equal(orch.getState().agents.gemini.replying, false);
+  releaseQq.reject(new Error('qq timeout'));
+  await pending;
+  const stored = orch.transcript.find(e => e.role === 'gemini');
+  assert.equal(stored.source, 'web_only+orchestrator');
+});

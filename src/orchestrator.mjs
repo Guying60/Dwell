@@ -1002,6 +1002,7 @@ export class GroupOrchestrator extends EventEmitter {
     replyText,
     { source, allowFollowUp, isBotToBotTurn, epoch, images = [], consumeUpToSeq = null, turnId = randomUUID(), onBeforeStateEmit = null },
   ) {
+    const deliveryStartedAt = Date.now();
     const agentCfg = this.config.agents[agentKey];
     const chunks = splitMessage(replyText, this.config.routing.max_chunk_chars);
     if (chunks.length === 0 && images.length === 0) {
@@ -1012,7 +1013,10 @@ export class GroupOrchestrator extends EventEmitter {
     const minD = this.config.routing.send_delay_min_ms;
     const maxD = Math.max(minD, this.config.routing.send_delay_max_ms);
     const delayMs = maxD > 0 ? Math.floor(minD + Math.random() * (maxD - minD)) : 0;
-    if (delayMs > 0) await sleep(delayMs);
+    if (delayMs > 0) {
+      routeDiag('REPLY_DELIVERY', { agent: agentKey, turnId, stage: 'send_delay', elapsedMs: delayMs });
+      await sleep(delayMs);
+    }
 
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
       return { published: false, followUpKey: null };
@@ -1029,9 +1033,41 @@ export class GroupOrchestrator extends EventEmitter {
       .map((img) => (img?.id && this.mediaStore ? this.mediaStore.resolveFile(img.id) : null))
       .filter(Boolean);
 
+    // Publish to the local Web console immediately instead of blocking behind QQ OneBot round-trips.
+    const willTryQq = this._canTryQq(agentKey);
+    const now = Date.now();
+    const displayBody = replyText || '[图片]';
+    const entry = this._recordTranscript({
+      role: agentKey,
+      senderName: agentCfg.display_name,
+      text: displayBody,
+      images,
+      timestamp: now,
+      source: willTryQq ? `qq+${source}` : `web_only+${source}`,
+    });
+
+    this._pushUnreadToOthers(agentKey, {
+      senderRole: agentKey,
+      senderName: agentCfg.display_name,
+      text: displayBody,
+      images,
+      timestamp: now,
+    });
+
+    onBeforeStateEmit?.();
+    this._emitEvent('state', this.getState());
+    routeDiag('REPLY_DELIVERY', {
+      agent: agentKey,
+      turnId,
+      stage: 'web_published',
+      historySeq: entry.historySeq,
+      elapsedMs: Date.now() - deliveryStartedAt,
+      imageCount: images.length,
+    });
+
     let deliveredToQq = false;
     routeDiag('QQ_FORWARD',{agent:agentKey,turnId,stage:'prepared',imageCount:sendableImages.length,count:images.length,chunkCount:chunks.length});
-    if (this._canTryQq(agentKey)) {
+    if (willTryQq) {
       const sendList = chunks.length > 0 ? chunks : [''];
       for (let i = 0; i < sendList.length; i += 1) {
         const chunkText = sendList[i];
@@ -1066,30 +1102,23 @@ export class GroupOrchestrator extends EventEmitter {
           if (!this._canTryQq(agentKey)) break;
         }
       }
+      if (!deliveredToQq) {
+        entry.source = `web_only+${source}`;
+        this.transcriptStore.update([entry]);
+        if (!this._stopped) this._emitEvent('state', this.getState());
+      }
     }
 
     routeDiag('QQ_FORWARD',{agent:agentKey,turnId,stage:'complete',result:deliveredToQq?'qq_sent':'web_only',imageCount:images.length});
-    const now = Date.now();
-    const displayBody = replyText || '[图片]';
-    this._recordTranscript({
-      role: agentKey,
-      senderName: agentCfg.display_name,
-      text: displayBody,
-      images,
-      timestamp: now,
-      source: deliveredToQq ? `qq+${source}` : `web_only+${source}`,
+    routeDiag('REPLY_DELIVERY', {
+      agent: agentKey,
+      turnId,
+      stage: 'complete',
+      result: deliveredToQq ? 'qq_sent' : 'web_only',
+      elapsedMs: Date.now() - deliveryStartedAt,
+      count: chunks.length,
+      imageCount: images.length,
     });
-
-    this._pushUnreadToOthers(agentKey, {
-      senderRole: agentKey,
-      senderName: agentCfg.display_name,
-      text: displayBody,
-      images,
-      timestamp: now,
-    });
-
-    onBeforeStateEmit?.();
-    this._emitEvent('state', this.getState());
 
     let followUpKey = null;
     if (allowFollowUp && this.config.routing.proactive_bot_to_bot && !this.config.routing.paused) {
@@ -1401,6 +1430,7 @@ export class GroupOrchestrator extends EventEmitter {
     this.transcriptStore.append(entry);
     routeDiag('MESSAGE_STORED',{historySeq:entry.historySeq,agent:['muse','gemini'].includes(entry.role)?entry.role:undefined,source:entry.source,imageCount:entry.images?.length||0,textLength:entry.text?.length||0});
     this._emitEvent('message', entry);
+    return entry;
   }
 
   recordSystemNotice(text, level = 'info', extra = {}) {
