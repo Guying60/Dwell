@@ -34,6 +34,25 @@ const HEARTBEAT_TIMEOUT_MS = 45_000;
 const MAX_JSON_BODY_BYTES = 24 * 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
 
+const TURN_DIAG_STAGES = new Set([
+  'daemon_dispatched','worker_received','tab_selected','content_dispatched','content_received','composer_ready',
+  'submit_attempt','anchor_observed','first_fresh_reply','generation_state','pass_candidate','pass_quiet_wait',
+  'approval_wait','reply_finished','reply_deadline','reply_timeout','content_done','content_error',
+  'worker_error','daemon_done','daemon_error','daemon_timeout','socket_lost',
+]);
+export function formatGeminiTurnDiagnostic(msg) {
+  if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !TURN_DIAG_STAGES.has(msg.stage)) return null;
+  const data = { taskId: msg.taskId, stage: msg.stage };
+  for (const key of ['elapsedMs','stableMs','pendingImages']) {
+    if (Number.isSafeInteger(msg[key]) && msg[key] >= 0 && msg[key] < 86400000) data[key] = msg[key];
+  }
+  for (const key of ['active','frozen','discarded','inputReady','sendButton','anchored','pass','stalePass','approval','generating','stop','progress','historicalStop','historicalProgress','currentProgress']) {
+    if (typeof msg[key] === 'boolean') data[key] = msg[key];
+  }
+  if (typeof msg.code === 'string' && /^[A-Z0-9_]{1,48}$/.test(msg.code)) data.code = msg.code;
+  return 'TURN_DIAG ' + JSON.stringify(data);
+}
+
 function isLoopbackAddr(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
@@ -304,6 +323,13 @@ export function createGeminiAgentDaemon({
     extMeta.lastSeenAt = Date.now();
 
     // Only the extension's content-side explicit native user-message proof counts.
+    if (msg.type === 'TURN_DIAGNOSTIC') {
+      if (activeTurn?.taskId === msg.taskId) {
+        const line = formatGeminiTurnDiagnostic(msg);
+        if (line) logger(line);
+      }
+      return;
+    }
     if (msg.type === 'TURN_DELIVERY' && msg.state === 'anchored') {
       receipts.byTaskUpdate(msg.taskId, 'anchored');
       return;
@@ -362,6 +388,7 @@ export function createGeminiAgentDaemon({
 
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
+      logger(formatGeminiTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt }));
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
@@ -373,6 +400,7 @@ export function createGeminiAgentDaemon({
 
     if (msg.type === 'TASK_ERROR' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
+      logger(formatGeminiTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_error', elapsedMs: Date.now() - turn.startedAt, code: msg.code }));
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.code === 'AUTH_REQUIRED') extMeta.authState = 'UNAUTHENTICATED';
@@ -387,6 +415,7 @@ export function createGeminiAgentDaemon({
   }
 
   function detachExtension(reason = 'disconnected', { preserveActiveTurn = false } = {}) {
+    if (activeTurn) logger(formatGeminiTurnDiagnostic({ taskId: activeTurn.taskId, stage: 'socket_lost', elapsedMs: Date.now() - activeTurn.startedAt }));
     const prev = extConn;
     extConn = null;
     if (prev && prev.readyState !== 'CLOSED') {
@@ -416,6 +445,7 @@ export function createGeminiAgentDaemon({
   function executeTurn(prompt, files, timeoutMs, receipt) {
     return new Promise((resolve, reject) => {
       const taskId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      const startedAt = Date.now();
       if (!extConn || extConn.readyState !== 'OPEN') {
         receipts.update(receipt, 'not_sent', 'EXTENSION_DISCONNECTED');
       } else {
@@ -436,6 +466,7 @@ export function createGeminiAgentDaemon({
 
       const timer = setTimeout(() => {
         if (activeTurn?.taskId === taskId) {
+          logger(formatGeminiTurnDiagnostic({ taskId, stage: 'daemon_timeout', elapsedMs: Date.now() - startedAt, code: 'TIMEOUT' }));
           activeTurn = null;
           try {
             sendToExtension({ type: 'CANCEL_TASK', taskId });
@@ -445,7 +476,8 @@ export function createGeminiAgentDaemon({
       }, timeoutMs + 5000);
       timer.unref?.();
 
-      activeTurn = { taskId, resolve, reject, timer };
+      activeTurn = { taskId, resolve, reject, timer, startedAt };
+      logger(formatGeminiTurnDiagnostic({ taskId, stage: 'daemon_dispatched', elapsedMs: Date.now() - startedAt }));
     });
   }
 

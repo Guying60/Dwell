@@ -472,13 +472,18 @@ async function handleDaemonMessage(raw) {
       return;
     }
     const { taskId, prompt, files, timeoutMs } = msg;
+    const startedAt = Date.now();
+    const diagnose = (stage, fields = {}) => sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - startedAt, ...fields });
+    diagnose('worker_received');
     let contentDispatched = false;
     try {
       const tab = await findGeminiTab({ openIfMissing: true });
+      diagnose('tab_selected', { active: Boolean(tab.active), frozen: Boolean(tab.frozen), discarded: Boolean(tab.discarded) });
       if (tab.frozen) throw Object.assign(new Error('Gemini page frozen'), { code: 'TAB_FROZEN' });
       if (deliveredTaskIds.has(taskId)) return;
       startTurnTicker(taskId, tab.id, timeoutMs);
       contentDispatched = true;
+      diagnose('content_dispatched');
       const res = await sendToTabContent(tab.id, {
         type: 'RUN_TURN',
         taskId,
@@ -508,6 +513,7 @@ async function handleDaemonMessage(raw) {
         pageMode: activeTabInfo.pageMode,
       });
     } catch (err) {
+      diagnose('worker_error', { code: err?.code || 'EXTENSION_EXEC_ERROR' });
       emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err), contentDispatched ? 'unknown' : 'not_sent');
     } finally {
       stopTurnTicker(taskId);
@@ -663,6 +669,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return result;
     })().then(sendResponse).catch(() => sendResponse({ ok: false, code: 'fetch' })).finally(() => { task.imageInFlight = false; });
     return true;
+  }
+  if (msg?.type === 'CONTENT_TURN_DIAGNOSTIC' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id && sender?.tab?.id != null) {
+    // Daemon applies an exact allowlist; never include DOM, text, URLs or arbitrary payloads.
+    sendWs({ ...msg, type: 'TURN_DIAGNOSTIC' });
+    sendResponse({ ok: true });
+    return false;
   }
   if (msg?.type === 'CONTENT_TURN_DELIVERY' && msg.state === 'anchored' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id) {
     sendWs({ type: 'TURN_DELIVERY', taskId: msg.taskId, state: 'anchored' });

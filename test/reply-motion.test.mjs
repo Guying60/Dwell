@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import { GroupOrchestrator } from '../src/orchestrator.mjs';
+import { animateLiveBatch, replyingAgents } from '../src/web/message-motion.js';
+
+function fixture(t, sendTurn) {
+  const onebot = Object.assign(new EventEmitter(), { getStatus:()=>({}), isConnected:()=>false, async sendGroupMessage(){ throw new Error('PASS must not be forwarded'); } });
+  const config = { qq:{ group_id:123, owner_qq:456, owner_name:'fixture' }, agents:{ muse:{display_name:'Muse',qq:101}, gemini:{display_name:'Gemini',qq:102} }, routing:{ default_first_responder:'gemini', proactive_bot_to_bot:false, debounce_ms:0, send_delay_min_ms:0, send_delay_max_ms:0 } };
+  const bridges={muse:{isBusy:false},gemini:{isBusy:false,sendTurn}};
+  const orch=new GroupOrchestrator({config,onebot,bridges});
+  t.after(()=>orch.stop());
+  const events=[];
+  orch.on('hub_event',event=>events.push(event));
+  return {orch,bridges,events};
+}
+
+test('short PASS clears replying at bridge acknowledgement before silent turn is published; no AI message', async t => {
+  let release;
+  const f=fixture(t, async () => new Promise(r=>{ release=r; }));
+  const pending=f.orch.handleSimulatedOwnerMessage('fixture');
+  while(!release) await new Promise(r=>setImmediate(r));
+  assert.equal(f.orch.getState().agents.gemini.replying,true);
+  release({text:'[PASS]',images:[]});
+  await pending;
+  assert.equal(f.orch.getState().agents.gemini.replying,false);
+  assert.equal(f.orch.getState().agents.gemini.busy,false);
+  const silentEvent=f.events.findIndex(e=>e.type==='message'&&e.payload.role==='system'&&e.payload.text.includes('[PASS]'));
+  assert.ok(silentEvent>=0);
+  const started=f.events.findIndex(e=>e.type==='state'&&e.payload.agents.gemini.replying);
+  assert.ok(started>=0 && started<silentEvent);
+  assert.ok(f.events.slice(started+1,silentEvent).some(e=>e.type==='state'&&!e.payload.agents.gemini.replying));
+  assert.equal(f.orch.transcript.some(e=>e.role==='gemini'),false);
+});
+
+test('replying terminal is emitted even if a receipt handler throws after bridge resolves', async t => {
+  const f=fixture(t, async (_prompt,_images,opts) => ({ text:'[PASS]', images:[], deliveryStatus:{request_id:opts.requestId,state:'anchored'} }));
+  const original=f.orch.transcriptStore.update.bind(f.orch.transcriptStore);
+  let thrown=false;
+  f.orch.transcriptStore.update=(entries,opts)=>{
+    if (!thrown && entries.some(e=>e.deliveries.gemini.state==='delivered')) { thrown=true; throw Error('fixture receipt write error'); }
+    return original(entries,opts);
+  };
+  await f.orch.handleSimulatedOwnerMessage('fixture');
+  assert.equal(thrown,true);
+  assert.equal(f.orch.getState().agents.gemini.replying,false);
+  assert.ok(f.events.some(e=>e.type==='state'&&e.payload.agents.gemini.replying));
+  assert.equal(f.events.filter(e=>e.type==='state').at(-1).payload.agents.gemini.replying,false);
+});
+
+test('bridge failure/timeout and pre-call approval exception cannot leave a stuck reply indicator', async t => {
+  let calls=0;
+  const f=fixture(t, async () => { calls++; throw Error('fixture timeout'); });
+  await f.orch.handleSimulatedOwnerMessage('fixture timeout');
+  assert.equal(f.orch.getState().agents.gemini.replying,false);
+  const original=f.orch.approvals.poke.bind(f.orch.approvals);
+  let once=true;
+  f.orch.approvals.poke=(key)=>{ if(once){once=false;throw Error('fixture approval poll');} return original(key); };
+  await f.orch.handleSimulatedOwnerMessage('fixture approval');
+  assert.equal(calls,1);
+  assert.equal(f.orch.getState().agents.gemini.replying,false);
+  assert.equal(f.orch.getState().agents.gemini.busy,false);
+});
+
+test('UI distinguishes actual replies from busy reloads or probes and does not show stale state during reconnect', () => {
+  const agents={ muse:{busy:true,replying:false,reloading_extension:true}, gemini:{busy:true,replying:false} };
+  assert.deepEqual(replyingAgents(agents,{connected:true,ready:true}),[]);
+  agents.gemini.replying=true;
+  assert.deepEqual(replyingAgents(agents,{connected:true,ready:true}).map(([k])=>k),['gemini']);
+  assert.deepEqual(replyingAgents(agents,{connected:false,ready:false}),[]);
+  assert.deepEqual(replyingAgents(agents,{connected:true,ready:false}),[]);
+});
+
+test('only a small visible live tail batch animates; history, large reconnect and reduced motion do not', async () => {
+  const base={following:true,visible:true,count:1,reducedMotion:false};
+  assert.equal(animateLiveBatch(base),true);
+  for(const patch of [{following:false},{visible:false},{count:5},{count:0},{reducedMotion:true}]) assert.equal(animateLiveBatch({...base,...patch}),false);
+  const src=await fs.readFile(new URL('../src/web/app.js',import.meta.url),'utf8');
+  const css=await fs.readFile(new URL('../src/web/styles.css',import.meta.url),'utf8');
+  assert.match(src,/appendEntry\(m, false, fragment\)/);
+  assert.match(src,/appendEntry\(m, animate\)/);
+  assert.match(src,/replyingAgents\(S\.state\?\.agents/);
+  assert.match(css,/@keyframes messageArrival/);
+  assert.match(css,/\.message-enter \{ animation: messageArrival 340ms/);
+  assert.match(css,/prefers-reduced-motion: reduce/);
+  assert.match(css,/\.delivery-retry/);
+});

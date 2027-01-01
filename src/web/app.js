@@ -2,6 +2,7 @@
 import { md } from './markdown.js';
 import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
 import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
+import { animateLiveBatch, replyingAgents } from './message-motion.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -498,7 +499,7 @@ function appendEntry(m, live, target = el.list) {
     const out = role === 'owner';
     const src = sourceTag(m.source);
     const group = h(`
-      <div class="mg ${out ? 'out' : 'in'}${live ? ' anim' : ''}" style="${toneStyle(role)}">
+      <div class="mg ${out ? 'out' : 'in'}${live ? ' message-group-enter' : ''}" style="${toneStyle(role)}">
         ${avatar(role, m.senderName, { qq: m.senderQq })}
         <div class="mg-body">
           <div class="mg-meta">
@@ -517,12 +518,13 @@ function appendEntry(m, live, target = el.list) {
     : '';
   const showTxt = m.text && !(imgs && m.text.trim() === '[图片]');
   const bubble = h(
-    `<div class="bubble${live && grouped ? ' anim' : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
+    `<div class="bubble${live ? ' message-enter' : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
       showTxt ? `<div class="txt">${md(m.text)}</div>` : ''
     }${imgs}${m.deliveries ? `<div class="delivery-status">${deliveryMarkup(m)}</div>` : ''}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
   );
   bubble._raw = m.text;
   body.append(bubble);
+  if (live) bubble.addEventListener('animationend', () => bubble.classList.remove('message-enter'), { once: true });
   S.last = { role, name: m.senderName, source: m.source, ts: m.timestamp, body };
 }
 
@@ -592,6 +594,7 @@ function flushMessages() {
     return;
   }
   const follow = !S.matches.length && !S.historyLoading && !S.historyDetached && nearBottom();
+  const animate = animateLiveBatch({ following: follow, visible: !document.hidden, count: batch.length, reducedMotion: reducedMotion.matches });
   let visible = 0;
   for (const m of batch) {
     if (S.historyEnabled && S.transcript.length >= CHAT_LIMIT && !follow) {
@@ -601,7 +604,7 @@ function flushMessages() {
     }
     if (S.transcript.length >= CHAT_LIMIT) { retireEntry(); S.historyHasMore = S.historyEnabled; }
     S.transcript.push(m);
-    appendEntry(m, batch.length <= 4);
+    appendEntry(m, animate);
     if (m.role !== 'system' || S.showLogs) visible++;
   }
   updateEmpty();
@@ -609,7 +612,7 @@ function flushMessages() {
   if (!el.search.hidden) findMessages(true);
   if (follow) {
     S.unseen = 0;
-    scrollBottom(batch.length <= 4);
+    scrollBottom(animate);
   } else {
     S.unseen += visible;
   }
@@ -667,7 +670,7 @@ function showMatch(direction, scroll = true) {
 }
 
 function renderTyping() {
-  const busy = agentsOf().filter(([, a]) => a.busy);
+  const busy = replyingAgents(S.state?.agents, { connected: S.sse === 'open', ready: S.ready });
   const key = busy.map(([k, a]) => k + a.display_name).join(',');
   if (key === S.typingKey) return;
   S.typingKey = key;
@@ -684,7 +687,7 @@ function renderTyping() {
       </div>`,
     )
     .join('');
-  if (near && busy.length && !S.matches.length) scrollBottom(true);
+  if (near && busy.length && !S.matches.length && !S.historyDetached && !S.historyLoading) scrollBottom(true);
 }
 
 /* ─────────────────────────── State → UI ─────────────────────────── */
@@ -705,6 +708,7 @@ function syncLiveAvatars() {
 }
 function renderState() {
   stateFrame = 0;
+  renderTyping();
   renderSetupBanner();
   renderMembers();
   renderLinks();
@@ -722,7 +726,6 @@ function renderState() {
     identityKey = key;
     renderChips();
   }
-  renderTyping();
   updateHistoryButton();
   if (!$('#setupModal').hidden) renderSetupModal();
   if (!$('#avatarModal').hidden) renderAvatarModal();
@@ -2651,6 +2654,7 @@ function bind() {
     if (!document.hidden) {
       S.hiddenUnread = 0;
       document.title = BASE_TITLE;
+      renderTyping();
     }
   });
 }

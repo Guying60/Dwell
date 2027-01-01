@@ -335,14 +335,20 @@
     return null;
   }
 
-  function isAgentGenerating() {
-    if (findStopButton()) return true;
-    // Also detect active spinner/progress indicator inside main conversation area
+  function generationSignals(historical = []) {
+    const stop = findStopButton();
     const main = document.querySelector('main') || document.body;
-    const progress = Array.from(
-      main.querySelectorAll('[role="progressbar"], mat-progress-spinner, [aria-busy="true"]'),
-    ).find(isVisible);
-    return Boolean(progress);
+    const progress = Array.from(main.querySelectorAll('[role="progressbar"], mat-progress-spinner, [aria-busy="true"]')).filter(isVisible);
+    const inHistory = el => historical.some(root => root === el || root?.contains?.(el));
+    return {
+      generating: Boolean(stop || progress.length), stop: Boolean(stop), progress: progress.length > 0,
+      historicalStop: Boolean(stop && inHistory(stop)),
+      historicalProgress: progress.some(inHistory), currentProgress: progress.some(el => !inHistory(el)),
+    };
+  }
+
+  function isAgentGenerating() {
+    return generationSignals().generating;
   }
 
   function base64ToFile(item) {
@@ -678,7 +684,7 @@
       if (i >= 0) {
         const next = bubbles.findIndex((b, j) => j > i && b.role === 'user');
         const fresh = bubbles.slice(i + 1, next === -1 ? undefined : next).filter(b => b.role === 'assistant');
-        return { textBubbles: fresh, imageBubbles: fresh, unanchored: 0 };
+        return { textBubbles: fresh, imageBubbles: fresh, unanchored: 0, anchored: true };
       }
     }
     const assistants = bubbles.filter(b => b.role === 'assistant');
@@ -691,7 +697,7 @@
     const approvalSameUser = Boolean(latestUser && latestUser.el === snapshot.users.at(-1)?.el);
     const safe = snapshot.expectedPrompt === undefined && approvalSameUser;
     const unanchored = safe ? 0 : collectImageCandidates(fresh).images.length;
-    return { textBubbles: fresh, imageBubbles: safe ? fresh : [], unanchored };
+    return { textBubbles: fresh, imageBubbles: safe ? fresh : [], unanchored, anchored: false };
   }
 
   async function readImageResponse(res, limit) {
@@ -972,6 +978,15 @@
     };
   }
 
+  const CONTROL_PASS_RE = /^[\s"'\x60\[\]【】()（）.。!！,，~～-]*(?:PASS|SKIP|NO[_\s-]?REPLY|SILENCE|暂不回复|不回复|跳过|略过)[\s"'\x60\[\]【】()（）.。!！,，~～-]*$/i;
+
+  function freshReplyText(fresh, replySnapshot) {
+    const raw = fresh.textBubbles.map(b => b.text).filter(Boolean).join('\n\n').trim();
+    const pass = CONTROL_PASS_RE.test(raw);
+    const stalePass = pass && replySnapshot.expectedPrompt !== undefined && !fresh.anchored;
+    return { text: stalePass ? '' : raw, pass, stalePass };
+  }
+
   async function waitForAssistantCompletion({
     replySnapshot,
     timeoutMs = 240_000,
@@ -979,6 +994,7 @@
     signal = null,
     allowEmptyOnIdle = false,
     observeDelivery = () => {},
+    trace = () => {},
   }) {
     const startAt = Date.now();
     let deadline = startAt + timeoutMs;
@@ -991,6 +1007,8 @@
     let lastImageState = '';
     let pendingImageSince = 0;
     const skipSources = replySnapshot.expectedPrompt === undefined ? replySnapshot.priorImages : new Set();
+    const historical = [...replySnapshot.users, ...replySnapshot.assistants].map(b => b.el);
+    let priorSignals = '', firstReply = false, previousPass = '', quietLogged = false, approvalLogged = false;
 
     while (Date.now() < deadline) {
       if (signal?.aborted) {
@@ -998,7 +1016,13 @@
       }
 
       const now = Date.now();
-      const generating = isAgentGenerating();
+      const signals = generationSignals(historical);
+      const generating = signals.generating;
+      const signalsKey = JSON.stringify(signals);
+      if (signalsKey !== priorSignals) {
+        priorSignals = signalsKey;
+        trace('generation_state', signals);
+      }
       if (generating) sawGeneration = true;
 
       const bubbles = collectConversationBubbles();
@@ -1008,6 +1032,8 @@
         const approvals = pushApprovalsIfChanged(false);
         if (approvals.length > 0) {
           sawApproval = true;
+          if (!approvalLogged) trace('approval_wait', { approval: true });
+          approvalLogged = true;
           // Keep extending stability while waiting for the owner to approve remotely
           lastChangeAt = now;
           deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
@@ -1017,7 +1043,15 @@
       }
 
       const fresh = freshReply(bubbles, replySnapshot);
-      const combined = fresh.textBubbles.map((b) => b.text).filter(Boolean).join('\n\n').trim();
+      const reply = freshReplyText(fresh, replySnapshot);
+      const combined = reply.text;
+      if (!firstReply && (combined || reply.pass)) {
+        firstReply = true;
+        trace('first_fresh_reply', { anchored: fresh.anchored, pass: reply.pass, stalePass: reply.stalePass });
+      }
+      const passKey = reply.pass ? String(fresh.anchored) : '';
+      if (passKey && passKey !== previousPass) trace('pass_candidate', { anchored: fresh.anchored, stalePass: reply.stalePass, ...signals });
+      previousPass = passKey;
       const { images, placeholders } = collectImageCandidates(fresh.imageBubbles);
       const newImgs = images.filter(img => !skipSources.has(imageSource(img)));
       const pending = placeholders + newImgs.filter(img => !imageReady(img)).length;
@@ -1032,12 +1066,18 @@
       }
 
       const idleMs = now - lastChangeAt;
-      if (!generating && sawNewContent && idleMs >= quietWindowMs && (!pending || now - pendingImageSince >= 12000)) {
+      if (!generating && reply.pass && !reply.stalePass && !quietLogged) {
+        quietLogged = true;
+        trace('pass_quiet_wait', { anchored: fresh.anchored, stableMs: idleMs, pendingImages: pending });
+      }
+      if (!generating && sawNewContent && (combined.length > 0 || newImgs.some(imageReady)) && idleMs >= quietWindowMs && (!pending || now - pendingImageSince >= 12000)) {
         const imageResult = await extractImagesFromBubbles(fresh.imageBubbles, skipSources);
         imageResult.imageCapture.unanchored = fresh.unanchored;
+        trace('reply_finished', { anchored: fresh.anchored, pass: reply.pass, stableMs: idleMs, pendingImages: pending });
         return { text: lastCombinedText, ...imageResult, needsApproval: false };
       }
       if (allowEmptyOnIdle && !generating && !sawGeneration && !sawApproval && now - startAt >= 4500) {
+        trace('reply_finished', { anchored: false, pass: false });
         return { text: '', attachments: [], needsApproval: false };
       }
 
@@ -1050,9 +1090,17 @@
     const latest = freshReply(finalBubbles, replySnapshot);
     const imageResult = await extractImagesFromBubbles(latest.imageBubbles, skipSources);
     imageResult.imageCapture.unanchored = latest.unanchored;
+    const finalReply = freshReplyText(latest, replySnapshot);
+    // An old unanchored PASS, or a PASS still accompanied by actual generation at deadline,
+    // is not proof of a completed turn. Retain ordinary reply/image/approval behavior.
+    if (CONTROL_PASS_RE.test(lastCombinedText) && (finalReply.stalePass || !latest.anchored && replySnapshot.expectedPrompt !== undefined || isAgentGenerating())) {
+      lastCombinedText = '';
+    }
     if (lastCombinedText || imageResult.attachments.length > 0 || finalApprovals.length > 0) {
+      trace('reply_deadline', { anchored: latest.anchored, pass: CONTROL_PASS_RE.test(lastCombinedText), approval: finalApprovals.length > 0 });
       return { text: lastCombinedText, ...imageResult, needsApproval: finalApprovals.length > 0 };
     }
+    trace('reply_timeout');
     throw Object.assign(new Error(`Gemini Agent 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'TIMEOUT' });
   }
 
@@ -1071,6 +1119,13 @@
   }
 
   async function runTurn({ taskId, prompt, files = [], timeoutMs = 240_000 }) {
+    const receivedAt = Date.now();
+    let diagCount = 0;
+    const trace = (stage, fields = {}) => {
+      if (diagCount++ >= 80 && !['reply_finished','reply_timeout','reply_deadline','content_done','content_error'].includes(stage)) return;
+      try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, ...fields }).catch(() => {}); } catch {}
+    };
+    trace('content_received');
     let submitAttempted = false;
     let deliveryAnchored = false;
     const releaseLock = acquireActiveTurnLock();
@@ -1095,6 +1150,7 @@
 
     try {
       const { input, authState } = await waitForComposerReady(15_000);
+      trace('composer_ready', { inputReady: Boolean(input) });
       if (authState === 'UNAUTHENTICATED') {
         return { ok: false, deliveryState: 'not_sent', code: 'AUTH_REQUIRED', error: 'Gemini 尚未登录，请先在浏览器完成 Google 登录' };
       }
@@ -1125,6 +1181,7 @@
       const observeDelivery = bubbles => {
         if (deliveryAnchored || !submitAttempted || !hasDeliveryAnchor(bubbles, replySnapshot, files.length > 0)) return;
         deliveryAnchored = true;
+        trace('anchor_observed', { anchored: true });
         chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DELIVERY', taskId, state: 'anchored' }).catch(() => {});
       };
 
@@ -1153,6 +1210,7 @@
 
       if (ctrl.signal.aborted) throw Object.assign(new Error('Task cancelled'), { code: 'CANCELLED' });
       submitAttempted = true;
+      trace('submit_attempt', { sendButton: Boolean(sendBtn) });
       if (sendBtn) {
         reliableClick(sendBtn);
       } else {
@@ -1169,6 +1227,7 @@
         timeoutMs,
         signal: ctrl.signal,
         observeDelivery,
+        trace,
       });
 
       const approvals = pushApprovalsIfChanged(false);
@@ -1184,12 +1243,14 @@
         pageMode: getPageMode(),
         authState: detectAuthState(),
       };
+      trace('content_done', { anchored: deliveryAnchored, pass: CONTROL_PASS_RE.test(result.text || ''), approval: donePayload.needsApproval });
       // Also push directly to background so completion survives an MV3 service-worker restart
       try {
         chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });
       } catch {}
       return donePayload;
     } catch (err) {
+      trace('content_error', { code: err?.code || 'TASK_ERROR' });
       const errPayload = {
         ok: false,
         deliveryState: deliveryAnchored ? 'anchored' : submitAttempted ? 'unknown' : 'not_sent',

@@ -416,6 +416,7 @@ export class GroupOrchestrator extends EventEmitter {
         qq: this.config.agents[k].qq,
         openai_base_url: this.config.agents[k].openai_base_url,
         busy: Boolean(this.bridges[k]?.isBusy || this._thinkingCounts[k] > 0),
+        replying: this._thinkingCounts[k] > 0,
         reloading_extension: Boolean(this.bridges[k]?.isReloadingExtension),
         unread_count: this.unread[k]?.length || 0,
         health: this.bridges[k]?.lastHealth || { ok: false, detail: '未知' },
@@ -822,12 +823,14 @@ export class GroupOrchestrator extends EventEmitter {
       }
     };
 
+    const turnId = requestId || randomUUID();
+    const startedAt = Date.now();
     this._thinkingCounts[agentKey] += 1;
-    this._emitEvent('state', this.getState());
-    this.approvals.poke(agentKey);
-
-    let turnResult, bridgeCalled = false;
+    let turnResult, bridgeCalled = false, failure = null;
     try {
+      logger.debug('orchestrator', 'REPLY_STATE', JSON.stringify({ agent: agentKey, turnId, stage: 'started', replying: this._thinkingCounts[agentKey] }));
+      this._emitEvent('state', this.getState());
+      this.approvals.poke(agentKey);
       for (const entry of tracked) {
         this._updateDeliveries([entry], agentKey, { state: 'sending', attempt: entry.deliveries[agentKey].attempt + 1, requestId, taskId: null, code: null, reply: 'pending' }, { strict: true });
       }
@@ -835,6 +838,18 @@ export class GroupOrchestrator extends EventEmitter {
       turnResult = await bridge.sendTurn(prompt, batchImages, { requestId, onDeliveryStatus: applyReceipt });
       applyReceipt(turnResult?.deliveryStatus);
     } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err || '桥接调用异常'));
+    } finally {
+      // Always clear the model-reply indicator after the bridge settles, even if a
+      // receipt/store operation or an approval poll fails. QQ forwarding is separate.
+      this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
+      const pass = !failure && isPassReply(cleanAgentReply(turnResult?.text, agentCfg.display_name)) && !turnResult?.images?.length;
+      logger.debug('orchestrator', 'REPLY_STATE', JSON.stringify({ agent: agentKey, turnId, stage: 'terminal', result: failure ? (bridgeCalled ? 'error' : 'not_started') : turnResult?.needsApproval ? 'approval' : pass ? 'pass' : 'reply', elapsedMs: Date.now() - startedAt, replying: this._thinkingCounts[agentKey] }));
+      if (!this._stopped) this._emitEvent('state', this.getState());
+    }
+
+    if (failure) {
+      const err = failure;
       applyReceipt(err?.deliveryStatus);
       for (const entry of tracked) {
         if (!bridgeCalled) this._updateDeliveries([entry], agentKey, { state: 'not_sent', code: 'PERSIST_FAILED', requestId });
@@ -844,7 +859,6 @@ export class GroupOrchestrator extends EventEmitter {
       // Old or failed native submissions must never be implicitly replayed on a later turn.
       const ids = new Set(tracked.map(e => e.id));
       this.unread[agentKey] = this.unread[agentKey].filter(m => !ids.has(m.deliveryId));
-      this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
       this.recordSystemNotice(`${agentCfg.display_name} 调用失败: ${err.message}`, 'error');
       this._emitEvent('state', this.getState());
       this.approvals.poke(agentKey);
@@ -855,7 +869,6 @@ export class GroupOrchestrator extends EventEmitter {
     const ids = new Set(tracked.map(e => e.id));
     this.unread[agentKey] = this.unread[agentKey].filter(m => !ids.has(m.deliveryId));
 
-    this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
     if (turnResult?.needsApproval) {
       this.approvals.poke(agentKey);
     }
