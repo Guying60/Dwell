@@ -1,0 +1,14 @@
+{
+  "name": "qq-agent-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight glue orchestrator connecting 2 NapCatQQ bots with existing Meta Muse & Gemini Web OpenAI-compatible bridges in a 3-way QQ group.",
+  "scripts": {
+    "start": "node hub.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

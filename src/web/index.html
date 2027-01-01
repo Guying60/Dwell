@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <title>Agent Hub · QQ 三人小群中枢</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script>
+    try { document.documentElement.dataset.theme = localStorage.getItem('hub-theme') || 'dark'; } catch {}
+  </script>
+</head>
+<body>
+  <div class="aurora" aria-hidden="true">
+    <span class="a1"></span><span class="a2"></span><span class="a3"></span>
+  </div>
+
+  <div class="app">
+    <!-- ───────────── Left rail: brand · members · links ───────────── -->
+    <aside class="rail rail-left" id="railLeft">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <defs>
+              <linearGradient id="lgA" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fda4af"/><stop offset="1" stop-color="#ec4899"/></linearGradient>
+              <linearGradient id="lgB" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4b5fd"/><stop offset="1" stop-color="#7c6cff"/></linearGradient>
+              <linearGradient id="lgC" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#93c5fd"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
+            </defs>
+            <g opacity=".92">
+              <circle cx="15" cy="16" r="8.5" fill="url(#lgA)"/>
+              <circle cx="25" cy="16" r="8.5" fill="url(#lgB)" opacity=".9"/>
+              <circle cx="20" cy="25" r="8.5" fill="url(#lgC)" opacity=".85"/>
+            </g>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">Agent Hub</div>
+          <div class="brand-sub">QQ 三人小群中枢</div>
+        </div>
+        <button class="icon-btn only-narrow" data-close title="关闭"></button>
+      </div>
+
+      <button class="setup-banner" id="setupBanner" title="查看外部环境状态与配置向导"></button>
+
+      <section class="section">
+        <div class="section-head"><span>群成员</span><span class="section-meta" id="readyCount">—</span></div>
+        <div class="members" id="members"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <span>链路状态</span>
+          <div style="display:flex;align-items:center;gap:2px">
+            <button class="text-btn" id="startBridgesBtn" title="自动安装并拉起离线桥接" hidden><span data-icon="play"></span>拉起</button>
+            <button class="text-btn" id="healthBtn" title="重新检测两个桥接"><span data-icon="refresh"></span>检测</button>
+          </div>
+        </div>
+        <div class="links" id="links"></div>
+      </section>
+
+      <div class="rail-foot">
+        <div class="group-meta clickable" id="groupMeta" title="点击修改 QQ 群号与账号配置"></div>
+        <button class="icon-btn" id="settingsBtn" title="配置 QQ 群与桥接"></button>
+        <button class="icon-btn" id="themeBtn" title="切换深色 / 浅色"></button>
+      </div>
+    </aside>
+
+    <!-- ───────────── Center: chat ───────────── -->
+    <main class="chat">
+      <header class="chat-head">
+        <button class="icon-btn only-narrow" id="openLeft" title="成员与链路"></button>
+        <div class="avatar-stack" id="avatarStack"></div>
+        <div class="chat-title">
+          <div class="t1"><span>三人小群</span><span class="run-badge" id="runBadge">连接中</span></div>
+          <div class="t2" id="chatSub">正在连接中枢…</div>
+        </div>
+        <div class="head-actions">
+          <div class="hop-chip" id="hopChip" title="本轮 AI 连续互聊轮数 / 上限"></div>
+          <button class="icon-btn" id="openLogsBtn" title="实时运行日志"></button>
+          <button class="icon-btn" id="logToggle" title="显示 / 隐藏聊天区系统提示"></button>
+          <button class="icon-btn only-mid" id="openRight" title="控制中心"></button>
+        </div>
+      </header>
+
+      <div class="feed-wrap">
+        <div class="feed" id="feed">
+          <div class="feed-inner">
+            <div class="empty" id="empty">
+              <div class="empty-orb"><span></span><span></span><span></span></div>
+              <h2>群里还很安静</h2>
+              <p>以主人身份说一句话，看两位 AI 在三人小群里互相接茬。<br />没接 NapCat 也没关系——这里就是本地模拟群。</p>
+              <div class="suggests" id="suggests"></div>
+            </div>
+            <div class="list" id="list"></div>
+            <div id="typing"></div>
+          </div>
+        </div>
+        <button class="jump" id="jumpBtn" hidden></button>
+      </div>
+
+      <footer class="composer">
+        <div class="composer-inner">
+          <div class="palette" id="palette" hidden></div>
+          <div class="chips" id="chips"></div>
+          <div class="attach-bar" id="attachBar" hidden></div>
+          <div class="composer-box" id="composerBox">
+            <input type="file" id="imgPicker" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
+            <button type="button" class="icon-btn img-btn" id="imgBtn" title="添加图片（也支持粘贴或拖入）"></button>
+            <textarea id="input" rows="1" placeholder="以主人身份在群里说点什么…   输入 / 唤出指令，@ 点名，或粘贴图片" autocomplete="off"></textarea>
+            <button class="send-btn" id="sendBtn" title="发送 (Enter)" disabled></button>
+          </div>
+          <div class="composer-hint">
+            <span><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行 · <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘图 · <kbd>/</kbd> 指令</span>
+            <span id="deliveryHint">网页模拟发言</span>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- ───────────── Right rail: control center ───────────── -->
+    <aside class="rail rail-right" id="railRight">
+      <div class="rail-title">
+        <span>控制中心</span>
+        <button class="icon-btn only-mid" data-close title="关闭"></button>
+      </div>
+
+      <div class="power" id="power">
+        <div class="power-state"><i class="pulse-dot"></i><span id="powerTitle">运行中</span></div>
+        <div class="power-desc" id="powerDesc">自动回复与 AI 互聊已开启</div>
+        <button class="btn" id="powerBtn"></button>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><span data-icon="shield"></span>防死循环熔断<span class="hint" id="hopHint"></span></div>
+        <div class="gauge-row">
+          <div class="gauge" id="gauge">
+            <svg viewBox="0 0 100 100" aria-hidden="true">
+              <defs>
+                <linearGradient id="gaugeGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0" stop-color="#fb7185"/><stop offset=".5" stop-color="#a78bfa"/><stop offset="1" stop-color="#60a5fa"/>
+                </linearGradient>
+              </defs>
+              <circle class="track" cx="50" cy="50" r="42"/>
+              <circle class="bar" id="gaugeBar" cx="50" cy="50" r="42"/>
+            </svg>
+            <div class="gauge-val"><b id="gaugeNow">0</b><span id="gaugeMax">/ 3 轮</span></div>
+          </div>
+          <div class="gauge-side">
+            <label class="mini-label">最大连续互聊轮数</label>
+            <div class="stepper">
+              <button id="hopMinus" title="减少"></button>
+              <output id="hopValue">3</output>
+              <button id="hopPlus" title="增加"></button>
+            </div>
+            <div class="mini-note">设为 0 即禁止 AI 之间互聊</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><span data-icon="sliders"></span>调度策略</div>
+        <div class="setting">
+          <div class="setting-text"><b>AI 主动接话</b><small>允许一位 AI 看到另一位发言后插话</small></div>
+          <label class="switch"><input type="checkbox" id="proactive" /><span class="knob"></span></label>
+        </div>
+        <div class="setting col">
+          <div class="setting-text"><b>未点名时谁先回</b></div>
+          <div class="seg" id="firstSeg"></div>
+        </div>
+        <div class="setting col">
+          <div class="setting-text row"><b>消息防抖</b><span class="val" id="debounceVal">2.5 s</span></div>
+          <input type="range" id="debounce" min="0" max="10000" step="500" />
+          <small class="mini-note">主人连发多条时，等待这么久再合并交给 AI</small>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><span data-icon="megaphone"></span>手动点名</div>
+        <input class="field" id="hint" placeholder="附带一句提示（可选）" maxlength="500" />
+        <div class="calls" id="calls"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><span data-icon="terminal"></span>QQ 群指令<span class="hint">仅主人生效</span></div>
+        <div class="cmds" id="cmds"></div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn sm" id="exportBtn"><span data-icon="download"></span>导出对话</button>
+        <button class="btn sm" id="clearChatBtn"><span data-icon="trash"></span>清空记录</button>
+      </div>
+      <button class="btn danger-ghost" id="resetBtn"><span data-icon="rotate"></span>重置互聊轮数与未读队列</button>
+      <button class="btn danger-ghost" id="shutdownBtn"><span data-icon="power"></span>关闭中枢服务</button>
+    </aside>
+  </div>
+
+  <div class="scrim" id="scrim"></div>
+  <div class="modal-wrap" id="cfgModal" hidden>
+    <form class="modal" id="cfgForm">
+      <div class="modal-head">
+        <div>
+          <h3>配置 QQ 与桥接</h3>
+          <p>保存后自动写入 config.json 并即时生效，无需手动编辑文件</p>
+        </div>
+        <button type="button" class="icon-btn" id="cfgClose" title="关闭"></button>
+      </div>
+      <div class="modal-body" id="cfgBody"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cfgCancel">取消</button>
+        <button type="submit" class="btn primary" id="cfgSave">保存并生效</button>
+      </div>
+    </form>
+  </div>
+  <div class="modal-wrap" id="logModal" hidden>
+    <div class="modal wide">
+      <div class="modal-head">
+        <div>
+          <h3>实时运行日志</h3>
+          <p id="logFileLabel">内存实时日志（落盘至 logs/hub-YYYY-MM-DD.log）</p>
+        </div>
+        <button type="button" class="icon-btn" id="logClose" title="关闭"></button>
+      </div>
+      <div class="log-bar">
+        <div class="seg" id="logLevelSeg">
+          <button data-lvl="" class="on">全部</button>
+          <button data-lvl="info">INFO</button>
+          <button data-lvl="warn">WARN</button>
+          <button data-lvl="error">ERROR</button>
+          <button data-lvl="debug">DEBUG</button>
+        </div>
+        <input class="field log-search" id="logSearch" placeholder="按模块或关键字过滤…" />
+        <button type="button" class="btn sm" id="logCopy">复制</button>
+        <a class="btn sm" href="/api/logs/download" download>下载 .log</a>
+      </div>
+      <div class="log-view" id="logView"></div>
+    </div>
+  </div>
+  <div class="modal-wrap" id="setupModal" hidden>
+    <div class="modal wide setup-modal">
+      <div class="modal-head">
+        <div class="setup-head-row">
+          <h3>环境配置</h3>
+          <span class="run-badge" id="setupScore">0 / 5</span>
+        </div>
+        <div class="setup-head-acts">
+          <button type="button" class="btn sm" id="setupRefresh"><span data-icon="refresh"></span>检测</button>
+          <button type="button" class="icon-btn" id="setupClose" title="关闭"></button>
+        </div>
+      </div>
+      <div class="setup-prog"><i id="setupProgBar"></i></div>
+      <div class="modal-body setup-list" id="setupBody"></div>
+    </div>
+  </div>
+  <div class="lightbox" id="lightbox" hidden><img id="lightboxImg" alt="图片预览" /></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

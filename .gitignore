@@ -1,0 +1,26 @@
+# Local credentials, QQ accounts and runtime state
+/config.json
+/config.*.json
+!/config.example.json
+.env
+.env.*
+!.env.example
+/data/
+/logs/
+/napcat-configs/data/
+*.log
+
+# Installed bridges include private browser profiles
+/vendor/
+node_modules/
+.muse-profile/
+.gemini-profile/
+
+# Local tools
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+coverage/
+test-results/
+playwright-report/

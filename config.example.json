@@ -1,0 +1,62 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18765
+  },
+  "qq": {
+    "group_id": 123456789,
+    "owner_qq": 100000001,
+    "owner_name": "玛",
+    "onebot_access_token": "",
+    "napcat_mode": "reverse_ws",
+    "forward_ws_urls": {
+      "muse": "ws://127.0.0.1:3001",
+      "gemini": "ws://127.0.0.1:3002"
+    }
+  },
+  "agents": {
+    "muse": {
+      "display_name": "八千代",
+      "qq": 200000001,
+      "aliases": ["八千代", "muse", "缪斯"],
+      "openai_base_url": "http://127.0.0.1:8787/v1",
+      "api_key": "muse-local",
+      "model": "muse",
+      "timeout_ms": 240000,
+      "extra_headers": {
+        "x-muse-chat": ""
+      },
+      "proactive_poll": {
+        "enabled": false,
+        "endpoint": "http://127.0.0.1:8787/v1/muse/chat?max=5",
+        "interval_ms": 20000
+      }
+    },
+    "gemini": {
+      "display_name": "Gemini",
+      "qq": 200000002,
+      "aliases": ["gemini", "双子", "谷歌", "小G"],
+      "openai_base_url": "http://127.0.0.1:8765/v1",
+      "api_key": "gemini-bridge",
+      "model": "gemini-web",
+      "timeout_ms": 240000,
+      "extra_headers": {},
+      "proactive_poll": {
+        "enabled": false,
+        "endpoint": "",
+        "interval_ms": 20000
+      }
+    }
+  },
+  "routing": {
+    "paused": false,
+    "default_first_responder": "alternate",
+    "proactive_bot_to_bot": true,
+    "max_bot_hops": 3,
+    "debounce_ms": 2500,
+    "send_delay_min_ms": 1500,
+    "send_delay_max_ms": 3500,
+    "max_chunk_chars": 800,
+    "max_unread_context": 12
+  }
+}
