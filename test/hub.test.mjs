@@ -471,7 +471,7 @@ test('BridgeManager: detects external/unmanaged ports, spawns managed child brid
   assert.equal(mgr.getStatus().gemini.pid, null);
 });
 
-test('multimodal images: OpenAI image_url for Muse, /v1/uploads + attachment reply for gemini-web-bridge, and /api/ping', async (t) => {
+test('multimodal images: OpenAI image_url for Muse, /v1/uploads + attachment reply for Gemini Agent bridge, and /api/ping', async (t) => {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');

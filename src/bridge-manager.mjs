@@ -34,50 +34,22 @@ export function detectMuseChannel() {
 }
 
 /**
- * Pre-configures the Gemini Agent browser extension so it auto-enables and connects
- * directly to our local port & token without manual popup setup.
- * Supports both our built-in extension (`config.js`) and legacy `dist/background.js`.
+ * Pre-configures the built-in Gemini Agent browser extension (`config.js`) so it
+ * auto-enables and connects directly to our local port & token without manual popup setup.
  */
 export function prepareGeminiExtension(extDir, port, token) {
+  const cfgPath = path.join(extDir, 'config.js');
+  if (!fs.existsSync(cfgPath)) return false;
+
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'gemini-bridge');
-
-  const cfgPath = path.join(extDir, 'config.js');
-  if (fs.existsSync(cfgPath)) {
-    const next = [
-      '// Auto-managed by qq-agent-hub BridgeManager / SetupService.',
-      `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok, preferMode: 'agent' }, null, 2)};`,
-      '',
-    ].join('\n');
-    const orig = fs.readFileSync(cfgPath, 'utf8');
-    if (next !== orig) fs.writeFileSync(cfgPath, next, 'utf8');
-    return true;
-  }
-
-  const bgPath = path.join(extDir, 'background.js');
-  if (!fs.existsSync(bgPath)) return false;
-
-  const orig = fs.readFileSync(bgPath, 'utf8');
-  const defaultRe = /var DEFAULT_LOCAL_BRIDGE_CONFIG = \{[\s\S]*?\};/;
-  if (!defaultRe.test(orig)) {
-    logger.warn('bridge', '未在 Gemini 扩展中匹配到配置文件，跳过自动预配置', extDir);
-    return false;
-  }
-
-  const nextDefault = `var DEFAULT_LOCAL_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok })};`;
-  const next = orig
-    .replace(defaultRe, nextDefault)
-    .replace(
-      /enabled:\s*Boolean\(saved\?\.enabled\),/,
-      'enabled: typeof saved?.enabled === "boolean" ? saved.enabled : DEFAULT_LOCAL_BRIDGE_CONFIG.enabled,',
-    )
-    .replace(
-      /token:\s*typeof saved\?\.token === "string" \? saved\.token\.trim\(\) : ""/,
-      'token: typeof saved?.token === "string" && saved.token.trim() ? saved.token.trim() : DEFAULT_LOCAL_BRIDGE_CONFIG.token',
-    );
-  if (next !== orig) {
-    fs.writeFileSync(bgPath, next, 'utf8');
-  }
+  const next = [
+    '// Auto-managed by qq-agent-hub BridgeManager / SetupService.',
+    `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok, preferMode: 'agent' }, null, 2)};`,
+    '',
+  ].join('\n');
+  const orig = fs.readFileSync(cfgPath, 'utf8');
+  if (next !== orig) fs.writeFileSync(cfgPath, next, 'utf8');
   return true;
 }
 

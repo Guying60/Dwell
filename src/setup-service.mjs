@@ -20,7 +20,7 @@ const MUSE_LOGIN_SCRIPT = [
 
 /**
  * Encapsulates onboarding environment inspection and local environment actions
- * (Muse login, Gemini extension bootstrap, Docker NapCat lifecycle).
+ * (Muse login, Gemini Agent extension bootstrap, Docker LuckyLilliaBot lifecycle).
  */
 export class SetupService {
   constructor({

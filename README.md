@@ -20,7 +20,7 @@
 | **Gemini Agent 桥接** | **本仓库内置** `src/gemini-agent-bridge/`（零构建 MV3 扩展 + Node 22 零依赖守护进程） | 直连已登录 `https://gemini.google.com/agent`（兼容 `/app`），支持多气泡聚合、双向图片、主动消息轮询与远程授权操作（暴露 `http://127.0.0.1:8765/v1`） |
 | **三人群聊胶水（本仓库）** | `qq-agent-hub`（Node 22 **零第三方依赖**） | 双 OneBot 同群去重 + 未读消息补发 + 发言人标签 + `[PASS]` 静默过滤 + 互聊轮数熔断 + 统一授权中心（控制台/QQ 双端审批） |
 
-> 💡 因为本中枢只通过标准 OpenAI `/v1/chat/completions` 接口调用桥接，未来你可以随时无缝替换底层任意一端（例如把 Muse 换成 [www222fff/muse2api](https://github.com/www222fff/muse2api)，或把 Gemini 换成 [JefferyWanJian/gemini-web-bridge](https://github.com/JefferyWanJian/gemini-web-bridge) / [FarisHijazi/gemini-web-api](https://github.com/FarisHijazi/gemini-web-api) / [ntthanh2603/gemini-web-to-api](https://github.com/ntthanh2603/gemini-web-to-api)），只需改 `config.json` 里的 `openai_base_url` 即可！
+> 💡 因为本中枢通过标准 OpenAI `/v1/chat/completions` 接口调用桥接，未来你仍可随时替换底层任意一端（只需修改 `config.json` 里的 `openai_base_url` 即可）。
 
 ---
 
