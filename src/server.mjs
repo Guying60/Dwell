@@ -32,7 +32,7 @@ const MIME_TYPES = {
 /**
  * Serves a file from src/web (the dashboard UI). Returns false if not found / outside WEB_DIR.
  */
-function serveStatic(res, relPath) {
+async function serveStatic(req, res, relPath) {
   let decoded;
   try {
     decoded = decodeURIComponent(relPath);
@@ -41,18 +41,26 @@ function serveStatic(res, relPath) {
   }
   const filePath = path.resolve(WEB_DIR, decoded);
   if (!filePath.startsWith(WEB_DIR + path.sep)) return false;
-  let data;
   try {
-    data = fs.readFileSync(filePath);
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return false;
+    const etag = `W/"${stat.size}-${stat.mtimeMs}"`;
+    const headers = { 'Cache-Control': 'no-cache', ETag: etag };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return true;
+    }
+    const data = await fs.promises.readFile(filePath);
+    res.writeHead(200, {
+      ...headers,
+      'Content-Type': MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+    });
+    res.end(data);
+    return true;
   } catch {
     return false;
   }
-  res.writeHead(200, {
-    'Content-Type': MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
-    'Cache-Control': 'no-cache',
-  });
-  res.end(data);
-  return true;
 }
 
 function readJsonBody(req, maxBytes = 256 * 1024) {
@@ -271,38 +279,48 @@ export function createHubServer({
   onShutdown = null,
   onEnableDockerBind = null,
 }) {
-  const sseClients = new Set();
+  const sseClients = new Map();
   const napcatDocker = new NapCatDockerHelper(path.join(rootDir, 'napcat-configs'));
 
-  const buildState = () => {
+  const buildState = (state = orchestrator.getState()) => {
     const bridgeProcs = bridgeManager ? bridgeManager.getStatus() : {};
     return {
-      ...orchestrator.getState(),
+      ...state,
       bridge_procs: bridgeProcs,
       setup: buildSetupStatus({ rootDir, config, onebot, bridges, bridgeProcs, napcatDocker: napcatDocker.getStatus() }),
     };
   };
 
+  const sseFrame = (event) => `data: ${JSON.stringify(event)}\n\n`;
   const broadcastSse = (event) => {
-    const payload = event?.type === 'state' ? { ...event, payload: buildState() } : event;
-    const frame = `data: ${JSON.stringify(payload)}\n\n`;
-    for (const res of sseClients) {
+    if (!sseClients.size) return;
+    const state = event.type === 'state' ? buildState(event.payload) : null;
+    // Compact subscribers get a snapshot on every connection, then individual
+    // message events. An explicit [] synchronizes a clear across open tabs.
+    let fullFrame, compactFrame;
+    for (const [res, compact] of sseClients) {
       try {
-        res.write(frame);
+        if (compact && state?.transcript?.length) {
+          compactFrame ??= sseFrame({ type: 'state', payload: { ...state, transcript: undefined } });
+          res.write(compactFrame);
+        } else {
+          fullFrame ??= sseFrame(state ? { type: 'state', payload: state } : event);
+          res.write(fullFrame);
+        }
       } catch {
         sseClients.delete(res);
       }
     }
   };
 
-  orchestrator.on('hub_event', broadcastSse);
-  onebot.on('status_change', () => {
-    broadcastSse({ type: 'state', payload: buildState() });
-  });
-  bridgeManager?.on('change', ({ logMsg, level }) => {
+  const broadcastState = () => broadcastSse({ type: 'state' });
+  const onBridgeChange = ({ logMsg, level }) => {
     if (logMsg) orchestrator._logSystem(logMsg, level || 'info');
-    broadcastSse({ type: 'state', payload: buildState() });
-  });
+    broadcastState();
+  };
+  orchestrator.on('hub_event', broadcastSse);
+  onebot.on('status_change', broadcastState);
+  bridgeManager?.on('change', onBridgeChange);
   const onLogEntry = (entry) => broadcastSse({ type: 'log', payload: entry });
   logger.on('entry', onLogEntry);
 
@@ -311,7 +329,7 @@ export function createHubServer({
 
     if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
       const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-      if (serveStatic(res, rel)) return;
+      if (await serveStatic(req, res, rel)) return;
     }
 
     if (req.method === 'GET' && url.pathname.startsWith('/api/media/') && mediaStore) {
@@ -367,11 +385,10 @@ export function createHubServer({
     }
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      const checks = {};
-      for (const [k, b] of Object.entries(bridges)) {
-        checks[k] = await b.checkHealth();
-      }
-      broadcastSse({ type: 'state', payload: buildState() });
+      const checks = Object.fromEntries(await Promise.all(
+        Object.entries(bridges).map(async ([key, bridge]) => [key, await bridge.checkHealth()]),
+      ));
+      broadcastState();
       sendJson(res, 200, { ok: true, bridges: checks, onebot: onebot.getStatus() });
       return;
     }
@@ -382,8 +399,8 @@ export function createHubServer({
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
-      res.write(`data: ${JSON.stringify({ type: 'state', payload: buildState() })}\n\n`);
-      sseClients.add(res);
+      res.write(sseFrame({ type: 'state', payload: buildState() }));
+      sseClients.set(res, url.searchParams.get('compact') === '1');
       const keepAlive = setInterval(() => {
         try {
           res.write(': ping\n\n');
@@ -433,7 +450,7 @@ export function createHubServer({
           return;
         }
         const result = await b.testConnection();
-        broadcastSse({ type: 'state', payload: buildState() });
+        broadcastState();
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err.message });
@@ -498,7 +515,7 @@ export function createHubServer({
         for (const b of Object.values(bridges)) await b.checkHealth();
         logger.info('http', '前端保存配置并生效', `group=${config.qq.group_id}`);
         orchestrator._logSystem('已保存配置并即时生效', 'info');
-        broadcastSse({ type: 'state', payload: buildState() });
+        broadcastState();
         sendJson(res, 200, { ok: true, state: buildState() });
       } catch (err) {
         logger.error('http', `保存配置失败: ${err.message}`);
@@ -532,7 +549,7 @@ export function createHubServer({
           const timer = setInterval(async () => {
             polls += 1;
             const h = await bridges.gemini?.checkHealth();
-            broadcastSse({ type: 'state', payload: buildState() });
+            broadcastState();
             if (h?.extensionConnected || polls >= 24) {
               clearInterval(timer);
               if (h?.extensionConnected) {
@@ -579,7 +596,7 @@ export function createHubServer({
           for (const ms of [2500, 5000, 8500]) {
             const t = setTimeout(async () => {
               await bridges.gemini?.checkHealth();
-              broadcastSse({ type: 'state', payload: buildState() });
+              broadcastState();
             }, ms);
             t.unref?.();
           }
@@ -650,7 +667,7 @@ export function createHubServer({
               logger.warn('bridge', 'Meta Muse 登录窗口已关闭，未检测到登录成功');
             }
             await bridges.muse?.checkHealth();
-            broadcastSse({ type: 'state', payload: buildState() });
+            broadcastState();
           });
           logger.info('http', `已拉起 Muse 交互登录窗口 (channel=${channel})`, paths.museDir);
           sendJson(res, 200, { ok: true, channel });
@@ -661,15 +678,13 @@ export function createHubServer({
             sendJson(res, 200, { ok: true, status: napcatDocker.getStatus() });
             return;
           }
-          // Check docker availability synchronously / fast before detaching image pull
-          const onUpd = () => broadcastSse({ type: 'state', payload: buildState() });
           try {
             // Fast pre-flight: fail immediately if Docker missing or Docker Desktop not started
             if (!napcatDocker.hasDocker) {
               sendJson(res, 400, { ok: false, error: '本机未检测到 Docker，请使用「Windows 桌面版」方式接入' });
               return;
             }
-            const upPromise = napcatDocker.start(config, onUpd);
+            const upPromise = napcatDocker.start(config, broadcastState);
             // Wait briefly for instant pre-flight error (e.g. Docker Desktop not started), otherwise return right away while docker pulls/starts
             const race = await Promise.race([
               upPromise.then((st) => ({ settled: true, ok: true, st })).catch((err) => ({ settled: true, ok: false, error: err.message })),
@@ -688,7 +703,7 @@ export function createHubServer({
           return;
         }
         if (action === 'napcat_docker_down') {
-          await napcatDocker.stop(() => broadcastSse({ type: 'state', payload: buildState() }));
+          await napcatDocker.stop(broadcastState);
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -789,6 +804,9 @@ export function createHubServer({
   });
 
   server.on('close', () => {
+    orchestrator.off('hub_event', broadcastSse);
+    onebot.off('status_change', broadcastState);
+    bridgeManager?.off('change', onBridgeChange);
     logger.off('entry', onLogEntry);
   });
 
