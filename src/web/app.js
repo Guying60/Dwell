@@ -2,7 +2,7 @@
 import { md } from './markdown.js';
 import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
 import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
-import { animateLiveBatch, replyingAgents } from './message-motion.js';
+import { animateLiveBatch, contentRevealClass, replyingAgents } from './message-motion.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -518,13 +518,29 @@ function appendEntry(m, live, target = el.list) {
     : '';
   const showTxt = m.text && !(imgs && m.text.trim() === '[图片]');
   const bubble = h(
-    `<div class="bubble${live ? ' message-enter' : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
+    `<div class="bubble${live ? ` message-enter message-content-enter ${contentRevealClass(showTxt ? m.text : '')}` : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
       showTxt ? `<div class="txt">${md(m.text)}</div>` : ''
     }${imgs}${m.deliveries ? `<div class="delivery-status">${deliveryMarkup(m)}</div>` : ''}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
   );
   bubble._raw = m.text;
   body.append(bubble);
-  if (live) bubble.addEventListener('animationend', () => bubble.classList.remove('message-enter'), { once: true });
+  if (live) {
+    const contentClass = contentRevealClass(showTxt ? m.text : '');
+    // Shell and ink use independent classes; shell completion must not cancel
+    // a still-running text reveal. All temporary animation classes expire.
+    const onShellEnd = event => {
+      if (event.target !== bubble || event.animationName !== 'messageArrival') return;
+      bubble.classList.remove('message-enter');
+      bubble.closest('.message-group-enter')?.classList.remove('message-group-enter');
+      bubble.removeEventListener('animationend', onShellEnd);
+    };
+    bubble.addEventListener('animationend', onShellEnd);
+    setTimeout(() => {
+      bubble.classList.remove('message-enter', 'message-content-enter', contentClass);
+      bubble.closest('.message-group-enter')?.classList.remove('message-group-enter');
+      bubble.removeEventListener('animationend', onShellEnd);
+    }, 620);
+  }
   S.last = { role, name: m.senderName, source: m.source, ts: m.timestamp, body };
 }
 

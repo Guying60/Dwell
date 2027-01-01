@@ -3,7 +3,8 @@ import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import { GroupOrchestrator } from '../src/orchestrator.mjs';
-import { animateLiveBatch, replyingAgents } from '../src/web/message-motion.js';
+import { animateLiveBatch, contentRevealClass, replyingAgents } from '../src/web/message-motion.js';
+import { md } from '../src/web/markdown.js';
 
 function fixture(t, sendTurn) {
   const onebot = Object.assign(new EventEmitter(), { getStatus:()=>({}), isConnected:()=>false, async sendGroupMessage(){ throw new Error('PASS must not be forwarded'); } });
@@ -85,4 +86,30 @@ test('only a small visible live tail batch animates; history, large reconnect an
   assert.match(css,/\.message-enter \{ animation: messageArrival 340ms/);
   assert.match(css,/prefers-reduced-motion: reduce/);
   assert.match(css,/\.delivery-retry/);
+});
+
+test('independent text ink reveal handles CJK, Markdown and attachments; long text uses a bounded fade', async () => {
+  assert.equal(contentRevealClass('今天的天气真不错。'),'reveal-inline');
+  assert.equal(contentRevealClass('第一段\n\n第二段'),'reveal-flow');
+  const markdown = '# 标题\n- **强调**\n- `命令`\n```js\nconsole.log(42)\n```';
+  assert.equal(contentRevealClass(markdown),'reveal-flow');
+  assert.match(md(markdown),/md-heading/);
+  assert.match(md(markdown),/<strong>强调<\/strong>/);
+  assert.match(md(markdown),/<li><code>命令<\/code><\/li>/);
+  assert.match(md(markdown),/<pre class="code"/);
+  assert.equal(contentRevealClass(''),'reveal-soft'); // image-only bubble
+  assert.equal(contentRevealClass('长'.repeat(1001)),'reveal-soft');
+  assert.equal(contentRevealClass('行\n'.repeat(19)),'reveal-soft');
+  const src=await fs.readFile(new URL('../src/web/app.js',import.meta.url),'utf8');
+  const css=await fs.readFile(new URL('../src/web/styles.css',import.meta.url),'utf8');
+  assert.match(src,/live \? ` message-enter message-content-enter/);
+  assert.match(src,/event\.target !== bubble \|\| event\.animationName !== 'messageArrival'/);
+  assert.match(src,/showTxt \? `<div class="txt">\$\{md\(m\.text\)\}/);
+  assert.match(src,/classList\.remove\('message-enter', 'message-content-enter', contentClass\)/);
+  assert.match(css,/\.reveal-inline \.txt[\s\S]*?--ink-direction: 90deg/);
+  assert.match(css,/\.reveal-flow \.txt[\s\S]*?--ink-direction: 180deg/);
+  assert.match(css,/mask-image: linear-gradient\(var\(--ink-direction\)/);
+  assert.match(css,/\.message-content-enter \.msg-imgs > img/);
+  assert.match(css,/animation: none !important; mask-image: none !important/);
+  assert.doesNotMatch(css,/\.message-content-enter[^\n]*animation-iteration-count:\s*infinite/);
 });
