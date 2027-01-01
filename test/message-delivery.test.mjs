@@ -33,10 +33,11 @@ test('redundant composer and simulated-owner labels are absent while delivery/QQ
   const html = fs.readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
   const css = fs.readFileSync(new URL('../src/web/styles.css', import.meta.url), 'utf8');
   assert.doesNotMatch(ui + html + css, /deliveryHint|网页模拟发言|网页模拟'/);
-  assert.match(ui, /已送达/);
   assert.match(ui, /送达未确认/);
   assert.match(ui, /data-retry-message/);
-  assert.match(ui, /已发 QQ/);
+  assert.doesNotMatch(ui, /已发 QQ/);
+  assert.match(ui, /class="delivery-retry"[^>]*aria-label=/);
+  assert.match(ui, /d\.state === 'not_sent'/);
   assert.match(ui, /仅网页/);
   assert.match(ui, /QQ 状态待确认/);
   assert.match(html, /Enter 发送 · Shift \+ Enter 换行/);

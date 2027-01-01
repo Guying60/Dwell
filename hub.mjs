@@ -47,6 +47,7 @@ const orchestrator = new GroupOrchestrator({
 const bridgeManager = new BridgeManager({ rootDir: __dirname, config, bridges });
 const server = createHubServer({
   rootDir: __dirname,
+  simulationLedgerPath: path.join(__dirname, 'data', 'simulate-receipts.json'),
   configStore,
   onebot,
   bridges,

@@ -1,5 +1,6 @@
 /* Agent Hub · QQ 三人小群中枢 — Web UI（零依赖，原生 ES Module） */
 import { md } from './markdown.js';
+import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -144,7 +145,7 @@ function sourceTag(src) {
   const proactive = src.includes('proactive');
   if (src === 'qq') return ['QQ', 'qq'];
   if (src === 'qq_external') return ['QQ · 外部', 'qq'];
-  if (src.startsWith('qq+')) return [proactive ? '主动 · 已发 QQ' : '已发 QQ', 'qq'];
+  if (src.startsWith('qq+')) return proactive ? ['主动', 'qq'] : null;
   if (src.startsWith('web_only')) return [proactive ? '主动 · 仅网页' : '仅网页', 'web'];
   return null;
 }
@@ -179,6 +180,12 @@ const S = {
   logQuery: '',
   pendingImgs: [],
   readingImgs: 0,
+  draft: null,
+  draftReady: false,
+  draftBusy: false,
+  draftError: false,
+  pendingState: null,
+  pendingChecks: 0,
   transcript: [],
   incoming: [],
   matches: [],
@@ -265,6 +272,7 @@ function connect() {
     try { evt = JSON.parse(e.data); } catch { return; }
     if (evt.type === 'state') {
       S.sse = 'open';
+      const reconnected = !S.ready;
       if (!S.ready) {
         S.ready = true;
         S.state = evt.payload;
@@ -277,6 +285,7 @@ function connect() {
         renderTranscript([]);
       }
       scheduleState(evt.payload);
+      void ensureComposerScope(evt.payload.qq, reconnected);
     } else if (evt.type === 'message' && S.ready) {
       onLiveMessage(evt.payload);
     } else if (evt.type === 'delivery' && S.ready) {
@@ -317,7 +326,6 @@ function renderTranscript(list) {
 
 function deliveryMarkup(m) {
   if (!m.deliveries || !m.id) return '';
-  const labels = { queued: '等待调度', sending: '提交中', delivered: '已送达', not_sent: '未送达', unknown: '送达未确认' };
   const reasons = {
     TAB_FROZEN: '浏览器冻结了目标页面，尚未发送', TAB_DISCARDED: '目标标签页已被浏览器回收',
     HUB_RESTARTED: '中枢已重启', SEND_UNCONFIRMED: '无法确认原网页是否已经发送，勿重复提交',
@@ -325,12 +333,16 @@ function deliveryMarkup(m) {
     ATTACHMENT_MISSING: '原附件不可读取，未发送', QUEUE_RESET: '未发送的队列已重置', QUEUE_LIMIT: '超过未读队列上限，未发送',
     EXTENSION_DISCONNECTED: '浏览器扩展未连接', RELOAD_BUSY: '扩展正在重载，尚未发送', CONTENT_NOT_READY: '请刷新目标网页加载新扩展',
   };
-  const reply = { completed: ' · 已生成回复', silent: ' · 已读静默', approval: ' · 等待授权', skipped: ' · 回复未发布', failed: ' · 调用结束' };
   return Object.entries(m.deliveries).map(([key, d]) => {
-    const state = labels[d.state] ? d.state : 'unknown';
-    const title = reasons[d.code] || (state === 'delivered' ? '已在 AI 原网页确认出现本次提交的新用户消息' : state === 'unknown' ? '可能已发送，不能安全重试' : state === 'queued' ? '已记录到中枢，尚未向该 AI 提交' : labels[state]);
-    const retry = state === 'not_sent' ? `<button type="button" class="delivery-retry" data-retry-message="${esc(m.id)}" data-retry-target="${esc(key)}" data-retry-attempt="${Number(d.attempt)}">重试</button>` : '';
-    return `<span class="delivery-item ${state}" title="${esc(title)}">${esc(agentName(key))}：${labels[state]}${reply[d.reply] || ''}${retry}</span>`;
+    if (d.state === 'not_sent') {
+      const title = `${agentName(key)} 未送达：${reasons[d.code] || '消息尚未提交'}。点击重试`;
+      return `<button type="button" class="delivery-retry" aria-label="${esc(title)}" title="${esc(title)}" data-retry-message="${esc(m.id)}" data-retry-target="${esc(key)}" data-retry-attempt="${Number(d.attempt)}">!</button>`;
+    }
+    if (d.state === 'unknown' && !['completed', 'silent', 'approval', 'skipped'].includes(d.reply)) {
+      const title = `${agentName(key)} 送达未确认：${reasons[d.code] || '可能已发送，不能安全重试'}`;
+      return `<span class="delivery-unknown" role="img" tabindex="0" aria-label="${esc(title)}" title="${esc(title)}">?</span>`;
+    }
+    return '';
   }).join('');
 }
 
@@ -1216,7 +1228,20 @@ function autosize() {
   el.input.style.height = `${Math.min(el.input.scrollHeight, 200)}px`;
 }
 function syncSend() {
-  el.send.disabled = S.readingImgs > 0 || (!el.input.value.trim() && S.pendingImgs.length === 0);
+  const pending = S.draft?.meta?.pending;
+  const locked = !S.draftReady || S.draftBusy || !!pending;
+  el.input.readOnly = locked;
+  $('#imgBtn').disabled = locked;
+  $('#commandsBtn').disabled = locked;
+  el.send.disabled = !S.draftReady || S.draftError || S.draftBusy || S.readingImgs > 0 || (pending ? S.pendingState !== 'not_found' : (!el.input.value.trim() && S.pendingImgs.length === 0));
+  el.send.title = pending ? '重试本次提交（同一消息编号）' : '发送 (Enter)';
+  const sendLabel = el.send.querySelector('span');
+  if (sendLabel) sendLabel.textContent = pending && S.pendingState === 'not_found' ? '重试' : '发送';
+  const hint = $('#draftStatus');
+  hint.hidden = !pending && !S.draftError && S.readingImgs === 0;
+  $('#draftStatusText').textContent = S.draftError ? '草稿无法保存，请勿刷新；请检查浏览器存储' : S.readingImgs ? '正在保存图片，请稍候' : pending ? ({ not_found: '中枢尚未记录，可重试本次提交', accepted: '已记录', unknown: '发送结果未确认，请先检查记录', pending: '中枢正在记录消息', checking: '正在检查发送状态', sending: '正在提交到中枢' }[S.pendingState] || '无法确认发送结果，原草稿仍保留') : '';
+  $('#draftCheck').hidden = !pending || S.draftBusy;
+  $('#draftEdit').hidden = !pending || S.draftBusy || ['sending','checking','pending'].includes(S.pendingState);
 }
 
 function renderAttachments() {
@@ -1225,22 +1250,98 @@ function renderAttachments() {
   bar.innerHTML = S.pendingImgs
     .map(
       (im, i) =>
-        `<div class="attach-item"><img src="${esc(im.dataUrl)}" alt="${esc(im.filename)}" /><button type="button" data-rm-img="${i}" title="移除">${icon('x')}</button></div>`,
+        `<div class="attach-item"><img src="${esc(im.dataUrl)}" alt="${esc(im.filename)}" /><button type="button" data-rm-img="${i}" title="移除"${S.draftBusy || S.draft?.meta?.pending ? ' disabled' : ''}>${icon('x')}</button></div>`,
     )
     .join('');
   syncSend();
 }
 
-function readImage(file) {
+function readImage(file, filename = file.name || 'paste.png') {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(reader.error);
-    reader.onload = () => resolve({ dataUrl: reader.result, filename: file.name || 'paste.png' });
+    reader.onload = () => resolve({ dataUrl: reader.result, filename });
     reader.readAsDataURL(file);
   });
 }
 
+let draftResources, scopeGeneration = 0, loadingScope = null;
+async function ensureComposerScope(qq, reconnected = false) {
+  const scope = composerScope(qq);
+  if (!scope) return;
+  const key = `${scope.ownerQq}:${scope.groupId}`;
+  if (loadingScope === key) return;
+  if (!loadingScope && S.draftReady && S.draft?.scope.ownerQq === scope.ownerQq && S.draft?.scope.groupId === scope.groupId) {
+    // On reconnect, query only; never automatically POST a previously attempted send.
+    if (reconnected && S.draft?.meta.pending && !S.draftBusy) void checkPending();
+    return;
+  }
+  const generation = ++scopeGeneration;
+  loadingScope = key;
+  S.draftReady = false;
+  S.draft = null;
+  S.draftBusy = false;
+  S.draftError = false;
+  S.pendingState = null;
+  S.pendingChecks = 0;
+  syncSend();
+  try {
+    draftResources ||= Promise.all([claimDraftTab(), openDraftImages()]);
+    const [tab, images] = await draftResources;
+    const draft = await new ComposerDraft({ storage: sessionStorage, images, tab, scope }).load();
+    const previews = await Promise.all(draft.files.map(f => readImage(f.blob, f.filename)));
+    if (generation !== scopeGeneration) return;
+    S.draft = draft;
+    el.input.value = draft.meta.text;
+    S.pendingImgs = previews;
+    S.draftReady = true;
+    renderAttachments(); autosize(); syncSend();
+    if (draft.meta.pending) void checkPending();
+  } catch (err) {
+    if (generation !== scopeGeneration) return;
+    S.draftError = true;
+    toast(`草稿恢复失败：${err.message}`, 'err', 6500);
+    syncSend();
+  } finally { if (generation === scopeGeneration) loadingScope = null; }
+}
+
+function saveDraftText() {
+  if (!S.draftReady || !S.draft || S.draft.meta.pending) return;
+  try { S.draft.text(el.input.value); S.draftError = false; }
+  catch { S.draftError = true; }
+}
+
+async function checkPending() {
+  const draft = S.draft, pending = draft?.meta?.pending;
+  if (!pending || S.draftBusy || !S.draftReady) return;
+  S.draftBusy = true; S.pendingState = 'checking'; syncSend();
+  try {
+    const res = await fetch(draft.statusUrl(), { cache: 'no-store', headers: { 'X-Qunxi-Action': 'simulate-status' } });
+    const status = await res.json();
+    if (!res.ok || !status.ok || status.clientMessageId !== pending.id) throw new Error(status.error || '无法读取提交记录');
+    if (status.accepted) {
+      await draft.accept(pending.id);
+      if (S.draft === draft) { el.input.value = draft.meta.text; if (pending.useDraft) S.pendingImgs = []; S.pendingState = null; S.draftError = false; }
+    } else if (S.draft === draft) {
+      S.pendingState = Date.now() - pending.createdAt > DRAFT_TTL ? 'unknown' : (['not_found', 'pending', 'unknown'].includes(status.state) ? status.state : 'unknown');
+    }
+  } catch { if (S.draft === draft) S.pendingState = 'unknown'; }
+  finally {
+    if (S.draft === draft) {
+      S.draftBusy = false; renderAttachments(); autosize(); syncSend();
+      // A POST may still be finishing after a refresh. Bounded read-only checks
+      // confirm acceptance without requiring another click or resending its body.
+      if (draft.meta.pending?.id === pending.id && ['pending', 'not_found'].includes(S.pendingState) && ++S.pendingChecks <= 6) {
+        setTimeout(() => { if (S.draft === draft && draft.meta.pending?.id === pending.id && !S.draftBusy) void checkPending(); }, 1500);
+      }
+    }
+  }
+}
+
 async function addImageFiles(fileList) {
+  const draft = S.draft;
+  if (S.readingImgs) return toast('正在保存图片，请稍后再添加', 'info');
+  if (!S.draftReady || !draft || S.draftBusy || draft.meta.pending || S.readingImgs) return;
   const files = [];
   for (const f of Array.from(fileList || [])) {
     if (!f || !/^image\/(png|jpeg|gif|webp)$/i.test(f.type)) {
@@ -1260,16 +1361,18 @@ async function addImageFiles(fileList) {
   if (!files.length) return;
   S.readingImgs += files.length;
   syncSend();
-  const results = await Promise.allSettled(files.map(readImage));
-  S.readingImgs -= files.length;
-  for (const result of results) {
-    if (result.status === 'fulfilled') S.pendingImgs.push(result.value);
-    else toast('图片读取失败，请重新选择', 'err');
-  }
-  renderAttachments();
+  try {
+    // Persist original File bytes before displaying previews or allowing Send.
+    const add = files.map(f => ({ blob: f, filename: f.name || 'paste.png' }));
+    await draft.setFiles([...draft.files, ...add]);
+    const previews = await Promise.all(add.map(f => readImage(f.blob, f.filename)));
+    if (S.draft === draft) { S.pendingImgs.push(...previews); S.draftError = false; }
+  } catch (err) { if (S.draft === draft) toast(`图片保存失败：${err.message}，请重新选择或刷新恢复`, 'err', 6500); }
+  finally { S.readingImgs = Math.max(0, S.readingImgs - files.length); if (S.draft === draft) renderAttachments(); else syncSend(); }
 }
 
 function insertText(text) {
+  if (!S.draftReady || S.draftBusy || S.draft?.meta?.pending) return;
   const { input } = el;
   input.focus();
   if (text.startsWith('/')) {
@@ -1284,41 +1387,47 @@ function insertText(text) {
     input.setSelectionRange(pos, pos);
   }
   autosize();
+  saveDraftText();
   syncSend();
   updatePalette();
 }
 
 async function send(textArg) {
-  const fromInput = textArg == null;
-  if (fromInput && S.readingImgs > 0) return toast('正在读取图片，请稍候', 'info');
-  const text = String(textArg ?? el.input.value).trim();
+  const draft = S.draft;
+  if (!S.draftReady || S.draftError || !draft || S.draftBusy || S.readingImgs > 0) return;
+  const pending = draft.meta.pending;
+  if (pending && (textArg != null || S.pendingState !== 'not_found')) return;
+  const fromInput = pending ? pending.useDraft : textArg == null;
+  const text = pending ? pending.text : String(textArg ?? el.input.value).trim();
   const images = fromInput ? S.pendingImgs.slice() : [];
+  if (fromInput && images.length !== draft.files.length) return toast('有附件尚未恢复，请刷新后再发送', 'warn');
   // Leave room for filenames and text within /api/simulate's 16 MiB JSON limit.
   if (images.length && images.reduce((n, im) => n + im.dataUrl.length, 0) + new Blob([text]).size > 16 * 1024 * 1024 - 8192) {
     return toast('图片和文字合计过大，请分多条发送', 'warn');
   }
   if (!text && images.length === 0) return;
-  if (fromInput) {
-    S.justSentAt = performance.now();
-    el.input.value = '';
-    S.pendingImgs = [];
-    renderAttachments();
-    autosize();
-    syncSend();
-  }
+  if (pending && Date.now() - pending.createdAt > DRAFT_TTL) { S.pendingState = 'unknown'; syncSend(); return; }
+  try { if (!pending) { draft.text(el.input.value); draft.begin(text, fromInput); } }
+  catch { S.draftError = true; syncSend(); return; }
+  const requestId = draft.meta.pending.id;
+  S.pendingChecks = 0;
+  S.draftBusy = true; S.pendingState = 'sending';
+  renderAttachments(); syncSend();
   hidePalette();
   try {
-    await post('/api/simulate', { text, images });
-    if (text.startsWith('/')) toast(`已执行 ${text.split(/\s+/)[0]}`, 'ok', 1800);
-  } catch (err) {
-    toast(`发送失败：${err.message}`, 'err');
-    if (fromInput && !el.input.value) {
-      el.input.value = text;
-      S.pendingImgs = images;
-      renderAttachments();
-      autosize();
-      syncSend();
+    const result = await post('/api/simulate', draft.requestBody(images), { 'X-Qunxi-Action': 'simulate-message' });
+    if (result.accepted !== true || result.clientMessageId !== requestId) throw new Error('中枢尚未确认本次消息');
+    await draft.accept(requestId);
+    if (S.draft === draft) {
+      S.justSentAt = performance.now(); el.input.value = draft.meta.text;
+      if (fromInput) S.pendingImgs = [];
+      S.pendingState = null; S.draftError = false;
+      if (text.startsWith('/')) toast(`已提交 ${text.split(/\s+/)[0]}`, 'ok', 1800);
     }
+  } catch (err) {
+    if (S.draft === draft) { S.pendingState = 'unknown'; toast(`尚未确认发送：${err.message}，原草稿与图片已保留`, 'warn', 6000); }
+  } finally {
+    if (S.draft === draft) { S.draftBusy = false; renderAttachments(); autosize(); syncSend(); if (draft.meta.pending) void checkPending(); }
   }
 }
 
@@ -1372,6 +1481,7 @@ function hidePalette() {
 }
 
 function pickPalette(i) {
+  if (!S.draftReady || S.draftBusy || S.draft?.meta.pending) { hidePalette(); return; }
   const it = S.pal?.items[i];
   if (!it) return;
   const { input } = el;
@@ -1386,6 +1496,7 @@ function pickPalette(i) {
   }
   hidePalette();
   autosize();
+  saveDraftText();
   syncSend();
   input.focus();
 }
@@ -1971,6 +2082,7 @@ function bind() {
       el.input.value = '';
     }
     autosize();
+    saveDraftText();
     syncSend();
     updatePalette();
   });
@@ -2004,6 +2116,12 @@ function bind() {
     }
   });
   el.send.onclick = () => send();
+  $('#draftCheck').onclick = () => checkPending();
+  $('#draftEdit').onclick = () => {
+    if (!S.draft?.meta.pending || S.draftBusy || !confirm('中枢可能已经收到这条消息。继续编辑只解除待确认锁，不会重发；再次点击发送将是一条新消息，请先核对聊天记录。继续编辑？')) return;
+    try { S.draft.releasePending(); S.pendingState = null; S.draftError = false; renderAttachments(); syncSend(); }
+    catch { S.draftError = true; syncSend(); }
+  };
   $('#imgBtn').onclick = () => $('#imgPicker').click();
   $('#imgPicker').onchange = (e) => {
     addImageFiles(e.target.files);
@@ -2101,8 +2219,12 @@ function bind() {
       return;
     }
     if (t.dataset.rmImg != null) {
-      S.pendingImgs.splice(Number(t.dataset.rmImg), 1);
-      renderAttachments();
+      const draft = S.draft, i = Number(t.dataset.rmImg);
+      if (!draft || !S.draftReady || draft.meta.pending || S.draftBusy || S.readingImgs || !Number.isInteger(i) || i < 0 || i >= draft.files.length) return;
+      S.draftBusy = true; syncSend();
+      draft.setFiles(draft.files.filter((_, index) => index !== i)).then(() => {
+        if (S.draft === draft) { S.pendingImgs.splice(i, 1); S.draftError = false; }
+      }).catch(err => toast(`移除图片失败：${err.message}`, 'err')).finally(() => { if (S.draft === draft) { S.draftBusy = false; renderAttachments(); } });
       return;
     }
     if (t.dataset.zoom) {
@@ -2370,9 +2492,7 @@ function bind() {
       e.preventDefault();
       el.input.focus();
       if (!el.input.value) {
-        el.input.value = '/';
-        syncSend();
-        updatePalette();
+        insertText('/');
       }
     }
   });
@@ -2385,4 +2505,6 @@ function bind() {
 }
 
 bind();
+syncSend();
+window.addEventListener('beforeunload', event => { if (S.readingImgs || S.draftError) { event.preventDefault(); event.returnValue = ''; } });
 connect();

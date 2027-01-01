@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,7 @@ import { AvatarStore, isValidQqNumber } from './avatar-store.mjs';
 import { ConfigStore } from './config-store.mjs';
 import { logger } from './logger.mjs';
 import { SetupService } from './setup-service.mjs';
+import { SimulationLedger, SIMULATION_TTL_MS, validSimulationId } from './simulation-ledger.mjs';
 import { acceptWebSocketUpgrade, verifyOneBotToken } from './ws-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +34,34 @@ function isLocalActionRequest(req, action) {
     return ['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname) && !host.username && !host.password &&
       host.pathname === '/' && !host.search && !host.hash && Number(host.port || 80) === req.socket.localPort && req.headers.origin === host.origin;
   } catch { return false; }
+}
+
+function isLocalReadRequest(req, action) {
+  if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers['x-qunxi-action'] !== action) return false;
+  if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return false;
+  try {
+    const host = new URL('http://' + (req.headers.host || ''));
+    return ['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname) && !host.username && !host.password &&
+      host.pathname === '/' && !host.search && !host.hash && Number(host.port || 80) === req.socket.localPort &&
+      (!req.headers.origin || req.headers.origin === host.origin);
+  } catch { return false; }
+}
+
+function validateSimulationScope(scope, cfg) {
+  if (!scope || !Number.isSafeInteger(scope.ownerQq) || !Number.isSafeInteger(scope.groupId) ||
+      scope.ownerQq !== cfg.qq.owner_qq || scope.groupId !== cfg.qq.group_id) {
+    throw new HttpError(409, '消息所属群聊或主人已变化');
+  }
+}
+
+function validSimulationTime(createdAt) {
+  return Number.isSafeInteger(createdAt) && createdAt > 0 && createdAt <= Date.now() + 5 * 60 * 1000;
+}
+
+function simulationExpired(createdAt) { return Date.now() - createdAt > SIMULATION_TTL_MS; }
+
+function callSimulationLedger(fn) {
+  try { return fn(); } catch (err) { throw new HttpError(err.statusCode || 503, err.message); }
 }
 
 class HttpError extends Error {
@@ -156,9 +186,12 @@ export function createHubServer({
   setupService = null,
   onShutdown = null,
   onEnableDockerBind = null,
+  simulationLedgerPath = null,
 }) {
   const store = configStore || new ConfigStore({ config, configPath });
   const cfg = store.config;
+  const simulateLedger = new SimulationLedger(simulationLedgerPath);
+  const pendingSimulation = new Set();
   const avatars = avatarStore || new AvatarStore(null);
   const sseClients = new Map(); // res -> { compact: boolean, keepAlive: Timeout }
   let listenersAttached = false;
@@ -498,10 +531,59 @@ export function createHubServer({
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/simulate/status') {
+      if (!isLocalReadRequest(req, 'simulate-status')) throw new HttpError(403, '仅允许本机同源控制台查询消息接收状态');
+      const clientMessageId = url.searchParams.get('clientMessageId');
+      const createdAt = Number(url.searchParams.get('clientCreatedAt'));
+      if (!url.searchParams.has('ownerQq') || !url.searchParams.has('groupId')) throw new HttpError(400, '缺少消息归属');
+      const scope = { ownerQq: Number(url.searchParams.get('ownerQq')), groupId: Number(url.searchParams.get('groupId')) };
+      validateSimulationScope(scope, cfg);
+      if (!validSimulationId(clientMessageId) || !validSimulationTime(createdAt)) throw new HttpError(400, '无效消息编号或创建时间');
+      const record = callSimulationLedger(() => simulateLedger.get(clientMessageId));
+      if (record && (record.ownerQq !== scope.ownerQq || record.groupId !== scope.groupId || record.createdAt !== createdAt)) {
+        throw new HttpError(409, '消息编号不属于当前群聊、主人或创建时间');
+      }
+      const state = record?.state === 'accepted' ? 'accepted'
+        : pendingSimulation.has(clientMessageId) ? 'pending'
+        : record || simulationExpired(createdAt) ? 'unknown'
+        : 'not_found';
+      sendJson(res, 200, { ok: true, clientMessageId, accepted: state === 'accepted', state,
+        ...(state === 'accepted' ? { id: record.id } : {}) });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/simulate') {
       const body = await readJsonBody(req, 16 * 1024 * 1024);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, '无效消息请求');
       const text = String(body.text || '').trim();
       const rawImgs = Array.isArray(body.images) ? body.images : [];
+      const clientMessageId = body.clientMessageId;
+      let receipt = null, scope, createdAt, fingerprint;
+      if (clientMessageId !== undefined) {
+        if (!isLocalActionRequest(req, 'simulate-message')) throw new HttpError(403, '仅允许本机同源控制台提交带消息编号的请求');
+        if (!validSimulationId(clientMessageId)) throw new HttpError(400, '无效消息编号');
+        scope = body.scope;
+        validateSimulationScope(scope, cfg);
+        createdAt = body.clientCreatedAt;
+        if (!validSimulationTime(createdAt)) throw new HttpError(400, '无效消息创建时间');
+        if (simulationExpired(createdAt)) throw new HttpError(409, '该消息编号已过期，无法确认之前是否接收，请勿重试');
+        if (body.text !== undefined && typeof body.text !== 'string') throw new HttpError(400, '无效消息文本');
+        if ((body.images !== undefined && !Array.isArray(body.images)) || rawImgs.length > 4 || rawImgs.some(img => !img || typeof img.dataUrl !== 'string' || !img.dataUrl || (img.filename !== undefined && typeof img.filename !== 'string'))) throw new HttpError(400, '无效图片附件');
+        if (rawImgs.length && !mediaStore) throw new HttpError(503, '图片存储不可用');
+        fingerprint = createHash('sha256').update(JSON.stringify([text, rawImgs.map(img => [img.dataUrl, img.filename || ''])])).digest('hex');
+        receipt = callSimulationLedger(() => simulateLedger.get(clientMessageId));
+        if (receipt && (receipt.ownerQq !== scope.ownerQq || receipt.groupId !== scope.groupId || receipt.createdAt !== createdAt || receipt.fingerprint !== fingerprint)) throw new HttpError(409, '消息编号与原请求不一致');
+        if (receipt) {
+          if (pendingSimulation.has(clientMessageId) && receipt.state !== 'accepted') {
+            sendJson(res, 202, { ok: true, accepted: false, state: 'pending', clientMessageId });
+          } else if (receipt.state !== 'accepted' || !simulateLedger.available) {
+            sendJson(res, 409, { ok: false, accepted: false, state: 'unknown', clientMessageId, error: '消息已保留但接收结果不确定，请勿重复发送' });
+          } else {
+            sendJson(res, 200, { ok: true, accepted: true, state: 'accepted', id: receipt.id, clientMessageId, images: receipt.images });
+          }
+          return;
+        }
+      }
       if (!text && rawImgs.length === 0) {
         throw new HttpError(400, 'text or images is required');
       }
@@ -511,13 +593,33 @@ export function createHubServer({
           if (img?.dataUrl) savedImages.push(mediaStore.saveDataUrl(img.dataUrl, img.filename));
         }
       }
-      const id = await new Promise((resolve, reject) => {
-        orchestrator.handleSimulatedOwnerMessage(text, savedImages, resolve).then(() => resolve(null), err => {
-          orchestrator.recordSystemNotice(`模拟发送异常: ${err.message}`, 'error');
-          reject(err);
+      if (clientMessageId !== undefined) {
+        // Persist reservation before handing off, including slash commands (which can act immediately).
+        // A crash before the transcript acknowledgement leaves an unknown reservation, never a retry.
+        receipt = callSimulationLedger(() => simulateLedger.reserve({ clientMessageId, createdAt, ownerQq: scope.ownerQq, groupId: scope.groupId, fingerprint }));
+      }
+      if (receipt) pendingSimulation.add(clientMessageId);
+      try {
+        const id = await new Promise((resolve, reject) => {
+          const accept = id => {
+            try {
+              if (receipt) callSimulationLedger(() => simulateLedger.accept(receipt, id, savedImages));
+              resolve(id);
+            } catch (err) { reject(err); throw err; }
+          };
+          orchestrator.handleSimulatedOwnerMessage(text, savedImages, accept).then(() => {
+            // A normal accepted slash command passes null explicitly; a missing callback is unknown.
+            if (receipt && receipt.state !== 'accepted') reject(new HttpError(409, '消息接收结果不确定，请勿重复发送'));
+            else resolve(null);
+          }, err => {
+            orchestrator.recordSystemNotice('模拟发送异常: ' + err.message, 'error');
+            reject(err);
+          });
         });
-      });
-      sendJson(res, 200, { ok: true, id, images: savedImages });
+        sendJson(res, 200, { ok: true, id, images: savedImages, ...(receipt ? { clientMessageId, accepted: true, state: 'accepted' } : {}) });
+      } finally {
+        if (receipt) pendingSimulation.delete(clientMessageId);
+      }
       return;
     }
 
@@ -570,8 +672,17 @@ export function createHubServer({
     if (method === 'POST' && pathname === '/api/config') {
       const body = await readJsonBody(req);
       store.validatePatch(body);
+      const assertScopeIdle = () => {
+        const changingScope = (body.qq?.group_id !== undefined && Number(body.qq.group_id) !== cfg.qq.group_id) ||
+          (body.qq?.owner_qq !== undefined && Number(body.qq.owner_qq) !== cfg.qq.owner_qq);
+        if (changingScope && (pendingSimulation.size || orchestrator.extensionReloadBlocker?.())) {
+          throw new HttpError(409, '当前群聊正在接收或发送消息，请稍后再更换群号或主人');
+        }
+      };
+      assertScopeIdle();
       if (typeof body.autostart === 'boolean' && isAutoStartSupported()) {
         await setAutoStartEnabled(body.autostart, rootDir);
+        assertScopeIdle();
       }
       store.applyPatch(body);
       store.save();
