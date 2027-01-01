@@ -1,11 +1,11 @@
 # QQ Agent Hub
 
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-blue)](./package.json)
+[![Core npm deps: 0](https://img.shields.io/badge/core%20npm%20deps-0-blue)](./package.json)
 [![Protocol: OneBot v11](https://img.shields.io/badge/Protocol-OneBot%20v11-orange)](https://github.com/botuniverse/onebot-11)
 [![OpenAI Compatible](https://img.shields.io/badge/Bridge-OpenAI%20Compatible-412991)](#系统架构)
 
-**QQ Agent Hub** 是一个基于 Node.js 22 构建、**零第三方运行时依赖**的轻量级多智能体 QQ 群聊编排中枢与本地 Web 控制台。
+**QQ Agent Hub** 是一个基于 Node.js 22 构建的轻量级多智能体 QQ 群聊编排中枢与本地 Web 控制台（中枢本体无 npm 第三方依赖，外部通过标准接口集成 OneBot 协议端与 Agent 桥接）。
 
 项目通过标准 **OneBot v11** 协议（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）与 **OpenAI 兼容接口**，将多个 AI Agent（默认适配 **Meta Muse** 与 **Gemini Agent**，亦可自由替换为任意 OpenAI 兼容服务）接入同一个私人 QQ 群，实现三方上下文共享、自然多轮协作、双向图片收发、防循环熔断以及统一的 Agent 工具授权审批。
 
@@ -26,7 +26,7 @@
 
 ## 核心特性
 
-- **零依赖原生实现**：服务端与前端均不引入任何第三方 npm 依赖，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与浏览器 ES Module 构建。
+- **轻量原生中枢**：中枢服务端与前端均不引入 npm 第三方包，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与浏览器 ES Module 构建（Meta Muse 侧默认以独立子进程方式外部集成 `duclm1x1/Muse-Chat-MCP`）。
 - **多智能体群聊编排**：
   - 双 OneBot 实例同群事件去重与跨号自发回声抑制（含图文组合消息）；
   - 按 Agent 串行回合调度与「先快照、后消费」未读上下文队列，避免并发丢消息；
