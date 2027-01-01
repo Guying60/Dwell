@@ -233,7 +233,7 @@
       <div class="modal-head">
         <div>
           <h3>配置 QQ 与桥接</h3>
-          <p>保存后自动写入 config.json 并即时生效，无需手动编辑文件</p>
+          <p>保存到本机 config.json 后立即生效。</p>
         </div>
         <button type="button" class="icon-btn" id="cfgClose" title="关闭"></button>
       </div>
@@ -269,18 +269,18 @@
     </div>
   </div>
   <div class="modal-wrap" id="setupModal" role="dialog" aria-label="环境配置" aria-modal="true" tabindex="-1" hidden>
-    <div class="modal wide setup-modal">
+    <div class="modal setup-modal">
       <div class="modal-head">
         <div class="setup-head-row">
           <h3>环境配置</h3>
-          <span class="run-badge" id="setupScore">0 / 5</span>
+          <div class="setup-prog" aria-hidden="true"><i id="setupProgBar"></i></div>
+          <span id="setupScore" role="status">0 / 5 已就绪</span>
         </div>
         <div class="setup-head-acts">
           <button type="button" class="btn sm" id="setupRefresh"><span data-icon="refresh"></span>检测</button>
           <button type="button" class="icon-btn" id="setupClose" title="关闭"></button>
         </div>
       </div>
-      <div class="setup-prog"><i id="setupProgBar"></i></div>
       <div class="modal-body setup-list" id="setupBody"></div>
     </div>
   </div>

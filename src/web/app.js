@@ -4,6 +4,10 @@ const $ = (sel, root = document) => root.querySelector(sel);
 
 /* ─────────────────────────── Icons (Lucide paths, MIT) ─────────────────────────── */
 const ICONS = {
+  windows: '<path stroke="none" fill="currentColor" d="M2 5l8-1.1V11H2zm9.5-1.3L22 2v9H11.5zM2 12.5h8v7.6L2 19zm9.5 0H22V22l-10.5-1.7z"/>',
+  containers: '<path stroke-width="1.6" d="m3 10 4.5-2.5L12 10v5l-4.5 2.5L3 15zm9 0 4.5-2.5L21 10v5l-4.5 2.5L12 15zm-4.5-2.5v-3L12 2l4.5 2.5v3M8 4.8 12 7l4-2.2M12 7v3m-9 0 4.5 2.5L12 10l4.5 2.5L21 10M7.5 12.5v5L12 20l4.5-2.5v-5"/>',
+  browser: '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 9h20M6 6.5h.1m3 0h.1"/>',
+  scan: '<path d="M3 8V4a1 1 0 0 1 1-1h4m8 0h4a1 1 0 0 1 1 1v4M3 16v4a1 1 0 0 0 1 1h4m13-5v4a1 1 0 0 1-1 1h-4M3 12h18"/>',
   search: '<circle cx="10.5" cy="10.5" r="7.25"/><path d="m16 16 5 5"/>',
   up: '<path d="M12 19V5m-7 7 7-7 7 7"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1m0-15a3.5 3.5 0 0 1 0 6.5M18 15q4 1 4 5"/>',
@@ -541,143 +545,209 @@ function renderSetupBanner() {
   );
 }
 
+// Shared by the two connection services. Keep credentials and per-account
+// actions out of the method descriptions, even when a name or QQ ID is long.
+function setupOption({ glyph, title, badge, description, actions, preferred = false }) {
+  return `
+    <div class="setup-option${preferred ? ' preferred' : ''}">
+      <div class="option-head">
+        ${icon(glyph)}<strong>${title}</strong>
+        ${badge ? `<span>${badge}</span>` : ''}
+      </div>
+      <div class="option-description">${description}</div>
+      <div class="option-actions">${actions}</div>
+    </div>`;
+}
+
+const EXAMPLE_QQ = { group_id: 123456789, owner_qq: 100000001, muse: 200000001, gemini: 200000002 };
+const hasNumber = (key, value) => Number(value) > 0 && Number(value) !== EXAMPLE_QQ[key];
+
+function napcatAccounts(step) {
+  const docker = step.docker || {};
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const rows = ['muse', 'gemini'].map(key => {
+    const qq = S.state.agents?.[key]?.qq;
+    const displayName = agentName(key);
+    const name = esc(displayName);
+    const connected = step[key + 'Connected'];
+    const id = hasNumber(key, qq) ? `QQ ${esc(qq)}` : '未填写 QQ 号';
+    const wsUrl = `${wsProto}//${location.host}/onebot/${key}`;
+    const webUrl = docker.webUrls?.[key] || `http://127.0.0.1:${key === 'muse' ? 6099 : 6100}/webui`;
+    const label = connected ? '打开后台' : '扫码登录';
+    const webLink = docker.state === 'running'
+      ? `<a class="btn sm${connected ? '' : ' primary'}" href="${esc(webUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${name} ${label}">${icon(connected ? 'ext' : 'scan')}${label}</a>`
+      : '';
+    return `
+      <div class="setup-account">
+        ${avatar(key, displayName)}
+        <div class="account-id"><strong>${name}</strong><span>${id}</span></div>
+        <span class="account-status${connected ? ' connected' : ''}">${connected ? '已连接' : '未连接'}</span>
+        <div class="account-actions">
+          <button class="btn sm" data-copy-text="${esc(wsUrl)}" data-copy-label="已复制 ${name} 的反向 WS 地址" aria-label="复制 ${name} 的反向 WS 地址" title="${esc(wsUrl)}">${icon('copy')}复制 WS 地址</button>
+          ${webLink}
+        </div>
+      </div>`;
+  });
+  return `<div class="setup-accounts">${rows.join('')}</div>`;
+}
+
+function napcatOptions(step) {
+  const docker = step.docker || {};
+  const running = docker.state === 'running';
+  const starting = docker.state === 'starting';
+  const failed = docker.state === 'error';
+  const stop = `<button class="btn sm" data-setup-action="napcat_docker_down">${icon('power')}停止容器</button>`;
+  if (step.done) return { actions: running ? stop : '', details: napcatAccounts(step) };
+
+  const windows = setupOption({
+    glyph: 'windows',
+    title: 'Windows 桌面版',
+    badge: !docker.hasDocker ? '推荐' : '',
+    preferred: !docker.hasDocker,
+    description: '在「网络配置」新建 WebSocket 客户端。<br>粘贴小号对应的 WS 地址，保存并启用。',
+    actions: `<a class="btn sm${docker.hasDocker ? '' : ' primary'}" href="https://github.com/NapNeko/NapCatQQ-Desktop/releases" target="_blank" rel="noopener noreferrer">${icon('download')}下载 NapCat 桌面版</a>`,
+  });
+
+  let description = '自动为两个小号创建容器并配置反向 WS。<br>启动后，分别点击下方的「扫码登录」。';
+  let actions = `<button class="btn sm primary" data-setup-action="napcat_docker_up">${icon('play')}${failed ? '重试启动' : '一键启动双容器'}</button>`;
+  let badge = '已检测到';
+  if (running) {
+    badge = '运行中';
+    description = '两个容器已启动，反向 WS 已配置。<br>点击「扫码登录」，用手机 QQ 扫码。';
+    actions = `<button class="btn sm" data-setup-action="napcat_docker_up">${icon('refresh')}重新启动</button>${stop}`;
+  } else if (starting) {
+    badge = '启动中';
+    description = '首次启动需要下载镜像，请稍候。<br>两个容器就绪后，下方会显示扫码入口。';
+    actions = `<button class="btn sm spin" disabled>${icon('refresh')}正在启动…</button>`;
+  } else if (!docker.hasDocker) {
+    badge = '未检测到';
+    description = '安装并启动 Docker Desktop，重启中枢。<br>检测到 Docker 后即可一键配置两个小号。';
+    actions = `<button class="btn sm" disabled>${icon('play')}一键启动双容器</button>`;
+  } else if (failed) {
+    badge = '启动失败';
+  }
+  const containers = setupOption({
+    glyph: 'containers', title: 'Docker 容器', badge, description, actions, preferred: docker.hasDocker && !failed,
+  });
+  const error = failed && docker.detail
+    ? `<div class="setup-error" role="alert">${icon('alert')}<span>${esc(docker.detail)}</span></div>` : '';
+  return {
+    details: `<div class="setup-options">${windows}${containers}</div>${error}${napcatAccounts(step)}`,
+  };
+}
+
+function geminiOptions(step) {
+  const open = `<a class="btn sm" href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Gemini</a>`;
+  const copy = `<button class="btn sm${step.done ? '' : ' primary'}" data-setup-action="gemini_main_setup" data-ext-path="${esc(step.extPath || '')}">${icon('copy')}复制扩展路径</button>`;
+  if (step.done) return { actions: copy + open + pingButton('gemini') };
+
+  const extPage = /Edg\//i.test(navigator.userAgent) ? 'edge://extensions/' : 'chrome://extensions/';
+  const browser = setupOption({
+    glyph: 'browser', title: '主浏览器', preferred: true,
+    description: `在 <button class="inline-copy" data-copy-text="${extPage}" data-copy-label="已复制扩展页地址" title="复制扩展页地址">${extPage}${icon('copy')}</button> 开启开发者模式。<br>选择「加载解压缩的扩展」，粘贴路径。`,
+    actions: copy,
+  });
+  const separate = setupOption({
+    glyph: 'panel', title: '独立窗口',
+    description: '在预装扩展的独立窗口登录 Google 账号。<br>保持 Gemini 页面打开，窗口可最小化。',
+    actions: `<button class="btn sm" data-setup-action="gemini_launch">${icon('play')}启动独立窗口</button>`,
+  });
+  return { actions: open, details: `<div class="setup-options">${browser}${separate}</div>` };
+}
+
+function pingButton(key) {
+  return `<button class="btn sm" data-ping="${key}">${icon('zap')}实测对话</button>`;
+}
+
+function setupStep(step) {
+  const done = step.done;
+  switch (step.id) {
+    case 'config':
+      return {
+        title: 'QQ 群与账号', glyph: 'users',
+        summary: done ? step.summary : '填写群号、你的 QQ 号和两个小号。',
+        actions: `<button class="btn sm${done ? '' : ' primary'}" data-setup-ui="open_cfg">${icon('settings')}${done ? '修改账号' : '填写 QQ 号'}</button>`,
+      };
+    case 'bridges': {
+      const busy = Object.values(S.state.bridge_procs || {}).some(p => ['installing', 'starting'].includes(p.state));
+      const conflict = step.conflicts?.length > 0;
+      const online = agentsOf().filter(([, a]) => a.health?.ok);
+      const summary = !done && !busy && !conflict
+        ? online.length ? `${online[0][1].display_name} 已在线，可启动另一个桥接。` : '启动 Muse 和 Gemini 桥接，首次运行会自动安装。'
+        : step.summary;
+      const start = busy
+        ? `<button class="btn sm spin" disabled>${icon('refresh')}正在启动…</button>`
+        : `<button class="btn sm${conflict ? '' : ' primary'}" data-setup-ui="start_bridges">${icon('play')}启动桥接</button>`;
+      const port = conflict ? `<button class="btn sm primary" data-setup-ui="open_cfg_adv">${icon('sliders')}修改端口</button>` : '';
+      return {
+        title: '本地桥接服务', glyph: 'plug',
+        summary: conflict && !done ? `端口 ${step.conflicts.join('、')} 被占用，请关闭占用程序或修改端口。` : summary,
+        actions: done ? '' : start + port,
+      };
+    }
+    case 'muse_login': {
+      const waiting = !done && step.installed === false && S.state.bridge_procs?.muse?.managed;
+      return {
+        title: 'Meta Muse 登录', agent: 'muse',
+        summary: done ? '已登录 Muse，支持双向图片传输。' : waiting ? '桥接安装完成后，即可登录 Meta 账号。'
+          : step.hasProfile ? step.summary : '在独立窗口登录 Meta 账号，或在高级设置中复用浏览器。',
+        actions: waiting ? '' : `<button class="btn sm${done ? '' : ' primary'}" data-setup-action="muse_login">${icon('ext')}${done ? '重新登录' : '登录 Muse'}</button>` + pingButton('muse'),
+      };
+    }
+    case 'gemini_ext': {
+      const waiting = !done && step.extReady === false && S.state.bridge_procs?.gemini?.managed;
+      return {
+        title: 'Gemini 网页连接', agent: 'gemini',
+        summary: done ? '已连接 Gemini，支持图片和固定对话。' : waiting ? '启动桥接后会自动编译浏览器扩展。'
+          : '任选一种方式连接，端口和令牌已预填。',
+        ...(!waiting && geminiOptions(step)),
+      };
+    }
+    case 'napcat': {
+      const running = step.docker?.state === 'running';
+      const partial = !done && (step.museConnected || step.geminiConnected);
+      return {
+        title: 'NapCatQQ 接入', glyph: 'radio',
+        status: !done && step.docker?.state === 'error' ? 'error' : step.status,
+        summary: done ? '两个 QQ 小号均已连接。' : partial ? '已连接 1 个小号，请登录另一个小号。'
+          : running ? '容器已启动，请在下方分别扫码登录。' : '任选一种方式，分别登录两个 QQ 小号。',
+        ...napcatOptions(step),
+      };
+    }
+    default:
+      return { title: step.title, glyph: 'info', summary: step.summary };
+  }
+}
+
 function renderSetupModal() {
   const setup = S.state?.setup;
   if (!setup) return;
   const { completed, total, steps } = setup;
-  const pct = Math.round((completed / Math.max(1, total)) * 100);
-  $('#setupProgBar').style.width = `${pct}%`;
-  const score = $('#setupScore');
-  score.textContent = `${completed} / ${total} 已就绪`;
-  score.className = `run-badge ${completed >= total ? 'ok' : steps.some((x) => x.status === 'error') ? 'off' : 'paused'}`;
+  $('#setupProgBar').style.width = `${Math.round(completed / Math.max(1, total) * 100)}%`;
+  $('#setupScore').textContent = `${completed} / ${total} 已就绪`;
 
-  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsMuse = `${wsProto}//${location.host}/onebot/muse`;
-  const wsGemini = `${wsProto}//${location.host}/onebot/gemini`;
-  const statusLabel = { ok: '已就绪', warn: '待完成', error: '异常', pending: '未配置' };
-  const tagCls = { ok: 'ok', error: 'err', warn: '', pending: '' };
-
-  const actionsFor = (st) => {
-    if (st.id === 'config') {
-      return `<button class="btn sm${st.done ? '' : ' primary'}" data-setup-ui="open_cfg">${icon('settings')}${st.done ? '修改账号' : '填写 QQ 号'}</button>`;
-    }
-    if (st.id === 'bridges') {
-      if (st.done) return '';
-      return [
-        `<button class="btn sm primary" data-setup-ui="start_bridges">${icon('play')}拉起桥接</button>`,
-        st.conflicts?.length ? `<button class="btn sm" data-setup-ui="open_cfg_adv">${icon('sliders')}改端口</button>` : '',
-      ].join('');
-    }
-    if (st.id === 'muse_login') {
-      return [
-        `<button class="btn sm${st.done ? '' : ' primary'}" data-setup-action="muse_login">${icon('ext')}${st.done ? '重新登录' : '登录 Muse'}</button>`,
-        `<button class="btn sm" data-ping="muse">${icon('zap')}实测对话</button>`,
-      ].join('');
-    }
-    if (st.id === 'gemini_ext') {
-      const isEdge = /Edg\//i.test(navigator.userAgent);
-      const extPage = isEdge ? 'edge://extensions/' : 'chrome://extensions/';
-      if (st.done) {
-        return [
-          `<button class="btn sm" data-ping="gemini">${icon('zap')}实测对话</button>`,
-          `<a class="btn sm" href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Gemini</a>`,
-          `<button class="btn sm" data-setup-action="gemini_main_setup" data-ext-path="${esc(st.extPath || '')}">${icon('copy')}复制扩展路径</button>`,
-        ].join('');
-      }
-      return [
-        `<button class="btn sm" data-copy-text="${extPage}" data-copy-label="已复制 ${extPage}">${icon('copy')}① 复制 ${extPage}</button>`,
-        `<button class="btn sm primary" data-setup-action="gemini_main_setup" data-ext-path="${esc(st.extPath || '')}">${icon('copy')}② 复制扩展路径</button>`,
-        `<a class="btn sm" href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">${icon('ext')}打开 Gemini</a>`,
-        `<button class="btn sm" data-setup-action="gemini_launch">${icon('play')}独立窗口启动</button>`,
-      ].join('');
-    }
-    if (st.id === 'napcat') {
-      const dk = st.docker || {};
-      const mUrl = dk.webUrls?.muse || 'http://127.0.0.1:6099/webui';
-      const gUrl = dk.webUrls?.gemini || 'http://127.0.0.1:6100/webui';
-      if (st.done) {
-        return [
-          `<button class="btn sm" data-copy-text="${esc(wsMuse)}" data-copy-label="已复制八千代反向 WS 地址">${icon('copy')}八千代 WS ✓</button>`,
-          `<button class="btn sm" data-copy-text="${esc(wsGemini)}" data-copy-label="已复制 Gemini 反向 WS 地址">${icon('copy')}Gemini WS ✓</button>`,
-          dk.state === 'running' ? `<button class="btn sm" data-setup-action="napcat_docker_down">停止 Docker 容器</button>` : '',
-        ].join('');
-      }
-      const museQQ = S.state?.agents?.muse?.qq || '';
-      const gemQQ = S.state?.agents?.gemini?.qq || '';
-      return `
-        <div class="napcat-grid">
-          <div class="napcat-opt${!dk.hasDocker ? ' rec' : ''}">
-            <div class="napcat-opt-head"><span>方式一：Windows 桌面版</span>${!dk.hasDocker ? '<em>推荐</em>' : ''}</div>
-            <ol class="napcat-steps">
-              <li>下载并打开 <b>NapCatQQ-Desktop</b>，分别扫码登录八千代（${esc(museQQ)}）和 Gemini（${esc(gemQQ)}）两个小号。</li>
-              <li>在每个小号进「网络配置 → 新建 → <b>WebSocket 客户端</b>」，粘贴下面对应地址并开启保存即可。</li>
-            </ol>
-            <div class="step-acts">
-              <a class="btn sm primary" href="https://github.com/NapNeko/NapCatQQ-Desktop/releases" target="_blank" rel="noopener noreferrer">${icon('ext')}下载 NapCat 桌面版</a>
-              <button class="btn sm" data-copy-text="${esc(wsMuse)}" data-copy-label="已复制八千代反向 WS 地址">${icon('copy')}八千代 WS${st.museConnected ? ' ✓' : ''}</button>
-              <button class="btn sm" data-copy-text="${esc(wsGemini)}" data-copy-label="已复制 Gemini 反向 WS 地址">${icon('copy')}Gemini WS${st.geminiConnected ? ' ✓' : ''}</button>
-            </div>
-          </div>
-          <div class="napcat-opt${dk.hasDocker ? ' rec' : ''}">
-            <div class="napcat-opt-head"><span>方式二：Docker 一键拉起</span>${dk.hasDocker ? '<em>已检测到 Docker</em>' : ''}</div>
-            <ol class="napcat-steps">
-              <li>点下方一键启动，自动写好两个小号的反向 WS 配置并拉起容器（免手动进后台配网络）。</li>
-              <li>拉起后分别点两个扫码入口，用手机 QQ 扫一下码，左侧两盏灯自动变绿。</li>
-            </ol>
-            <div class="step-acts">
-              ${
-                dk.state === 'starting'
-                  ? `<button class="btn sm primary" disabled>正在拉起容器中…</button>`
-                  : `<button class="btn sm primary" data-setup-action="napcat_docker_up">${icon('play')}${dk.state === 'running' ? '重新拉起容器' : 'Docker 一键启动双小号'}</button>`
-              }
-              ${
-                dk.state === 'running'
-                  ? `<a class="btn sm" href="${esc(mUrl)}" target="_blank" rel="noopener noreferrer">${icon('ext')}扫码 · 八千代${st.museConnected ? ' ✓' : ''}</a>
-                     <a class="btn sm" href="${esc(gUrl)}" target="_blank" rel="noopener noreferrer">${icon('ext')}扫码 · Gemini${st.geminiConnected ? ' ✓' : ''}</a>
-                     <button class="btn sm" data-setup-action="napcat_docker_down">停止</button>`
-                  : ''
-              }
-            </div>
-          </div>
-        </div>`;
-    }
-    return '';
-  };
-
-  const noteFor = (st) => {
-    if (st.id === 'gemini_ext' && !st.done) {
-      const extPage = /Edg\//i.test(navigator.userAgent) ? 'edge://extensions/' : 'chrome://extensions/';
-      return `主浏览器打开 ${extPage} 开「开发人员模式」→「加载解压缩的扩展」→ Ctrl+V 选中；或直接点「独立窗口启动」。`;
-    }
-    return '';
-  };
-
-  const bodyEl = $('#setupBody');
-  const prevScroll = bodyEl.scrollTop;
-  setHTML(
-    bodyEl,
-    steps
-      .map((st, idx) => {
-        const badge = st.status === 'ok' ? icon('check') : st.status === 'error' ? icon('alert') : `${idx + 1}`;
-        const note = noteFor(st);
-        const acts = actionsFor(st);
-        return `
-        <div class="step-card ${esc(st.status)}">
-          <div class="step-num">${badge}</div>
-          <div class="step-main">
+  const labels = { ok: '已就绪', warn: '待完成', error: '异常', pending: '未配置' };
+  const body = $('#setupBody');
+  const html = steps.map(step => {
+    const { title, glyph, agent, summary, actions, details, status = step.status } = setupStep(step);
+    const mark = agent ? avatar(agent, agentName(agent)) : `<span class="step-icon">${icon(glyph)}</span>`;
+    return `
+      <section class="step-card ${esc(status)}" data-step="${esc(step.id)}">
+        <div class="step-row">
+          ${mark}
+          <div class="step-info">
             <div class="step-top">
-              <b>${esc(st.title)}</b>
-              <span class="tag ${tagCls[st.status] || ''}">${statusLabel[st.status] || ''}</span>
+              <h4>${esc(title)}</h4>
+              <span class="step-status">${step.done ? icon('check') : ''}${labels[status] || ''}</span>
             </div>
-            <div class="step-desc">${esc(st.summary)}</div>
-            ${note ? `<div class="step-note">${esc(note)}</div>` : ''}
-            ${acts ? (st.id === 'napcat' && !st.done ? acts : `<div class="step-acts">${acts}</div>`) : ''}
+            <div class="step-desc">${esc(summary)}</div>
           </div>
-        </div>`;
-      })
-      .join(''),
-  );
-  bodyEl.scrollTop = prevScroll;
+          ${actions ? `<div class="step-acts">${actions}</div>` : ''}
+        </div>
+        ${details || ''}
+      </section>`;
+  }).join('');
+  setHTML(body, html);
 }
 
 function openSetup() {
@@ -1150,7 +1220,11 @@ function pickPalette(i) {
 /* ─────────────────────────── Actions ─────────────────────────── */
 async function checkHealth(silent = false) {
   const btn = $('#healthBtn');
+  const refresh = $('#setupRefresh');
+  if (refresh.disabled) return;
   btn.classList.add('spin');
+  refresh.disabled = true;
+  refresh.classList.add('spin');
   try {
     const r = await fetch('/api/health').then((res) => res.json());
     const vals = Object.values(r.bridges || {});
@@ -1159,7 +1233,9 @@ async function checkHealth(silent = false) {
   } catch {
     if (!silent) toast('检测失败：中枢没有响应', 'err');
   } finally {
-    setTimeout(() => btn.classList.remove('spin'), 400);
+    btn.classList.remove('spin');
+    refresh.classList.remove('spin');
+    refresh.disabled = false;
   }
 }
 
@@ -1179,6 +1255,18 @@ function setTheme(theme, remember = true) {
   $('#themeBtn').innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
 }
 
+// A new installation contains example IDs. Allow bridge-only edits without
+// submitting those examples as user input or replacing the stored IDs with 0.
+function qqField(key, value, label, placeholder) {
+  const configured = hasNumber(key, value);
+  const name = ['group_id', 'owner_qq'].includes(key) ? key : `agent.${esc(key)}.qq`;
+  return `<label class="cfg-field">
+    <span>${label}</span>
+    <input class="field" name="${name}" inputmode="numeric" pattern="[0-9]+" title="请填写数字"
+      placeholder="${placeholder}" value="${configured ? esc(value) : ''}"${configured ? ' required' : ''} />
+  </label>`;
+}
+
 async function openSettings({ expandAdvanced = false } = {}) {
   closeDrawers();
   closeSetup();
@@ -1191,45 +1279,44 @@ async function openSettings({ expandAdvanced = false } = {}) {
     const cfg = await res.json();
     const entries = Object.entries(cfg.agents || {});
     $('#cfgBody').innerHTML = `
-      <div class="cfg-sec">
-        <div class="cfg-sec-title">QQ 群与主人账号</div>
+      <section class="cfg-sec">
+        <div class="cfg-sec-title">${icon('users')}群聊与主账号</div>
         <div class="cfg-grid">
-          <label class="cfg-field"><span>QQ 群号</span><input class="field" name="group_id" inputmode="numeric" value="${esc(cfg.qq.group_id)}" required /></label>
-          <label class="cfg-field"><span>你的 QQ 大号</span><input class="field" name="owner_qq" inputmode="numeric" value="${esc(cfg.qq.owner_qq)}" required /></label>
-          <label class="cfg-field"><span>你的群内称呼</span><input class="field" name="owner_name" value="${esc(cfg.qq.owner_name)}" required /></label>
-          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 NapCat 一致，可留空" /></label>
-          ${
-            cfg.autostart?.supported
-              ? `<label class="cfg-check full"><input type="checkbox" name="autostart"${cfg.autostart.enabled ? ' checked' : ''} /><span>Windows 开机自动静默启动中枢（后台托盘常驻）</span></label>`
-              : ''
-          }
+          ${qqField('group_id', cfg.qq.group_id, 'QQ 群号', '填写群号')}
+          ${qqField('owner_qq', cfg.qq.owner_qq, '你的 QQ 号', '填写主账号 QQ 号')}
+          <label class="cfg-field"><span>群内称呼</span><input class="field" name="owner_name" value="${esc(cfg.qq.owner_name)}" required /></label>
+          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 NapCat 保持一致" /></label>
         </div>
+      </section>
+      <div class="cfg-accounts">
+        ${entries.map(([k, a]) => `
+          <section class="cfg-sec">
+            <div class="cfg-sec-title">${avatar(k, a.display_name)}${esc(k === 'muse' ? 'Meta Muse' : k === 'gemini' ? 'Gemini' : k)}</div>
+            <div class="cfg-grid">
+              <label class="cfg-field"><span>显示名称</span><input class="field" name="agent.${esc(k)}.display_name" value="${esc(a.display_name)}" required /></label>
+              ${qqField(k, a.qq, 'QQ 小号', '填写小号 QQ 号')}
+            </div>
+          </section>`).join('')}
       </div>
-      ${entries
-        .map(
-          ([k, a]) => `
-        <div class="cfg-sec">
-          <div class="cfg-sec-title">${avatar(k, a.display_name)}${esc(a.display_name)}（${esc(k)}）</div>
-          <div class="cfg-grid">
-            <label class="cfg-field"><span>显示名称</span><input class="field" name="agent.${esc(k)}.display_name" value="${esc(a.display_name)}" required /></label>
-            <label class="cfg-field"><span>QQ 小号</span><input class="field" name="agent.${esc(k)}.qq" inputmode="numeric" value="${esc(a.qq)}" required /></label>
-          </div>
-        </div>`,
-        )
-        .join('')}
+      ${cfg.autostart?.supported ? `
+        <label class="cfg-check cfg-start">
+          ${icon('windows')}Windows 开机时自动启动中枢
+          <span class="switch"><input type="checkbox" name="autostart"${cfg.autostart.enabled ? ' checked' : ''} /><span class="knob"></span></span>
+        </label>` : ''}
       <details class="cfg-adv"${expandAdvanced ? ' open' : ''}>
-        <summary>高级设置（桥接地址 / 触发别名 / Muse 对话标题与主动消息）</summary>
+        <summary>${icon('sliders')}高级设置<small>桥接地址、别名与 Muse 对话</small>${icon('chevron')}</summary>
         <div class="cfg-sec">
           ${entries
             .map(
               ([k, a]) => `
             <div class="cfg-grid">
-              <label class="cfg-field full"><span>${esc(a.display_name)} 桥接地址</span><input class="field" name="agent.${esc(k)}.openai_base_url" value="${esc(a.openai_base_url)}" /></label>
+              <div class="cfg-sec-title full">${avatar(k, a.display_name)}${esc(a.display_name)}</div>
+              <label class="cfg-field full"><span>桥接地址</span><input class="field" name="agent.${esc(k)}.openai_base_url" value="${esc(a.openai_base_url)}" /></label>
               <label class="cfg-field ${k === 'muse' ? '' : 'full'}"><span>触发别名（逗号分隔）</span><input class="field" name="agent.${esc(k)}.aliases" value="${esc((a.aliases || []).join(', '))}" /></label>
               ${
                 k === 'muse'
                   ? `<label class="cfg-field"><span>Muse Side Chat 标题（选填）</span><input class="field" name="agent.muse.muse_chat" value="${esc(a.muse_chat || '')}" placeholder="留空走当前主聊天" /></label>
-                     <label class="cfg-field full"><span>Muse 复用已有浏览器 CDP 地址（选填）</span><input class="field" name="agent.muse.muse_cdp" value="${esc(a.muse_cdp || '')}" placeholder="留空用独立窗口；如要连当前 Edge 可填 http://127.0.0.1:9222" /></label>
+                     <label class="cfg-field full"><span>浏览器 CDP 地址（选填）</span><input class="field" name="agent.muse.muse_cdp" value="${esc(a.muse_cdp || '')}" placeholder="留空使用独立窗口" title="例如 http://127.0.0.1:9222" /></label>
                      <label class="cfg-check full"><input type="checkbox" name="agent.muse.proactive_poll_enabled"${a.proactive_poll_enabled ? ' checked' : ''} /><span>定时捕获 Muse 后台主动消息并转发到群里</span></label>`
                   : ''
               }
@@ -1239,6 +1326,12 @@ async function openSettings({ expandAdvanced = false } = {}) {
         </div>
       </details>`;
     showDialog($('#cfgModal'));
+    const advanced = $('.cfg-adv');
+    if (expandAdvanced) advanced.scrollIntoView({ block: 'start' });
+    else $('#cfgBody').scrollTop = 0;
+    advanced.ontoggle = () => {
+      if (advanced.open) advanced.scrollIntoView({ block: 'start' });
+    };
   } catch (err) {
     toast(`读取配置失败：${err.message}`, 'err', 4500);
   }
@@ -1328,12 +1421,13 @@ function closeSettings() {
 async function submitSettings(e) {
   e.preventDefault();
   const fd = new FormData($('#cfgForm'));
+  const number = name => fd.get(name) ? Number(fd.get(name)) : undefined;
   const hasAuto = Boolean($('#cfgForm input[name="autostart"]'));
   const patch = {
     ...(hasAuto ? { autostart: fd.get('autostart') === 'on' } : {}),
     qq: {
-      group_id: Number(fd.get('group_id')),
-      owner_qq: Number(fd.get('owner_qq')),
+      group_id: number('group_id'),
+      owner_qq: number('owner_qq'),
       owner_name: String(fd.get('owner_name') || '').trim(),
       onebot_access_token: String(fd.get('token') || '').trim(),
     },
@@ -1346,7 +1440,7 @@ async function submitSettings(e) {
       .filter(Boolean);
     patch.agents[k] = {
       display_name: String(fd.get(`agent.${k}.display_name`) || '').trim(),
-      qq: Number(fd.get(`agent.${k}.qq`)),
+      qq: number(`agent.${k}.qq`),
       openai_base_url: String(fd.get(`agent.${k}.openai_base_url`) || '').trim(),
       aliases,
     };
@@ -1591,7 +1685,7 @@ function bind() {
     if (t.dataset.setupAction) {
       const action = t.dataset.setupAction;
       if (action === 'gemini_main_setup' && t.dataset.extPath) {
-        copyText(t.dataset.extPath, '扩展已预配置并复制路径！在扩展页点「加载解压缩的扩展」后 Ctrl+V 回车即可');
+        copyText(t.dataset.extPath, '已复制扩展路径。在扩展页选择「加载解压缩的扩展」，粘贴路径并按回车。');
       }
       post('/api/setup/action', { action })
         .then(() => {
