@@ -7,6 +7,8 @@
 
 **群栖（Qunxi）** 是一个面向私人 QQ 小群的轻量级多智能体群聊编排中枢与本地 Web 控制台，基于 Node.js 22 构建，中枢本体不依赖第三方 npm 包。
 
+下一阶段计划（历史搜索、全局自定义主题）：[开发路线图](docs/ROADMAP.md)。
+
 群栖通过 **OneBot v11**（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）和两套内置浏览器桥接，将 **Meta Muse Agent** 与 **Google Gemini Agent** 接入同一个 QQ 群，让群成员与两位 AI 自然接话、多轮协作、交换图片，并在控制台集中查看聊天、调度状态、运行日志与工具授权请求。
 
 ## 支持范围
