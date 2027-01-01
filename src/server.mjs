@@ -3,6 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAutoStartEnabled, isAutoStartSupported, setAutoStartEnabled } from './autostart.mjs';
+import { AvatarStore, isValidQqNumber } from './avatar-store.mjs';
 import { ConfigStore } from './config-store.mjs';
 import { logger } from './logger.mjs';
 import { SetupService } from './setup-service.mjs';
@@ -105,6 +106,28 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+function sendAvatarImage(req, res, record) {
+  if (!record) {
+    sendJson(res, 404, { ok: false, error: 'Avatar not available' });
+    return;
+  }
+  const headers = {
+    'Content-Type': record.mime,
+    'Cache-Control': record.cacheControl || 'public, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (record.etag) {
+    headers.ETag = record.etag;
+    if (req.headers['if-none-match'] === record.etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+  }
+  res.writeHead(200, headers);
+  res.end(record.buf);
+}
+
 /**
  * Thin HTTP Dashboard + SSE + OneBot v11 Reverse WebSocket adapter.
  */
@@ -118,14 +141,32 @@ export function createHubServer({
   orchestrator,
   bridgeManager = null,
   mediaStore = null,
+  avatarStore = null,
   setupService = null,
   onShutdown = null,
   onEnableDockerBind = null,
 }) {
   const store = configStore || new ConfigStore({ config, configPath });
   const cfg = store.config;
+  const avatars = avatarStore || new AvatarStore(null);
   const sseClients = new Map(); // res -> { compact: boolean, keepAlive: Timeout }
   let listenersAttached = false;
+
+  const isKnownAvatarRole = (role) => role === 'owner' || Object.prototype.hasOwnProperty.call(cfg.agents, role);
+  const resolveMemberQq = (role) => {
+    if (role === 'owner') return isValidQqNumber(cfg.qq.owner_qq, 'owner') ? cfg.qq.owner_qq : 0;
+    if (!Object.prototype.hasOwnProperty.call(cfg.agents, role)) return 0;
+    const configured = cfg.agents[role]?.qq;
+    if (isValidQqNumber(configured, role)) return configured;
+    const conn = onebot.getStatus()?.[role];
+    if (conn?.connected && isValidQqNumber(conn.selfId, role)) return conn.selfId;
+    return 0;
+  };
+  const buildAvatarsState = () => {
+    const roles = ['owner', ...Object.keys(cfg.agents)];
+    const qqByRole = Object.fromEntries(roles.map((r) => [r, resolveMemberQq(r)]));
+    return avatars.getStateForRoles(roles, qqByRole);
+  };
 
   const sseFrame = (event) => `data: ${JSON.stringify(event)}\n\n`;
 
@@ -154,6 +195,7 @@ export function createHubServer({
     const bridgeProcs = bridgeManager ? bridgeManager.getStatus() : {};
     return {
       ...state,
+      avatars: buildAvatarsState(),
       bridge_procs: bridgeProcs,
       setup: setup.getStatus(bridgeProcs),
     };
@@ -230,6 +272,78 @@ export function createHubServer({
     if (method === 'GET' && !pathname.startsWith('/api/')) {
       const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
       if (await serveStatic(req, res, rel)) return;
+    }
+
+    if (method === 'GET' && pathname.startsWith('/api/avatar/qq/')) {
+      let uinRaw;
+      try {
+        uinRaw = decodeURIComponent(pathname.slice('/api/avatar/qq/'.length));
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Invalid QQ number' });
+        return;
+      }
+      if (!/^[1-9][0-9]{4,12}$/.test(uinRaw)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid QQ number' });
+        return;
+      }
+      const forceRefresh = url.searchParams.get('refresh') === '1';
+      const record = await avatars.fetchQqAvatar(Number(uinRaw), { forceRefresh });
+      sendAvatarImage(req, res, record);
+      return;
+    }
+
+    if (pathname.startsWith('/api/avatar/')) {
+      let role;
+      try {
+        role = decodeURIComponent(pathname.slice('/api/avatar/'.length));
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Invalid avatar role' });
+        return;
+      }
+      if (!role || role.includes('/') || !isKnownAvatarRole(role)) {
+        sendJson(res, 404, { ok: false, error: 'Unknown avatar role' });
+        return;
+      }
+      if (method === 'GET') {
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const record = await avatars.resolveRoleAvatar(role, resolveMemberQq(role), { forceRefresh });
+        sendAvatarImage(req, res, record);
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req, 8 * 1024 * 1024);
+        let qqAvailable = null;
+        if (body.dataUrl) {
+          avatars.setCustomAvatar(role, body.dataUrl);
+          logger.info('http', `已更新 ${role} 自定义头像`);
+        } else if (body.mode) {
+          const qq = resolveMemberQq(role);
+          const refresh = Boolean(body.refresh);
+          avatars.setMode(role, body.mode, { qq, refresh, clearCustom: Boolean(body.clearCustom) });
+          if (body.mode === 'qq' && qq > 0) {
+            const fetched = await avatars.fetchQqAvatar(qq, { forceRefresh: refresh });
+            qqAvailable = Boolean(fetched);
+          }
+          logger.info('http', `已切换 ${role} 头像模式`, `mode=${body.mode}${refresh ? ' refresh=1' : ''}`);
+        } else if (body.clearCustom) {
+          avatars.clearCustom(role);
+          logger.info('http', `已清除 ${role} 自定义头像`);
+        } else {
+          throw new HttpError(400, 'dataUrl or mode is required');
+        }
+        broadcastState();
+        const all = buildAvatarsState();
+        sendJson(res, 200, { ok: true, avatar: all[role], avatars: all, qqAvailable });
+        return;
+      }
+      if (method === 'DELETE') {
+        avatars.clearCustom(role);
+        logger.info('http', `已清除 ${role} 自定义头像`);
+        broadcastState();
+        const all = buildAvatarsState();
+        sendJson(res, 200, { ok: true, avatar: all[role], avatars: all });
+        return;
+      }
     }
 
     if (method === 'GET' && pathname.startsWith('/api/media/') && mediaStore) {

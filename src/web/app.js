@@ -47,6 +47,8 @@ const ICONS = {
   ext: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   compass: '<circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>',
   image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+  camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
   zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
@@ -146,12 +148,29 @@ const toneStyle = (role) => {
   const [a, b] = tone(role);
   return `--c1:${a};--c:${b};--g:linear-gradient(135deg,${a},${b})`;
 };
-function avatar(role, name, { dot } = {}) {
+function avatarUrlFor(role, qq) {
+  const info = S.state?.avatars?.[role];
+  if (info) return info.url || null;
+  if (role === 'other') {
+    const n = Number(qq);
+    if (Number.isInteger(n) && n >= 10000 && n <= 9999999999999) {
+      return `/api/avatar/qq/${n}`;
+    }
+  }
+  return null;
+}
+
+function avatar(role, name, { dot, qq, imgUrl } = {}) {
   const bot = role === 'muse' || role === 'gemini';
+  const resolvedUrl = imgUrl !== undefined ? imgUrl : avatarUrlFor(role, qq);
+  const showImg = Boolean(resolvedUrl && !S.failedAvatars.has(resolvedUrl));
   const inner = bot
-    ? `<svg viewBox="0 0 80 80" aria-hidden="true"><use href="#${role}-face"/></svg>`
-    : esc(firstChar(name));
-  return `<span class="av${bot ? ' bot' : ''}" aria-hidden="true" style="${toneStyle(role)}">${inner}${dot ? `<i class="dot ${dot}"></i>` : ''}</span>`;
+    ? `<svg class="av-fb" viewBox="0 0 80 80" aria-hidden="true"><use href="#${role}-face"/></svg>`
+    : `<span class="av-fb">${esc(firstChar(name))}</span>`;
+  const img = showImg
+    ? `<img class="av-img" src="${esc(resolvedUrl)}" alt="" decoding="async" />`
+    : '';
+  return `<span class="av${bot ? ' bot' : ''}${showImg ? ' has-img' : ''}" data-av-role="${esc(role)}" data-av-name="${esc(name)}" aria-hidden="true" style="${toneStyle(role)}">${inner}${img}${dot ? `<i class="dot ${dot}"></i>` : ''}</span>`;
 }
 function sourceTag(src) {
   if (!src) return null;
@@ -198,6 +217,9 @@ const S = {
   incoming: [],
   matches: [],
   matchIndex: -1,
+  failedAvatars: new Set(),
+  avatarRole: null,
+  avatarBusy: false,
 };
 const BASE_TITLE = document.title;
 
@@ -341,7 +363,7 @@ function appendEntry(m, live, target = el.list) {
     const src = sourceTag(m.source);
     const group = h(`
       <div class="mg ${out ? 'out' : 'in'}${live ? ' anim' : ''}" style="${toneStyle(role)}">
-        ${avatar(role, m.senderName)}
+        ${avatar(role, m.senderName, { qq: m.senderQq })}
         <div class="mg-body">
           <div class="mg-meta">
             <span class="name">${esc(m.senderName || '')}</span>
@@ -498,9 +520,17 @@ function renderTyping() {
 // Keep the latest state available to controls. Repaint once per frame.
 let stateFrame = 0;
 let identityKey = '';
+let avatarSig = '';
 function scheduleState(s) {
   S.state = s;
   if (!stateFrame) stateFrame = requestAnimationFrame(renderState);
+}
+function syncLiveAvatars() {
+  for (const node of document.querySelectorAll('#list .av[data-av-role], #typing .av[data-av-role]')) {
+    const role = node.dataset.avRole;
+    if (!role || role === 'other') continue;
+    node.replaceWith(h(avatar(role, node.dataset.avName || '')));
+  }
 }
 function renderState() {
   stateFrame = 0;
@@ -510,13 +540,20 @@ function renderState() {
   renderHeader();
   renderApprovals();
   renderControls();
-  const key = JSON.stringify(agentsOf().map(([k, a]) => [k, a.display_name]));
+  const nextAvatarSig = JSON.stringify(S.state?.avatars || {});
+  if (avatarSig !== nextAvatarSig) {
+    const prevSig = avatarSig;
+    avatarSig = nextAvatarSig;
+    if (prevSig) syncLiveAvatars();
+  }
+  const key = JSON.stringify([agentsOf().map(([k, a]) => [k, a.display_name]), nextAvatarSig]);
   if (identityKey !== key) {
     identityKey = key;
     renderChips();
   }
   renderTyping();
   if (!$('#setupModal').hidden) renderSetupModal();
+  if (!$('#avatarModal').hidden) renderAvatarModal();
 }
 
 const APPROVAL_KIND_LABEL = {
@@ -880,11 +917,16 @@ function renderMembers() {
   const s = S.state;
   const owner = `
     <div class="member" style="${toneStyle('owner')}">
-      ${avatar('owner', ownerName(), { dot: 'ok' })}
-      <div class="info">
-        <div class="nm">${esc(ownerName())}<span class="you">我</span></div>
-        <div class="sub">${Number(s.qq.owner_qq) === 100000001 ? '待填写 QQ 号' : 'QQ ' + esc(s.qq.owner_qq)}</div>
-      </div>
+      <button type="button" class="av-btn" data-edit-avatar="owner" aria-label="更换 ${esc(ownerName())} 的头像" title="点击更换头像（QQ 头像 / 自定义上传）">
+        ${avatar('owner', ownerName(), { dot: 'ok' })}
+        <span class="av-edit" aria-hidden="true">${icon('camera')}</span>
+      </button>
+      <button type="button" class="member-main" data-edit-avatar="owner" title="点击更换头像（QQ 头像 / 自定义上传）">
+        <span class="info">
+          <span class="nm">${esc(ownerName())}<span class="you">我</span></span>
+          <span class="sub">${Number(s.qq.owner_qq) === 100000001 ? '待填写 QQ 号' : 'QQ ' + esc(s.qq.owner_qq)}</span>
+        </span>
+      </button>
     </div>`;
   const agents = agentsOf()
     .map(([k, a]) => {
@@ -901,14 +943,19 @@ function renderMembers() {
         : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接'
         : a.health.museLoggedIn === false ? '等待登录' : '桥接在线';
       return `
-      <button class="member" data-insert="@${esc(a.display_name)} " style="${toneStyle(k)}" title="${esc(sub)} · 点击点名">
-        ${avatar(k, a.display_name, { dot: dot || 'idle' })}
-        <span class="info">
-          <span class="nm">${esc(a.display_name)}<span class="you ai">AI</span></span>
-          <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqOk ? 'QQ 已接入' : 'QQ 未接入'}</span>
-        </span>
-        ${a.unread_count > 0 ? `<span class="unread" title="下次发言将带上这些未读消息">${a.unread_count}</span>` : ''}
-      </button>`;
+      <div class="member" style="${toneStyle(k)}">
+        <button type="button" class="av-btn" data-edit-avatar="${esc(k)}" aria-label="更换 ${esc(a.display_name)} 的头像" title="点击更换 ${esc(a.display_name)} 的头像（QQ 头像 / 自定义上传）">
+          ${avatar(k, a.display_name, { dot: dot || 'idle' })}
+          <span class="av-edit" aria-hidden="true">${icon('camera')}</span>
+        </button>
+        <button type="button" class="member-main" data-insert="@${esc(a.display_name)} " title="${esc(sub)} · 点击点名">
+          <span class="info">
+            <span class="nm">${esc(a.display_name)}<span class="you ai">AI</span></span>
+            <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqOk ? 'QQ 已接入' : 'QQ 未接入'}</span>
+          </span>
+          ${a.unread_count > 0 ? `<span class="unread" title="下次发言将带上这些未读消息">${a.unread_count}</span>` : ''}
+        </button>
+      </div>`;
     })
     .join('');
   setHTML($('#members'), owner + agents);
@@ -1378,6 +1425,7 @@ function qqField(key, value, label, placeholder) {
 async function openSettings({ expandAdvanced = false } = {}) {
   closeDrawers();
   closeSetup();
+  closeAvatarModal();
   try {
     const res = await fetch('/api/config');
     if (!res.ok) {
@@ -1388,7 +1436,7 @@ async function openSettings({ expandAdvanced = false } = {}) {
     const entries = Object.entries(cfg.agents || {});
     $('#cfgBody').innerHTML = `
       <section class="cfg-sec">
-        <div class="cfg-sec-title">${icon('users')}群聊与主账号</div>
+        <div class="cfg-sec-title">${avatar('owner', cfg.qq.owner_name)}群聊与主账号<button type="button" class="text-btn cfg-av-btn" data-edit-avatar="owner">${icon('camera')}更换头像</button></div>
         <div class="cfg-grid">
           ${qqField('group_id', cfg.qq.group_id, 'QQ 群号', '填写群号')}
           ${qqField('owner_qq', cfg.qq.owner_qq, '你的 QQ 号', '填写主账号 QQ 号')}
@@ -1400,7 +1448,7 @@ async function openSettings({ expandAdvanced = false } = {}) {
       <div class="cfg-accounts">
         ${entries.map(([k, a]) => `
           <section class="cfg-sec">
-            <div class="cfg-sec-title">${avatar(k, a.display_name)}${esc(k === 'muse' ? 'Meta Muse' : k === 'gemini' ? 'Gemini' : k)}</div>
+            <div class="cfg-sec-title">${avatar(k, a.display_name)}${esc(k === 'muse' ? 'Meta Muse' : k === 'gemini' ? 'Gemini' : k)}<button type="button" class="text-btn cfg-av-btn" data-edit-avatar="${esc(k)}">${icon('camera')}头像</button></div>
             <div class="cfg-grid">
               <label class="cfg-field"><span>显示名称</span><input class="field" name="agent.${esc(k)}.display_name" value="${esc(a.display_name)}" required /></label>
               ${qqField(k, a.qq, 'QQ 小号', '填写小号 QQ 号')}
@@ -1526,6 +1574,227 @@ function closeSettings() {
   $('#cfgBody').replaceChildren();
 }
 
+/* ─────────────────────────── Avatar editor ─────────────────────────── */
+function memberDisplayName(role) {
+  return role === 'owner' ? ownerName() : agentName(role);
+}
+
+function renderAvatarModal() {
+  const role = S.avatarRole;
+  if (!role || !S.state) return;
+  const name = memberDisplayName(role);
+  const info = S.state.avatars?.[role] || { mode: 'qq', url: null, qq: 0, hasCustom: false };
+  const qqFailed = info.mode === 'qq' && info.url && S.failedAvatars.has(info.url);
+
+  $('#avatarModalTitle').textContent = `更换头像 · ${name}`;
+  const modePill = info.mode === 'custom'
+    ? '自定义头像'
+    : info.mode === 'default'
+      ? '内置默认头像'
+      : info.qq > 0
+        ? (qqFailed ? 'QQ 头像暂不可用' : `QQ 头像 · ${info.qq}`)
+        : '未配置 QQ 号';
+  const heroSub = info.mode === 'custom'
+    ? '当前使用你上传的本地图片，所有聊天记录与侧栏已同步更新。'
+    : info.mode === 'default'
+      ? `当前使用内置${role === 'owner' ? '文字' : '吉祥物'}头像。`
+      : info.qq > 0
+        ? (qqFailed ? '未能拉取 QQ 头像，当前已回退内置默认头像，你可以重试刷新或上传自定义图片。' : '已自动读取该 QQ 号的头像，支持随时刷新或改用自定义上传。')
+        : '填写该成员的真实 QQ 号后即可自动读取 QQ 头像，也可以直接上传自定义图片。';
+
+  const busy = S.avatarBusy;
+  const qqActions = info.qq > 0
+    ? `${info.mode === 'qq'
+        ? `<button type="button" class="btn sm" data-avatar-refresh="1"${busy ? ' disabled' : ''}>${icon('refresh')}刷新</button>`
+        : `<button type="button" class="btn sm primary" data-avatar-mode="qq"${busy ? ' disabled' : ''}>使用 QQ 头像</button>`}`
+    : `<button type="button" class="btn sm" data-setup-ui="open_cfg">${icon('settings')}填写 QQ 号</button>`;
+
+  const customActs = info.hasCustom
+    ? `${info.mode !== 'custom' ? `<button type="button" class="btn sm primary" data-avatar-mode="custom"${busy ? ' disabled' : ''}>使用已上传</button>` : ''}
+       <button type="button" class="btn sm danger-ghost" data-avatar-clear="1"${busy ? ' disabled' : ''}>${icon('trash')}删除</button>`
+    : '';
+
+  const html = `
+    <div class="av-hero">
+      ${avatar(role, name)}
+      <div class="av-hero-info">
+        <div class="av-hero-name">${esc(name)}<span class="av-pill">${esc(modePill)}</span></div>
+        <div class="av-hero-sub">${esc(heroSub)}</div>
+      </div>
+    </div>
+    <div class="av-modes">
+      <div class="av-card${info.mode === 'qq' ? ' on' : ''}">
+        <div class="av-card-row">
+          <span class="av-card-ico">${icon('users')}</span>
+          <div class="av-card-text">
+            <b>QQ 头像</b>
+            <small>${info.qq > 0 ? `自动同步 QQ ${esc(info.qq)} 的头像` : '尚未填写有效 QQ 号'}</small>
+          </div>
+          <div class="av-card-acts">${qqActions}</div>
+        </div>
+      </div>
+
+      <div class="av-card${info.mode === 'custom' ? ' on' : ''}">
+        <div class="av-card-row">
+          <span class="av-card-ico">${icon('image')}</span>
+          <div class="av-card-text">
+            <b>自定义上传</b>
+            <small>${info.hasCustom ? '已保存自定义图片，可随时重新上传覆盖' : '上传本地图片作为专属头像，持久化保存'}</small>
+          </div>
+          ${customActs ? `<div class="av-card-acts">${customActs}</div>` : ''}
+        </div>
+        <input type="file" id="avatarFilePicker" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+        <button type="button" class="av-drop${busy ? ' busy' : ''}" id="avatarDropZone"${busy ? ' disabled' : ''}>
+          ${icon('upload')}
+          <b>${busy ? '正在上传头像…' : '点击选择图片，或拖入 / Ctrl+V 粘贴'}</b>
+          <small>支持 PNG / JPG / GIF / WebP（最大 5MB，大图自动裁剪压缩）</small>
+        </button>
+      </div>
+
+      <div class="av-card${info.mode === 'default' ? ' on' : ''}">
+        <div class="av-card-row">
+          ${avatar(role, name, { imgUrl: null })}
+          <div class="av-card-text">
+            <b>内置默认</b>
+            <small>使用内置${role === 'owner' ? '首字色块' : '吉祥物'}头像，不拉取 QQ 头像</small>
+          </div>
+          <div class="av-card-acts">
+            ${info.mode === 'default'
+              ? '<span class="av-pill">当前使用</span>'
+              : `<button type="button" class="btn sm" data-avatar-mode="default"${busy ? ' disabled' : ''}>恢复默认</button>`}
+          </div>
+        </div>
+      </div>
+    </div>`;
+  setHTML($('#avatarBody'), html);
+}
+
+function openAvatarModal(role) {
+  if (!role || !S.state) return;
+  closeDrawers();
+  closeSetup();
+  closeSettings();
+  S.avatarRole = role;
+  S.avatarBusy = false;
+  renderAvatarModal();
+  showDialog($('#avatarModal'));
+}
+
+function closeAvatarModal() {
+  hideDialog($('#avatarModal'));
+  S.avatarRole = null;
+  S.avatarBusy = false;
+  const body = $('#avatarBody');
+  body._html = '';
+  body.replaceChildren();
+}
+
+async function prepareAvatarDataUrl(file) {
+  if (!file || !/^image\/(png|jpeg|gif|webp)$/i.test(file.type)) {
+    throw new Error('仅支持 PNG、JPG、GIF 和 WebP 图片');
+  }
+  if (file.type === 'image/gif') {
+    if (file.size > 5 * 1024 * 1024) throw new Error('GIF 头像不能超过 5MB');
+    return (await readImage(file)).dataUrl;
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    throw new Error('图片过大（超过 20MB），请换一张较小的图片');
+  }
+  if (file.size <= 2 * 1024 * 1024) {
+    try {
+      const bmp = await createImageBitmap(file);
+      const small = bmp.width <= 512 && bmp.height <= 512;
+      bmp.close();
+      if (small) return (await readImage(file)).dataUrl;
+    } catch {
+      return (await readImage(file)).dataUrl;
+    }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('图片解码失败'));
+      i.src = url;
+    });
+    const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    const outSize = Math.min(512, Math.max(1, side));
+    const sx = Math.floor(((img.naturalWidth || img.width) - side) / 2);
+    const sy = Math.floor(((img.naturalHeight || img.height) - side) / 2);
+    const canvas = document.createElement('canvas');
+    canvas.width = outSize;
+    canvas.height = outSize;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, outSize, outSize);
+    let dataUrl = canvas.toDataURL('image/webp', 0.9);
+    if (!dataUrl.startsWith('data:image/webp')) {
+      dataUrl = canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.9);
+    }
+    return dataUrl;
+  } catch {
+    if (file.size > 5 * 1024 * 1024) throw new Error('头像图片超过 5MB 限制');
+    return (await readImage(file)).dataUrl;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function uploadAvatarFile(file) {
+  const role = S.avatarRole;
+  if (!role || S.avatarBusy) return;
+  S.avatarBusy = true;
+  renderAvatarModal();
+  try {
+    const dataUrl = await prepareAvatarDataUrl(file);
+    const res = await post(`/api/avatar/${encodeURIComponent(role)}`, { dataUrl, filename: file.name || 'avatar.png' });
+    if (res.avatars && S.state) {
+      S.state.avatars = res.avatars;
+      if (res.avatar?.url) S.failedAvatars.delete(res.avatar.url);
+      scheduleState(S.state);
+    }
+    toast(`已更新 ${memberDisplayName(role)} 的自定义头像`, 'ok');
+  } catch (err) {
+    toast(`上传头像失败：${err.message}`, 'err', 4000);
+  } finally {
+    S.avatarBusy = false;
+    if (!$('#avatarModal').hidden) renderAvatarModal();
+  }
+}
+
+async function updateAvatarMode(mode, { refresh = false, clearCustom = false } = {}) {
+  const role = S.avatarRole;
+  if (!role || S.avatarBusy) return;
+  S.avatarBusy = true;
+  renderAvatarModal();
+  try {
+    const res = await post(`/api/avatar/${encodeURIComponent(role)}`, { mode, refresh, clearCustom });
+    if (res.avatars && S.state) {
+      S.state.avatars = res.avatars;
+      if (res.avatar?.url) S.failedAvatars.delete(res.avatar.url);
+      scheduleState(S.state);
+    }
+    if (clearCustom) {
+      toast(`已删除 ${memberDisplayName(role)} 的自定义头像`, 'ok');
+    } else if (mode === 'qq') {
+      if (res.qqAvailable === false) {
+        toast('未能拉取 QQ 头像，当前已回退默认头像（可改为自定义上传）', 'warn', 4200);
+      } else {
+        toast(refresh ? '已刷新 QQ 头像' : `已切换为 QQ 头像`, 'ok');
+      }
+    } else if (mode === 'default') {
+      toast(`已恢复 ${memberDisplayName(role)} 的内置默认头像`, 'ok');
+    } else {
+      toast(`已启用 ${memberDisplayName(role)} 的自定义头像`, 'ok');
+    }
+  } catch (err) {
+    toast(`更新头像失败：${err.message}`, 'err', 4000);
+  } finally {
+    S.avatarBusy = false;
+    if (!$('#avatarModal').hidden) renderAvatarModal();
+  }
+}
+
 async function submitSettings(e) {
   e.preventDefault();
   const fd = new FormData($('#cfgForm'));
@@ -1641,6 +1910,7 @@ function bind() {
   $('#setupClose').innerHTML = icon('x');
   $('#settingsBtn').innerHTML = icon('settings');
   $('#cfgClose').innerHTML = icon('x');
+  $('#avatarClose').innerHTML = icon('x');
   $('#hopMinus').innerHTML = icon('minus');
   $('#hopPlus').innerHTML = icon('plus');
   document.querySelectorAll('[data-close]').forEach((b) => {
@@ -1742,10 +2012,54 @@ function bind() {
     pickPalette(Number(item.dataset.i));
   });
 
+  // Avatar image load / fallback handling
+  document.addEventListener(
+    'load',
+    (e) => {
+      if (e.target instanceof HTMLImageElement && e.target.classList.contains('av-img')) {
+        e.target.classList.add('loaded');
+      }
+    },
+    true,
+  );
+  document.addEventListener(
+    'error',
+    (e) => {
+      if (e.target instanceof HTMLImageElement && e.target.classList.contains('av-img')) {
+        const src = e.target.getAttribute('src');
+        if (src) S.failedAvatars.add(src);
+        e.target.closest('.av')?.classList.remove('has-img');
+        e.target.remove();
+        if (!$('#avatarModal').hidden) renderAvatarModal();
+      }
+    },
+    true,
+  );
+
   // Delegated clicks
   document.addEventListener('click', (e) => {
-    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],#firstSeg button');
+    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-edit-avatar],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],#avatarDropZone,#firstSeg button');
     if (!t) return;
+    if (t.dataset.editAvatar) {
+      openAvatarModal(t.dataset.editAvatar);
+      return;
+    }
+    if (t.id === 'avatarDropZone') {
+      $('#avatarFilePicker')?.click();
+      return;
+    }
+    if (t.dataset.avatarRefresh) {
+      updateAvatarMode('qq', { refresh: true });
+      return;
+    }
+    if (t.dataset.avatarClear) {
+      updateAvatarMode('qq', { clearCustom: true });
+      return;
+    }
+    if (t.dataset.avatarMode) {
+      updateAvatarMode(t.dataset.avatarMode);
+      return;
+    }
     if (t.dataset.approvalRefresh) {
       t.disabled = true;
       post('/api/approvals/refresh', {})
@@ -1922,6 +2236,40 @@ function bind() {
   $('#cfgCancel').onclick = closeSettings;
   $('#cfgModal').onclick = (e) => { if (e.target === $('#cfgModal')) closeSettings(); };
   $('#cfgForm').onsubmit = submitSettings;
+  $('#avatarClose').onclick = closeAvatarModal;
+  $('#avatarModal').onclick = (e) => { if (e.target === $('#avatarModal')) closeAvatarModal(); };
+  $('#avatarBody').addEventListener('change', (e) => {
+    if (e.target.id === 'avatarFilePicker' && e.target.files?.[0]) {
+      uploadAvatarFile(e.target.files[0]);
+      e.target.value = '';
+    }
+  });
+  $('#avatarBody').addEventListener('dragover', (e) => {
+    const zone = e.target.closest('#avatarDropZone');
+    if (!zone) return;
+    e.preventDefault();
+    zone.classList.add('drag');
+  });
+  $('#avatarBody').addEventListener('dragleave', (e) => {
+    e.target.closest('#avatarDropZone')?.classList.remove('drag');
+  });
+  $('#avatarBody').addEventListener('drop', (e) => {
+    const zone = e.target.closest('#avatarDropZone');
+    if (!zone) return;
+    e.preventDefault();
+    zone.classList.remove('drag');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) uploadAvatarFile(file);
+  });
+  document.addEventListener('paste', (e) => {
+    if ($('#avatarModal').hidden || S.avatarBusy) return;
+    const item = Array.from(e.clipboardData?.items || []).find((it) => it.type.startsWith('image/'));
+    const file = item?.getAsFile();
+    if (file) {
+      e.preventDefault();
+      uploadAvatarFile(file);
+    }
+  });
   $('#openLogsBtn').onclick = openLogs;
   $('#logClose').onclick = closeLogs;
   $('#logModal').onclick = (e) => { if (e.target === $('#logModal')) closeLogs(); };
@@ -1981,6 +2329,7 @@ function bind() {
     if (e.isComposing || e.defaultPrevented) return;
     if (e.key === 'Escape') {
       if (!$('#lightbox').hidden) hideDialog($('#lightbox'));
+      else if (!$('#avatarModal').hidden) closeAvatarModal();
       else if (!$('#cfgModal').hidden) closeSettings();
       else if (!$('#logModal').hidden) closeLogs();
       else if (!$('#setupModal').hidden) closeSetup();

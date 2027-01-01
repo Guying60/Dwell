@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AvatarStore } from './src/avatar-store.mjs';
 import { BridgeManager } from './src/bridge-manager.mjs';
 import { ConfigStore } from './src/config-store.mjs';
 import { logger } from './src/logger.mjs';
@@ -31,6 +32,7 @@ function openBrowser(url) {
 const configStore = ConfigStore.load(CONFIG_PATH, EXAMPLE_PATH);
 const { config } = configStore;
 const mediaStore = new MediaStore(path.join(__dirname, 'data', 'media'));
+const avatarStore = new AvatarStore(path.join(__dirname, 'data', 'avatars'));
 const onebot = new OneBotManager(config);
 const bridges = Object.fromEntries(
   Object.entries(config.agents).map(([k, cfg]) => [k, new OpenAIBridgeClient(k, cfg, { mediaStore })]),
@@ -51,6 +53,7 @@ const server = createHubServer({
   orchestrator,
   bridgeManager,
   mediaStore,
+  avatarStore,
   onShutdown: shutdown,
   onEnableDockerBind: rebindAllInterfaces,
 });

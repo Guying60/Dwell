@@ -505,6 +505,7 @@ export class GroupOrchestrator extends EventEmitter {
       this._recordTranscript({
         role: senderRole,
         senderName,
+        senderQq: evt.userId || null,
         text,
         images,
         timestamp: evt.timestamp,
@@ -539,6 +540,7 @@ export class GroupOrchestrator extends EventEmitter {
     this._recordTranscript({
       role: senderRole,
       senderName,
+      senderQq: evt.userId || null,
       text,
       images,
       timestamp: evt.timestamp,
