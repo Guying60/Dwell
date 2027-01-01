@@ -32,6 +32,8 @@ Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送，无�
 
 `TURN_DIAG` 的 `media_captured` 记录 `candidates`、`pendingImages`、`captured`、`fetch`、`limit`、`sourceFailures` 与 `lateMediaWait`；`image_settle_wait` 表示正在进行有限媒体等待。`captured=0` 时先区分没有候选、仍未创建图片源（`missingSource`）、源已存在但未解码（`decodePending`）、有效本地生成图源已就绪（`localSourceReady`）、超限或读取失败。之后核对 `BRIDGE_REQUEST` 的 `imageCount`、`MEDIA_STORE`、`QQ_FORWARD` (`qq_sent`) 与 `MESSAGE_STORED`，避免把纯文字发送成功误认为图片也成功。只有实际新图片完成上述阶段，才能确认实机传图链路正常。
 
+1.0.6 会区分“已有生成图卡但没有图片源”与“尚无卡片”。`image_source_state` 仅在状态变化时记录当前助手回合的 `generatedCards`、`cardPlaceholders`、`cardImageNodes`、`cardMissingSource`、`cardInViewport`、`cardZeroLayout` 等计数以及页面可见性；不记录图片 URL 或网页内容。若当前已确认送达的回合在后台、非生成/审批状态中，图片卡持续缺源，扩展可复用现有页面保活通知（`image_source_wake`），整轮包括文字发送唤醒在内最多两次、间隔至少 10 秒，不切换标签页、不滚动或再次点击发送，不延长原有媒体等待上限。通知后观察 `image_source_state` 是否变为已有本地源，再检查 `image_fetch`、`media_captured` 及下游存储和 QQ 日志。若仍 `missingSource>0`，表示 Muse 页面没有提供可读图片源；不可将通知本身当作修复成功，也不应猜测私有接口或扩大浏览器权限。用户可在一轮有界等待内自行切回原标签页做对照，检查是否随后出现图片源。
+
 ## 日志隐私
 
 结构化事件只记录必要的内部编号、时间、阶段、计数、耗时与固定错误分类，不记录消息正文、原始网页内容、图片数据、账号号码、密钥、签名 URL 或一次性确认凭证。不会上传诊断数据。旧版本已产生的日志不因本次修改重写；分享日志时仍应避免暴露私人信息。心跳、正常轮询及网页状态未变化时不会逐次输出诊断。

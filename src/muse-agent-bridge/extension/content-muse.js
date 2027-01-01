@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.5';
+  const CONTENT_VERSION = '1.0.6';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -693,12 +693,18 @@
     try{const url=new URL(src);return url.protocol==='blob:'&&url.origin==='https://muse.ai'&&src.startsWith('blob:https://muse.ai/')&&src.length>'blob:https://muse.ai/'.length&&!url.hash&&!url.search;}catch{return false;}
   }
   function inspectMuseMedia(elements,{allowUndecodedLocal=false}={}) {
-    const images=new Set(),cardImages=new Set();let placeholders=0;
+    const images=new Set(),cardImages=new Set(),generatedCards=new Set();
+    let placeholders=0,cardMissingSource=0,cardInViewport=0,cardZeroLayout=0;
     for(const root of elements){
       const cards=Array.from(root.querySelectorAll(MUSE_IMAGE_CARD));
       for(const card of cards){
+        if(generatedCards.has(card))continue;generatedCards.add(card);
+        const rect=card.getBoundingClientRect?.();
+        if(!rect||!Number.isFinite(rect.width)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0)cardZeroLayout++;
+        else if(Number.isFinite(rect.top)&&Number.isFinite(rect.bottom)&&Number.isFinite(rect.left)&&Number.isFinite(rect.right)&&rect.bottom>0&&rect.right>0&&rect.top<(window.innerHeight||document.documentElement?.clientHeight||0)&&rect.left<(window.innerWidth||document.documentElement?.clientWidth||0))cardInViewport++;
         const imgs=Array.from(card.querySelectorAll('img')).filter(img=>!img.hidden&&img.getAttribute('aria-hidden')!=='true');
         if(!imgs.length)placeholders++;
+        if(!imgs.length||imgs.some(img=>!museImageSource(img)))cardMissingSource++;
         for(const img of imgs){images.add(img);cardImages.add(img);}
       }
       for(const img of root.querySelectorAll('img')){
@@ -715,7 +721,12 @@
       if(localCard)localSourceReady++;
       if(decoded||localCard)readableImages.add(img);
     }
-    return {images:list,readableImages,candidates:list.length+placeholders,pendingImages:list.length-readableImages.size+placeholders,ready:readableImages.size,missingSource,decodePending,localSourceReady,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img),readableImages.has(img)])])};
+    return {images:list,readableImages,candidates:list.length+placeholders,pendingImages:list.length-readableImages.size+placeholders,ready:readableImages.size,missingSource,decodePending,localSourceReady,generatedCards:generatedCards.size,cardPlaceholders:placeholders,cardMissingSource,cardImageNodes:cardImages.size,cardInViewport,cardZeroLayout,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img),readableImages.has(img)])])};
+  }
+  function museMediaCounters(media){
+    const counters={};
+    for(const key of ['candidates','pendingImages','missingSource','decodePending','localSourceReady','generatedCards','cardPlaceholders','cardMissingSource','cardImageNodes','cardInViewport','cardZeroLayout'])counters[key]=Math.min(10000,Math.max(0,media[key]||0));
+    return counters;
   }
   function museMediaWait({resolved,media,prompt,firstAt,now,deadline}) {
     const pass=PURE_PASS_BUBBLE_RE.test(resolved.combinedText||'');
@@ -767,7 +778,7 @@
   async function extractImagesFromElements(elements,{stats={},signal,deadline=Date.now()+12000,trace=()=>{},allowUndecodedLocal=false}={}) {
     const out=[],seen=new Set();let remaining=MUSE_IMAGE_BYTES,attempts=0;
     const media=inspectMuseMedia(elements,{allowUndecodedLocal});
-    Object.assign(stats,{candidates:media.candidates,pendingImages:media.pendingImages,missingSource:media.missingSource,decodePending:media.decodePending,localSourceReady:media.localSourceReady,captured:0,fetch:0,limit:0,sourceFailures:0});
+    Object.assign(stats,{...museMediaCounters(media),captured:0,fetch:0,limit:0,sourceFailures:0});
     for(const img of media.images){
       if(!media.readableImages.has(img))continue;
       const src=museImageSource(img);if(!src||seen.has(src))continue;seen.add(src);
@@ -1105,7 +1116,7 @@
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['aria-busy', 'data-initial-history-motion', 'disabled', 'hidden'],
+        attributeFilter: ['aria-busy', 'data-initial-history-motion', 'disabled', 'hidden','src','srcset'],
       });
     }
 
@@ -1204,6 +1215,7 @@
       let latestAssistantEls = [];
       let turnError = null;
       let mediaSignature='',firstMediaOrTextAt=null,observedImages=0,lateMediaLogged=false,imageExpected=false;
+      let imageSourceSince=null,lastImageSourceState='',imageSourceTraceCount=0;
 
       while (Date.now() < deadline) {
         if (ctrl.signal.aborted) {
@@ -1223,6 +1235,7 @@
           if (approvals.length > 0) {
             if (!approvalWaiting) trace('approval_wait', { approvalCount: approvals.length });
             approvalWaiting = true;
+            imageSourceSince=null;
             lastChangeAt = now;
             deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
             await waitNextTick(400, ctrl.signal);
@@ -1264,12 +1277,29 @@
         observedImages=Math.max(observedImages,media.candidates);
         const mediaWait=museMediaWait({resolved,media,prompt,firstAt:firstMediaOrTextAt,now,deadline});
         imageExpected=mediaWait.expected;
+        const counters=museMediaCounters(media);
+        if(resolved.anchored&&(media.generatedCards>0||lastImageSourceState)){
+          const sourceState=JSON.stringify([document.hidden,document.hasFocus(),counters]);
+          if(sourceState!==lastImageSourceState){
+            lastImageSourceState=sourceState;
+            if(imageSourceTraceCount<12){imageSourceTraceCount++;trace('image_source_state',counters);}
+          }
+        }
+        // Existing MAIN-world wake only, shared with the native send recovery budget.
+        // This does not activate the tab, click a card, scroll or invoke a download.
+        const waitingForCardSource=deliveryAnchored&&resolved.anchored&&!resolved.nextUser&&document.hidden&&mediaWait.waiting&&media.cardMissingSource>0&&!generating&&!approvalWaiting&&activeTaskId===taskId&&!ctrl.signal.aborted;
+        if(waitingForCardSource)imageSourceSince??=now;else imageSourceSince=null;
         const idleMs=now-lastChangeAt,quietThreshold=sawGeneration?1400:2200;
         if(resolved.nextUser)break;
         if(!generating&&sawNewContent&&idleMs>=quietThreshold){
           if(!mediaWait.waiting)break;
           if(firstMediaOrTextAt==null)firstMediaOrTextAt=now;
-          if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{candidates:media.candidates,pendingImages:media.pendingImages,missingSource:media.missingSource,decodePending:media.decodePending,localSourceReady:media.localSourceReady,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
+          if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{...counters,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
+          if(waitingForCardSource&&imageSourceSince!=null&&now-imageSourceSince>=1500&&wakeCount<2&&(!wakeCount||now-lastWakeAt>=10000)){
+            wakeCount++;lastWakeAt=now;
+            trace('image_source_wake',{...counters,attempt:wakeCount});
+            notifyPageKeepalive('__qq_hub_pending_wake__');
+          }
         }
 
         await waitNextTick(300, ctrl.signal);

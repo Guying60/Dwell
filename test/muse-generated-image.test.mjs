@@ -7,30 +7,32 @@ const code=content.slice(content.indexOf('  const CONTENT_VERSION'),content.inde
 const fixture=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
 const source='blob:https://muse.ai/current-generated-image';
 const image=(src=source,ready=true)=>({currentSrc:src,src:src||'https://muse.ai/thread',complete:ready,naturalWidth:ready?498:0,naturalHeight:ready?498:0,hidden:false,getAttribute:key=>key==='src'?src:null,getBoundingClientRect:()=>({width:498,height:498})});
-const root=(images=[],placeholder=false,explicitCard=true)=>({querySelectorAll(sel){if(sel==='img')return images;if(explicitCard&&sel.includes('hatch-chat-attachment-presentation-image')&&(images.length||placeholder))return [{querySelectorAll:()=>images}];return [];}});
-async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Infinity,nextAt=Infinity,reply='Here is your image',mediaSource=source,fail=false,timeoutMs=45000,wrongTurn=false,missingTurn=false,decoded=true,explicitCard=true}={}){
+const root=(images=[],placeholder=false,explicitCard=true)=>({querySelectorAll(sel){if(sel==='img')return images;if(explicitCard&&sel.includes('hatch-chat-attachment-presentation-image')&&(images.length||placeholder))return [{querySelectorAll:()=>images,getBoundingClientRect:()=>({width:498,height:743,top:20,left:10,bottom:763,right:508})}];return [];}});
+async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Infinity,nextAt=Infinity,reply='Here is your image',mediaSource=source,fail=false,timeoutMs=45000,wrongTurn=false,missingTurn=false,decoded=true,explicitCard=true,hidden=false,sourceOnWake=false,textAt=1500,userPendingUntil=0,approvalUntil=0,generatingUntil=0}={}){
   let now=0,clickedAt=null,clicks=0,fetches=0;
+  const window=new EventTarget(),wakeTimes=[];window.innerWidth=1200;window.innerHeight=900;
+  window.addEventListener('__qq_hub_pending_wake__',()=>wakeTimes.push(now-clickedAt));
   const events=[],input={tagName:'TEXTAREA',value:''};
-  const page={hidden:false,hasFocus:()=>true,querySelector:()=>null,addEventListener:()=>{},removeEventListener:()=>{}};
+  const page={hidden,hasFocus:()=>!hidden,querySelector:()=>null,addEventListener:()=>{},removeEventListener:()=>{}};
   const user={role:'user',id:'u1',turnId:'user-t1',text:prompt,sendState:'sent',el:root()};
   const text={role:'assistant',id:'a1',turnId:'t1',text:reply,el:root()};
   const prior={role:'assistant',id:'a0',turnId:'old',text:'old',el:root([image('blob:https://muse.ai/old')])};
   const messages=()=>{
     if(!clicks)return [prior];const age=now-clickedAt;
-    const rows=[prior,user];if(age>=1500)rows.push(text);
-    if(age>=lateAt)rows.push({role:'assistant',id:'a2',turnId:missingTurn?'':wrongTurn?'other':'t1',text:'',hasMedia:true,el:root([image(mediaSource,decoded)],false,explicitCard)});
+    const rows=[prior,{...user,sendState:age<userPendingUntil?'pending':'sent'}];if(age>=textAt)rows.push(text);
+    if(age>=lateAt)rows.push({role:'assistant',id:'a2',turnId:missingTurn?'':wrongTurn?'other':'t1',text:'',hasMedia:true,el:root([image(sourceOnWake&&wakeTimes.length?source:mediaSource,decoded)],false,explicitCard)});
     else if(age>=placeholderAt)rows.push({role:'assistant',id:'a2',turnId:'t1',text:'',hasMedia:false,el:root([],true)});
     if(age>=nextAt)rows.push({role:'user',id:'u2',turnId:'user-t2',text:'next',el:root()}, {role:'assistant',id:'a3',turnId:'t2',text:'',hasMedia:true,el:root([image('blob:https://muse.ai/next')])});
     return rows;
   };
-  const context=vm.createContext({window:new EventTarget(),document:page,Event,AbortController,AbortSignal,Date:{now:()=>now},location:{href:'https://muse.ai/thread'},MutationObserver:class{disconnect(){}},URL,Uint8Array,atob,btoa,
-    chrome:{runtime:{sendMessage:async msg=>{events.push(msg);}}},next(ms){now+=ms},input,click(){clicks++;clickedAt=now;input.value=''},messages,
+  const context=vm.createContext({window,document:page,Event,AbortController,AbortSignal,Date:{now:()=>now},location:{href:'https://muse.ai/thread'},MutationObserver:class{disconnect(){}},URL,Uint8Array,atob,btoa,
+    chrome:{runtime:{sendMessage:async msg=>{events.push(msg);}}},next(ms){now+=ms},input,isGenerating(){return clickedAt!=null&&now-clickedAt<generatingUntil},approvals(){return clickedAt!=null&&now-clickedAt<approvalUntil?[{id:'approval'}]:[]},click(){clicks++;clickedAt=now;input.value=''},messages,
     fetch:async(url,opts)=>{fetches++;assert.equal(url,source);assert.equal(opts.redirect,'manual');if(fail)throw new Error('fixture failure');return new Response(fixture,{headers:{'content-type':'image/png'}});}});
   vm.runInContext(code+`
-    waitForPageHydrated=async()=>({input,authState:'READY'});waitNextTick=async ms=>next(ms);findComposerRoot=()=>null;setInputValue=(el,value)=>{el.value=value;};findSendButton=()=>({});reliableClick=click;collectMuseMessages=messages;isMuseGenerating=()=>false;pushApprovalsIfChanged=()=>[];detectAuthStateSync=()=> 'READY';isVisible=()=>true;
+    waitForPageHydrated=async()=>({input,authState:'READY'});waitNextTick=async ms=>next(ms);findComposerRoot=()=>null;setInputValue=(el,value)=>{el.value=value;};findSendButton=()=>({});reliableClick=click;collectMuseMessages=messages;isMuseGenerating=isGenerating;pushApprovalsIfChanged=approvals;detectAuthStateSync=()=> 'READY';isVisible=()=>true;
   `,context);
   const result=await context.runTurn({taskId:'turn_test_01234567',prompt,timeoutMs});assert.equal(clicks,1);
-  return {result,events,elapsed:now-clickedAt,fetches};
+  return {result,events,elapsed:now-clickedAt,fetches,wakeTimes};
 }
 
 test('late independent image card from exact anchored turn is captured rather than prematurely finishing text',async()=>{
@@ -62,4 +64,31 @@ test('source missing versus undecoded non-card/foreign blob remain pending witho
     const r=await replay({lateAt:1500,...options});assert.equal(r.fetches,0);assert.equal(r.result.attachments.length,0);assert.ok(r.elapsed>=35000&&r.elapsed<42000);
     const captured=r.events.find(e=>e.stage==='media_captured');assert.equal(captured.fields.localSourceReady,0);assert.equal(captured.fields.pendingImages,1);assert.equal(captured.fields.missingSource,options.mediaSource===''?1:0);assert.equal(captured.fields.decodePending,options.mediaSource===''?0:1);
   }
+});
+
+
+test('hidden current known card missing source uses existing wake and captures exactly once when blob materializes',async()=>{
+  const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true,sourceOnWake:true});
+  assert.equal(r.wakeTimes.length,1);assert.ok(r.wakeTimes[0]>=3000);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.ok(r.elapsed<10000);
+  const wake=r.events.find(e=>e.stage==='image_source_wake');assert.equal(wake.fields.attempt,1);assert.equal(wake.fields.generatedCards,1);assert.equal(wake.fields.cardImageNodes,1);assert.equal(wake.fields.cardMissingSource,1);assert.equal(wake.fields.cardInViewport,1);assert.equal(wake.fields.cardZeroLayout,0);
+  const states=r.events.filter(e=>e.stage==='image_source_state');assert.equal(states.length,2);assert.equal(states[0].fields.cardMissingSource,1);assert.equal(states[1].fields.cardMissingSource,0);assert.equal(states[1].fields.localSourceReady,1);
+});
+
+test('persistent missing source hidden wake uses same two-attempt budget and fixed image wait',async()=>{
+  const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true});
+  assert.equal(r.wakeTimes.length,2);assert.ok(r.wakeTimes[1]-r.wakeTimes[0]>=10000);assert.equal(r.fetches,0);assert.equal(r.result.attachments.length,0);assert.ok(r.elapsed>=35000&&r.elapsed<42000);assert.equal(r.events.filter(e=>e.stage==='image_source_state').length,1);
+  const shared=await replay({lateAt:7000,textAt:7000,userPendingUntil:7000,mediaSource:'',decoded:false,hidden:true});
+  assert.equal(shared.wakeTimes.length,2);assert.ok(shared.wakeTimes[1]-shared.wakeTimes[0]>=10000);assert.equal(shared.events.filter(e=>e.stage==='pending_wake').length,1);assert.equal(shared.events.filter(e=>e.stage==='image_source_wake').length,1);
+});
+
+test('foreground, next user, foreign turn, non-card, ordinary or PASS, approval and generation are not image-woken',async()=>{
+  for(const options of [{hidden:false},{nextAt:2500},{wrongTurn:true},{explicitCard:false},{prompt:'hello',reply:'Hi',lateAt:Infinity},{reply:'[PASS]'},{approvalUntil:Infinity},{generatingUntil:Infinity}]){
+    const r=await replay({lateAt:1500,mediaSource:'',decoded:false,hidden:true,...options});assert.equal(r.wakeTimes.length,0,JSON.stringify(options));assert.equal(r.events.filter(e=>e.stage==='image_source_wake').length,0);assert.equal(r.fetches,0);assert.ok(r.events.filter(e=>e.stage==='image_source_state').length<=12);
+  }
+});
+
+
+test('implicit repeated-image request has no keyword intent but actual card still authorizes one missing-source wake',async()=>{
+  const r=await replay({prompt:'你再发一个',reply:'好，试试',lateAt:1500,mediaSource:'',decoded:false,hidden:true,sourceOnWake:true});
+  assert.equal(r.wakeTimes.length,1);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.equal(r.events.find(e=>e.stage==='image_settle_wait').fields.imageExpected,0);
 });

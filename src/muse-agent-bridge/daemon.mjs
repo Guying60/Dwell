@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.5';
-const EXPECTED_EXTENSION_VERSION = '1.0.5';
+const BRIDGE_VERSION = '1.0.6';
+const EXPECTED_EXTENSION_VERSION = '1.0.6';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -43,7 +43,7 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
+  'generation_observed', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
@@ -54,8 +54,8 @@ export function formatTurnDiagnostic(msg) {
   for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId', 'queueWaitMs', 'queuedTurns', 'inputChars', 'replyChars', 'attachmentCount', 'approvalCount', 'timeoutMs']) {
     if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
   }
-  if (['image_wait', 'image_settle_wait', 'image_fetch', 'media_captured'].includes(msg.stage)) {
-    for (const key of ['candidates','pendingImages','captured','fetch','limit','sourceFailures','observedImages','observedPlaceholders','missingSource','decodePending','localSourceReady']) {
+  if (['image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'media_captured'].includes(msg.stage)) {
+    for (const key of ['candidates','pendingImages','captured','fetch','limit','sourceFailures','observedImages','observedPlaceholders','missingSource','decodePending','localSourceReady','generatedCards','cardPlaceholders','cardMissingSource','cardInViewport','cardZeroLayout','cardImageNodes']) {
       if (Number.isSafeInteger(msg[key]) && msg[key] >= 0 && msg[key] <= 10000) result[key] = msg[key];
     }
     for (const key of ['imageExpected','lateMediaWait']) {
@@ -65,6 +65,7 @@ export function formatTurnDiagnostic(msg) {
   for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed']) {
     if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
   }
+  if (msg.stage === 'image_source_wake' && Number.isSafeInteger(msg.attempt) && msg.attempt >= 0 && msg.attempt <= 2) result.attempt = msg.attempt;
   if (msg.stage === 'image_fetch') {
     if (Number.isSafeInteger(msg.statusCode) && msg.statusCode >= 0 && msg.statusCode <= 599) result.statusCode = msg.statusCode;
     if (Number.isSafeInteger(msg.bytes) && msg.bytes >= 0 && msg.bytes <= 10*1024*1024) result.bytes = msg.bytes;
