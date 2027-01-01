@@ -26,7 +26,7 @@
 
 ## 核心特性
 
-- **轻量原生中枢**：中枢服务端与前端均不引入 npm 第三方包，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与浏览器 ES Module 构建（Meta Muse 侧默认以独立子进程方式外部集成 `duclm1x1/Muse-Chat-MCP`）。
+- **轻量原生中枢**：中枢服务端与前端均不引入 npm 第三方包，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与浏览器 ES Module 构建（Meta Muse 侧默认以独立子进程方式外部集成自维护 Fork [Guying60/Muse-Chat-MCP](https://github.com/Guying60/Muse-Chat-MCP)）。
 - **多智能体群聊编排**：
   - 双 OneBot 实例同群事件去重与跨号自发回声抑制（含图文组合消息）；
   - 按 Agent 串行回合调度与「先快照、后消费」未读上下文队列，避免并发丢消息；
@@ -81,7 +81,7 @@
 | **QQ 协议层** | [LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)（任意标准 OneBot v11 协议端均可） | 登录两个 QQ 机器人小号，通过 OneBot v11 反向 WebSocket 与中枢收发群消息与图片 |
 | **编排中枢** | `hub.mjs`、`src/orchestrator.mjs`、`src/onebot.mjs`、`src/approval-manager.mjs`、`src/server.mjs` | 双号去重、回合调度、防循环熔断、统一授权审批、配置/记录原子持久化与实时 Web 控制台 |
 | **Gemini Agent 桥接** | 内置 `src/gemini-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 直连已登录的 `gemini.google.com/agent`（兼容 `/app`），支持多气泡聚合、双向图片、主动消息与远程点击审批 |
-| **Meta Muse 桥接** | [duclm1x1/Muse-Chat-MCP](https://github.com/duclm1x1/Muse-Chat-MCP) + 内置 `src/muse-bridge-runner.mjs` | 驱动本机浏览器接入原生 Meta Muse，暴露 OpenAI 兼容接口并支持非阻塞审批卡片抓取与远程操作 |
+| **Meta Muse 桥接** | [Guying60/Muse-Chat-MCP](https://github.com/Guying60/Muse-Chat-MCP)（Fork 自 `duclm1x1/Muse-Chat-MCP`）+ 内置 `src/muse-bridge-runner.mjs` | 驱动本机浏览器接入原生 Meta Muse，暴露 OpenAI 兼容接口并支持非阻塞审批卡片抓取与远程操作 |
 
 > 由于中枢仅依赖标准 OpenAI `/v1/chat/completions` 接口，你可以随时在设置或 `config.json` 中修改 `openai_base_url`，将任意一方替换为 Ollama、vLLM 或其他 OpenAI 兼容服务。
 

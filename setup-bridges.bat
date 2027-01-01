@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title 一键拉取现有开源桥接 (Muse-Chat-MCP + gemini-bridge)
+title 一键拉取 Meta Muse 桥接 (Guying60/Muse-Chat-MCP)
 cd /d "%~dp0"
 
 where node >nul 2>nul
@@ -20,9 +20,9 @@ if errorlevel 1 (
 if not exist vendor mkdir vendor
 
 echo.
-echo [1/2] 拉取 Meta Muse 桥接: duclm1x1/Muse-Chat-MCP ...
+echo [1/2] 拉取 Meta Muse 桥接: Guying60/Muse-Chat-MCP ...
 if not exist vendor\Muse-Chat-MCP (
-  git clone --depth 1 https://github.com/duclm1x1/Muse-Chat-MCP.git vendor\Muse-Chat-MCP || goto :fail
+  git clone --depth 1 https://github.com/Guying60/Muse-Chat-MCP.git vendor\Muse-Chat-MCP || goto :fail
 ) else (
   echo 已存在 vendor\Muse-Chat-MCP，跳过 clone
 )

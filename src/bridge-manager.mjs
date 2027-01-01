@@ -57,7 +57,7 @@ const DEFAULT_SPECS = {
   muse: {
     label: 'Muse 桥',
     dirName: 'Muse-Chat-MCP',
-    repo: 'https://github.com/duclm1x1/Muse-Chat-MCP.git',
+    repo: 'https://github.com/Guying60/Muse-Chat-MCP.git',
     entry: 'muse-server.mjs',
     runnerScript: (rootDir) => path.join(rootDir, 'src', 'muse-bridge-runner.mjs'),
     args: ['muse-server.mjs', '--serve-only'],
