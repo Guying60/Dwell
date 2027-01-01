@@ -14,6 +14,7 @@
 (() => {
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
+  const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -1206,6 +1207,21 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
+
+    if (msg.type === 'CHECK_RELOAD') {
+      try {
+        const input = findComposerInput({ allowFallback: false });
+        const root = findComposerRoot();
+        const ready = Boolean(input && root && detectAuthStateSync() === 'READY');
+        const files = root && (Array.from(root.querySelectorAll('input[type="file"]')).some(el => el.files?.length) ||
+          Boolean(root.querySelector('img[src], video[src], [data-attachment], [data-testid*="attachment" i], [data-testid*="file-preview" i]')) ||
+          Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
+        const busy = Boolean(activeTaskId || isMuseGenerating() || scanApprovals().length);
+        const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft });
+      } catch { sendResponse({ ok: false }); }
+      return false;
+    }
 
     if (msg.type === 'TURN_TICK') {
       notifyPageKeepalive('__qq_hub_flush_raf__');

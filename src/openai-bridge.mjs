@@ -22,12 +22,15 @@ export class OpenAIBridgeClient {
     this.mediaStore = mediaStore;
     this._queue = Promise.resolve();
     this._pendingCount = 0;
+    this._reloadingExtension = false;
     this._lastHealth = { ok: false, checkedAt: 0, detail: '尚未检测' };
   }
 
   get isBusy() {
-    return this._pendingCount > 0;
+    return this._pendingCount > 0 || this._reloadingExtension;
   }
+
+  get isReloadingExtension() { return this._reloadingExtension; }
 
   get lastHealth() {
     return this._lastHealth;
@@ -52,6 +55,7 @@ export class OpenAIBridgeClient {
    * Serializes calls per agent so browser-backed bridges never suffer concurrent tab collisions.
    */
   sendTurn(promptText, images = []) {
+    if (this._reloadingExtension) return Promise.reject(new Error('浏览器扩展正在重载，请稍后再试'));
     this._pendingCount += 1;
     const task = this._queue.then(() => this._doChatCompletion(promptText, images));
     this._queue = task.catch(() => {});
@@ -62,6 +66,43 @@ export class OpenAIBridgeClient {
 
   _authHeaders() {
     return this.config.api_key ? { Authorization: `Bearer ${this.config.api_key}` } : {};
+  }
+
+  async reloadExtension(managedPort) {
+    if (this.isBusy) throw new Error('桥接正在处理任务，请等空闲后再重载');
+    if (!['muse', 'gemini'].includes(this.agentKey)) throw new Error('仅支持内置 Muse / Gemini 扩展');
+    const base = new URL(this._baseUrl());
+    if (base.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(base.hostname) || base.username || base.password || base.pathname !== '/v1' || base.search || base.hash || Number(base.port || 80) !== managedPort) {
+      throw new Error('仅支持本机受管桥接扩展');
+    }
+    if (!this.config.api_key) throw new Error('桥接未配置本机认证，不能远程重载扩展');
+    const origin = `http://127.0.0.1:${managedPort}`;
+    this._reloadingExtension = true;
+    try {
+      const res = await fetch(`${origin}/v1/bridge/reload-extension`, {
+        method: 'POST', headers: { ...this._authHeaders(), 'Content-Type': 'application/json' },
+        body: '{}', redirect: 'error', signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.accepted !== true) {
+        const reason = res.status === 404 ? '桥接尚不支持一键重载，请先手动更新并重载扩展' : data.error?.message || data.error || '扩展未确认重载请求';
+        throw new Error(typeof reason === 'string' ? reason.slice(0, 200) : '扩展未确认重载请求');
+      }
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        try {
+          const status = await fetch(`${origin}/health`, { redirect: 'error', signal: AbortSignal.timeout(2000) });
+          const h = status.ok ? await status.json().catch(() => ({})) : {};
+          if (h.reloadPending === false && h.extensionConnected === true && h.extensionHealthy !== false && h.reloadCompleted === true) {
+            return { ok: true, accepted: true, reconnected: true, refreshRequired: true };
+          }
+        } catch {}
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      return { ok: true, accepted: true, reconnected: false, refreshRequired: true };
+    } finally {
+      this._reloadingExtension = false;
+    }
   }
 
   _resolveImages(images) {
@@ -398,6 +439,7 @@ export class OpenAIBridgeClient {
   }
 
   async respondApproval({ id, decision = null, optionIndex = null, waitFollowUp = true } = {}) {
+    if (this._reloadingExtension) throw new Error('浏览器扩展正在重载，请稍后处理审批');
     const baseUrl = this._baseUrl();
     if (!baseUrl) throw new Error(`[${this.agentKey}] 未配置 openai_base_url`);
     const controller = new AbortController();

@@ -138,7 +138,7 @@ export class SetupService {
         token: museToken,
         extensionConnected: museExtConn,
         summary: museLoginDone
-          ? '内置 Meta Muse 扩展已连通（直连主浏览器，支持双向图片与远程授权）'
+          ? '内置 Meta Muse 扩展已连通。'
           : museExtConn === true && museAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://muse.ai/ 并完成 Meta 登录'
             : museExtConn === true && museAuthState === 'BLOCKED'
@@ -158,7 +158,7 @@ export class SetupService {
         token: geminiToken,
         extensionConnected: geminiExtConn,
         summary: geminiExtDone
-          ? '内置 Gemini Agent 扩展已连通（支持 /agent 对话、双向图片与远程授权）'
+          ? '内置 Gemini Agent 扩展已连通。'
           : geminiExtConn === true && geminiAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://gemini.google.com/agent 并完成 Google 登录'
             : geminiExtConn === true && geminiAuthState === 'BLOCKED'

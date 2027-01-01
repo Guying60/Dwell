@@ -210,6 +210,12 @@ button:disabled { cursor: default; }
 .section + .section { border-top: 1px solid var(--line); padding-top: 22px; }
 
 .members, .links { display: flex; flex-direction: column; gap: 3px; margin: 0 -6px; }
+.link-line { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.link-line .link { flex: 1; width: auto; min-width: 0; }
+.link-reload { flex: none; display: flex; align-items: center; gap: 3px; font-size: 11px; color: var(--text-2); padding: 5px 4px; border-radius: 7px; }
+.link-reload:hover:not(:disabled) { background: var(--card-hover); color: var(--accent); }
+.link-reload:disabled { opacity: .5; cursor: not-allowed; }
+.link-reload .ico { width: 13px; height: 13px; }
 .member {
   display: flex; align-items: center; gap: 10px;
   padding: 6px; border-radius: 10px;

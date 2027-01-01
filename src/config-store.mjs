@@ -224,8 +224,6 @@ export class ConfigStore {
         group_id: this.config.qq.group_id,
         owner_qq: this.config.qq.owner_qq,
         owner_name: this.config.qq.owner_name,
-        onebot_access_token: this.config.qq.onebot_access_token,
-        llbot_auth_token: this.config.qq.llbot_auth_token,
         llbot_auto_recover: this.config.qq.llbot_auto_recover,
       },
       agents: Object.fromEntries(

@@ -117,6 +117,7 @@ export class GroupOrchestrator extends EventEmitter {
     this.lastSeenPolledText = {};
     this._turnQueues = {};
     this._thinkingCounts = {};
+    this._activeTurnWork = 0;
     for (const k of this.agentKeys) {
       this.unread[k] = [];
       this.lastSeenPolledText[k] = null;
@@ -151,12 +152,12 @@ export class GroupOrchestrator extends EventEmitter {
     });
 
     this.approvals.on('added', (approval) => {
-      this._handleApprovalAdded(approval).catch((err) => {
+      this._withTurnWork(() => this._handleApprovalAdded(approval)).catch((err) => {
         logger.warn('approval', `广播审批提醒异常: ${err.message}`);
       });
     });
     this.approvals.on('resolved', (payload) => {
-      this._handleApprovalResolved(payload).catch((err) => {
+      this._withTurnWork(() => this._handleApprovalResolved(payload)).catch((err) => {
         logger.warn('approval', `广播审批结果异常: ${err.message}`);
       });
     });
@@ -283,6 +284,7 @@ export class GroupOrchestrator extends EventEmitter {
     if (this._stopped || this.config.routing.paused) return;
     const bridge = this.bridges[agentKey];
     if (!bridge || bridge.isBusy) return;
+    return this._withTurnWork(async () => {
 
     const latest = await bridge.fetchLatestAssistantMessage();
     if (!latest) return;
@@ -316,6 +318,26 @@ export class GroupOrchestrator extends EventEmitter {
         epoch,
       });
     }
+    });
+  }
+
+  // A model may have finished while its reply is still being sent to QQ. Track the
+  // whole queued turn (and approval follow-up), not only the model thinking flag.
+  async _withTurnWork(work) {
+    if (this._activeTurnWork++ === 0) this._emitEvent('state', this.getState());
+    try { return await work(); }
+    finally {
+      if (--this._activeTurnWork === 0 && !this._stopped) this._emitEvent('state', this.getState());
+    }
+  }
+
+  extensionReloadBlocker() {
+    if (this._stopped) return '中枢正在关闭';
+    if (this._debounceTimer || this._pendingHumanMentions.size || this._activeTurnWork || Object.values(this.bridges).some(b => b?.isBusy)) {
+      return '群聊正在处理消息或发送回复，请等待本轮完成';
+    }
+    if (this.approvals.list().length) return '还有待处理的 Agent 授权，请先完成审批';
+    return null;
   }
 
   stop() {
@@ -344,6 +366,7 @@ export class GroupOrchestrator extends EventEmitter {
         qq: this.config.agents[k].qq,
         openai_base_url: this.config.agents[k].openai_base_url,
         busy: Boolean(this.bridges[k]?.isBusy || this._thinkingCounts[k] > 0),
+        reloading_extension: Boolean(this.bridges[k]?.isReloadingExtension),
         unread_count: this.unread[k]?.length || 0,
         health: this.bridges[k]?.lastHealth || { ok: false, detail: '未知' },
       };
@@ -361,6 +384,7 @@ export class GroupOrchestrator extends EventEmitter {
       runtime: {
         bot_hops: this.botHops,
         conversation_epoch: this.conversationEpoch,
+        extension_reload_blocker: this.extensionReloadBlocker(),
       },
       approvals: this.approvals.list(),
       transcript: this.transcriptStore.recent(80),
@@ -634,6 +658,7 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   async _runAgentTurn(agentKey, opts) {
+    return this._withTurnWork(async () => {
     const turnTask = this._turnQueues[agentKey].then(() => this._executeSingleTurn(agentKey, opts));
     this._turnQueues[agentKey] = turnTask.catch(() => {});
     const result = await turnTask;
@@ -647,6 +672,7 @@ export class GroupOrchestrator extends EventEmitter {
       });
     }
     return result.published;
+    });
   }
 
   async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch }) {

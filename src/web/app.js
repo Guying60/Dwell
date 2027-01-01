@@ -209,16 +209,34 @@ const agentName = (k) => S.state?.agents?.[k]?.display_name || k;
 const ownerName = () => S.state?.qq?.owner_name || '主人';
 
 /* ─────────────────────────── Network ─────────────────────────── */
-async function post(url, data) {
+async function post(url, data, headers = {}) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(data),
   });
   let body = {};
   try { body = await res.json(); } catch {}
   if (!res.ok || body.ok === false) throw new Error(body.error || `HTTP ${res.status}`);
   return body;
+}
+
+const pendingExtensionReloads = new Set();
+async function reloadBrowserExtension(key) {
+  if (!['muse', 'gemini'].includes(key) || pendingExtensionReloads.has(key)) return;
+  pendingExtensionReloads.add(key);
+  renderLinks();
+  try {
+    const result = await post('/api/bridge/reload-extension', { agent: key }, { 'X-Qunxi-Action': 'reload-extension' });
+    toast(result.reconnected
+      ? '扩展已重载并重新连接。更新页面脚本后请刷新对应 Agent 网页。'
+      : '已请求重载，尚未确认扩展重新连接。请检查浏览器扩展页。', result.reconnected ? 'ok' : 'warn', 6500);
+  } catch (err) {
+    toast(`重载失败：${err.message}`, 'err', 6500);
+  } finally {
+    pendingExtensionReloads.delete(key);
+    renderLinks();
+  }
 }
 
 function toast(text, type = 'info', ms = 2600) {
@@ -693,13 +711,8 @@ function llbotOptions(step) {
     actions: `<a class="btn sm${docker.hasDocker ? '' : ' primary'}" href="https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases" target="_blank" rel="noopener noreferrer">${icon('download')}下载 LLBot 桌面版</a>`,
   });
 
-  const authBtn = !docker.hasAuthToken
-    ? `<a class="btn sm" href="https://auth.luckylillia.com" target="_blank" rel="noopener noreferrer">${icon('ext')}领取 Auth Token</a>`
-    : '';
-  let description = docker.hasAuthToken
-    ? '自动拉起双 LuckyLilliaBot 容器并预配反向 WS。<br>启动后复制 WebUI 密码，点下方「扫码登录」。'
-    : '自动拉起双容器并预配反向 WS（支持先在设置填入 Auth Token，也可在 WebUI 内填写）。';
-  let actions = `<button class="btn sm primary" data-setup-action="llbot_docker_up">${icon('play')}${failed ? '重试启动' : '一键启动双容器'}</button>${authBtn}`;
+  let description = '自动拉起双 LuckyLilliaBot 容器并预配反向 WS。<br>启动后复制 WebUI 密码，点下方「扫码登录」。';
+  let actions = `<button class="btn sm primary" data-setup-action="llbot_docker_up">${icon('play')}${failed ? '重试启动' : '一键启动双容器'}</button>`;
   let badge = '已检测到';
   if (running) {
     badge = '运行中';
@@ -798,7 +811,7 @@ function setupStep(step) {
       const waiting = !done && step.extReady === false && S.state.bridge_procs?.muse?.managed;
       return {
         title: 'Meta Muse 扩展', agent: 'muse',
-        summary: done ? '内置 Meta Muse 扩展已连通（直连主浏览器，支持双向图片与远程授权）。' : waiting ? '正在检查内置扩展目录。'
+        summary: done ? '内置 Meta Muse 扩展已连通。' : waiting ? '正在检查内置扩展目录。'
           : step.summary || '零构建内置扩展已就绪，端口和令牌已预填，任选一种方式加载即可。',
         ...(!waiting && museOptions(step)),
       };
@@ -807,7 +820,7 @@ function setupStep(step) {
       const waiting = !done && step.extReady === false && S.state.bridge_procs?.gemini?.managed;
       return {
         title: 'Gemini Agent 扩展', agent: 'gemini',
-        summary: done ? '内置 Gemini Agent 扩展已连通（支持 /agent、双向图片与远程授权）。' : waiting ? '正在检查内置扩展目录。'
+        summary: done ? '内置 Gemini Agent 扩展已连通。' : waiting ? '正在检查内置扩展目录。'
           : '零构建内置扩展已就绪，端口和令牌已预填，任选一种方式加载即可。',
         ...(!waiting && geminiOptions(step)),
       };
@@ -974,15 +987,22 @@ function renderLinks() {
   let canStartAny = false;
   for (const [k, a] of agentsOf()) {
     const { proc, bridgeOk, booting } = agentStatus(k, a);
+    const supported = ['muse', 'gemini'].includes(k) && proc?.managed;
+    const reloading = pendingExtensionReloads.has(k) || a.reloading_extension;
+    const reloadReason = reloading ? '正在重载扩展' : S.state.runtime?.extension_reload_blocker ||
+      (proc?.state !== 'running' || !bridgeOk || a.health?.extensionConnected === false ? '桥接尚未连通，请先手动加载扩展' : '');
     if (proc?.managed && !bridgeOk && !booting) canStartAny = true;
     items.push({
       ic: 'plug',
       label: `${a.display_name} 桥接`,
-      det: a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突' : hostOf(a.openai_base_url),
+      det: reloading ? '重载中' : a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突' : hostOf(a.openai_base_url),
       title: `${a.openai_base_url} · ${proc?.detail || a.health?.detail || ''}（点击复制地址）`,
       copy: a.openai_base_url || '',
       copyLabel: `已复制 ${a.display_name} 桥接地址`,
       st: a.busy || booting ? 'busy' : bridgeOk ? 'ok' : 'err',
+      reloadKey: supported ? k : null,
+      reloadReason,
+      reloading,
     });
   }
   const startBtn = $('#startBridgesBtn');
@@ -990,14 +1010,16 @@ function renderLinks() {
   setHTML(
     $('#links'),
     items
-      .map(
-        (it) =>
-          `<${it.copy ? 'button' : 'div'} class="link ${it.st}${it.copy ? ' clickable' : ''}"${
+      .map((it) => {
+        const link = `<${it.copy ? 'button' : 'div'} class="link ${it.st}${it.copy ? ' clickable' : ''}"${
             it.copy ? ` data-copy-text="${esc(it.copy)}" data-copy-label="${esc(it.copyLabel || '已复制')}"` : ''
           } title="${esc(it.title || it.det)}">${icon(it.ic)}<span class="lbl">${esc(
             it.label,
-          )}</span><span class="det">${esc(it.det)}</span><i class="led"></i></${it.copy ? 'button' : 'div'}>`,
-      )
+          )}</span><span class="det">${esc(it.det)}</span><i class="led"></i></${it.copy ? 'button' : 'div'}>`;
+        if (!it.reloadKey) return link;
+        const title = it.reloadReason || `重载 ${it.label}扩展（不会自动刷新网页）`;
+        return `<div class="link-line">${link}<button type="button" class="link-reload${it.reloading ? ' spin' : ''}" data-reload-extension="${esc(it.reloadKey)}" title="${esc(title)}" aria-label="${esc(title)}"${it.reloadReason ? ' disabled' : ''}>${icon('refresh')}重载</button></div>`;
+      })
       .join(''),
   );
 }
@@ -1418,8 +1440,6 @@ async function openSettings({ expandAdvanced = false } = {}) {
           ${qqField('group_id', cfg.qq.group_id, 'QQ 群号', '填写群号')}
           ${qqField('owner_qq', cfg.qq.owner_qq, '你的 QQ 号', '填写主账号 QQ 号')}
           <label class="cfg-field"><span>群内称呼</span><input class="field" name="owner_name" value="${esc(cfg.qq.owner_name)}" required /></label>
-          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 LLBot / OneBot 保持一致" /></label>
-          <label class="cfg-field full"><span>LuckyLillia Auth Token（Docker / 协议端免费领取）</span><input class="field" name="llbot_auth_token" type="password" autocomplete="off" value="${esc(cfg.qq.llbot_auth_token || '')}" placeholder="从 auth.luckylillia.com 获取，可留空稍后在 WebUI 填写" /></label>
           <label class="cfg-check full">断网恢复后自动快速登录（Docker）
             <span class="switch"><input type="checkbox" name="llbot_auto_recover"${cfg.qq.llbot_auto_recover ? ' checked' : ''} /><span class="knob"></span></span>
           </label>
@@ -1786,8 +1806,6 @@ async function submitSettings(e) {
       group_id: number('group_id'),
       owner_qq: number('owner_qq'),
       owner_name: String(fd.get('owner_name') || '').trim(),
-      onebot_access_token: String(fd.get('token') || '').trim(),
-      llbot_auth_token: String(fd.get('llbot_auth_token') || '').trim(),
       llbot_auto_recover: fd.get('llbot_auto_recover') === 'on',
     },
     agents: {},
@@ -2019,7 +2037,7 @@ function bind() {
 
   // Delegated clicks
   document.addEventListener('click', (e) => {
-    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-edit-avatar],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],#avatarDropZone,#firstSeg button');
+    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-edit-avatar],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],[data-reload-extension],#avatarDropZone,#firstSeg button');
     if (!t) return;
     if (t.dataset.editAvatar) {
       openAvatarModal(t.dataset.editAvatar);
@@ -2103,6 +2121,10 @@ function bind() {
           .then(() => toast('正在拉起离线桥接，请稍候…', 'info'))
           .catch((err) => toast(`拉起失败：${err.message}`, 'err'));
       }
+      return;
+    }
+    if (t.dataset.reloadExtension) {
+      reloadBrowserExtension(t.dataset.reloadExtension);
       return;
     }
     if (t.dataset.setupAction) {

@@ -17,7 +17,7 @@ function renderStatus(st) {
   lines.push(tab.url ? `当前标签页：${tab.url}` : '未检测到打开的 Muse 标签页');
   lines.push(`登录状态：${tab.authState || 'UNKNOWN'}`);
   if (st.pendingApprovals > 0) lines.push(`待审批项：${st.pendingApprovals} 条`);
-  if (!st.connected && st.lastError) lines.push(`提示：${st.lastError}`);
+  if (st.lastError) lines.push(`提示：${st.lastError}`);
   $('tabInfo').textContent = lines.join('\n');
   $('tabInfo').style.whiteSpace = 'pre-line';
 

@@ -23,6 +23,17 @@ function isLoopbackAddress(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
+function isLocalReloadRequest(req) {
+  if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers['x-qunxi-action'] !== 'reload-extension') return false;
+  if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') return false;
+  if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return false;
+  try {
+    const host = new URL(`http://${req.headers.host || ''}`);
+    return ['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname) && !host.username && !host.password &&
+      host.pathname === '/' && !host.search && !host.hash && Number(host.port || 80) === req.socket.localPort && req.headers.origin === host.origin;
+  } catch { return false; }
+}
+
 class HttpError extends Error {
   constructor(statusCode, message) {
     super(message);
@@ -514,6 +525,33 @@ export function createHubServer({
       const result = await b.testConnection();
       broadcastState();
       sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/bridge/reload-extension') {
+      // Docker reverse WS needs an all-interface listener, but extension reload is a local UI action only.
+      if (!isLocalReloadRequest(req)) throw new HttpError(403, '仅允许本机同源控制台重载浏览器扩展');
+      const body = await readJsonBody(req);
+      if (!body || Object.keys(body).length !== 1 || !['muse', 'gemini'].includes(body.agent)) throw new HttpError(400, '仅支持内置 Muse / Gemini 扩展');
+      const key = body.agent;
+      const bridge = bridges[key];
+      const proc = bridgeManager?.getStatus()?.[key];
+      if (!bridge?.reloadExtension || !proc?.managed || proc.state !== 'running' || !Number.isInteger(proc.pid) || proc.pid <= 0) {
+        throw new HttpError(409, '请先启动中枢管理的内置桥接和对应浏览器扩展');
+      }
+      const blocker = orchestrator.extensionReloadBlocker();
+      if (blocker) throw new HttpError(409, blocker);
+      const pending = bridge.reloadExtension(proc.port);
+      broadcastState();
+      try {
+        const result = await pending;
+        await bridge.checkHealth().catch(() => {});
+        sendJson(res, 200, result);
+      } catch (err) {
+        throw new HttpError(409, err.message || '扩展未确认重载请求');
+      } finally {
+        broadcastState();
+      }
       return;
     }
 

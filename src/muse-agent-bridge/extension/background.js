@@ -18,6 +18,73 @@ let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
 let cachedApprovals = [];
+let reloadScheduled = false;
+let reloadAcked = false;
+let reloadBinding = null;
+let preferredReloadTab = null;
+let reloadReady = false;
+const RELOAD_BINDING_KEY = STORAGE_KEY + '_reload_binding';
+
+async function reloadBoundExtension(reqId) {
+  const respond = (code) => sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: false, code } });
+  if (reloadScheduled || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
+  reloadScheduled = true;
+  reloadReady = false;
+  const deadline = Date.now() + 5000;
+  try {
+    if (activeTabInfo.tabId == null || !activeTabInfo.url) return respond('RELOAD_UNAVAILABLE');
+    const tab = await chrome.tabs.get(activeTabInfo.tabId);
+    if (tab.url !== activeTabInfo.url || !isMuseUrl(tab.url || '') || tab.discarded || tab.frozen || tab.status !== 'complete') return respond('RELOAD_UNAVAILABLE');
+    const result = await chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' });
+    if (!result?.ok || result.protocol !== 1 || !result.instance || !result.ready || result.url !== tab.url) return respond('RELOAD_MANUAL_REFRESH');
+    if (result.busy || result.draft || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
+    await chrome.storage.local.set({ [RELOAD_BINDING_KEY]: { tabId: tab.id, url: tab.url, instance: result.instance, expires: Date.now() + 60000 } });
+    const current = await chrome.tabs.get(tab.id);
+    const confirm = await chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' });
+    if (current.url !== tab.url || current.discarded || current.frozen || !confirm?.ok || !confirm.ready || confirm.busy || confirm.draft || confirm.instance !== result.instance || confirm.url !== tab.url) return respond('RELOAD_BUSY');
+    if (Date.now() >= deadline) return respond('RELOAD_UNAVAILABLE');
+    if (!sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: true } })) return;
+    reloadAcked = true;
+    setTimeout(() => chrome.runtime.reload(), 250);
+  } catch { respond('RELOAD_UNAVAILABLE'); }
+  finally {
+    if (!reloadAcked) {
+      reloadScheduled = false;
+      await chrome.storage.local.remove(RELOAD_BINDING_KEY).catch(() => {});
+    }
+  }
+}
+async function recoverReloadBinding() {
+  if (!reloadBinding || reloadScheduled) return false;
+  const binding = reloadBinding;
+  try {
+    const tab = await chrome.tabs.get(binding.tabId);
+    if (tab.url !== binding.url || !isMuseUrl(tab.url || '') || tab.status !== 'complete' || tab.discarded || tab.frozen) return false;
+    let timer;
+    const result = await Promise.race([
+      chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
+    ]).finally(() => clearTimeout(timer));
+    if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url) return false;
+    const current = await chrome.tabs.get(binding.tabId);
+    if (reloadBinding !== binding || current.url !== binding.url || current.discarded || current.frozen || current.status !== 'complete') return false;
+    await chrome.storage.local.remove(RELOAD_BINDING_KEY);
+    if (reloadBinding !== binding) return false;
+    preferredReloadTab = binding;
+    reloadBinding = null;
+    reloadReady = true;
+    activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url, authState: 'READY' };
+    lastError = null;
+    return true;
+  } catch { lastError = '页面脚本未恢复，请手动刷新原标签页'; return false; }
+}
+
+function sendReloadReadyHello() {
+  sendWs({ type: 'HELLO', version: chrome.runtime.getManifest().version || '1.0.0', reloadReady: true,
+    tabUrl: activeTabInfo.url, authState: activeTabInfo.authState, approvals: cachedApprovals,
+      workerStartedAt,
+  });
+}
 const deliveredTaskIds = new Set();
 const activeTurnTickers = new Map();
 
@@ -170,6 +237,12 @@ async function loadConfig() {
 async function saveConfig(next) {
   const wsUrl = sanitizeWsUrl(next.wsUrl);
   if (!wsUrl) throw new Error('仅允许连接本机回环地址 (ws://127.0.0.1 / localhost)');
+  if (reloadScheduled || (reloadBinding && (activeTurnTickers.size || cachedApprovals.length))) throw new Error('请等待当前任务或重载完成');
+  // An explicit Save & Reconnect in the extension popup may recover a closed original tab.
+  if (reloadBinding) {
+    await chrome.storage.local.remove(RELOAD_BINDING_KEY);
+    reloadBinding = null; preferredReloadTab = null; reloadReady = false;
+  }
   config = {
     enabled: Boolean(next.enabled),
     wsUrl,
@@ -291,6 +364,23 @@ function waitTabComplete(tabId, timeoutMs = 20000) {
 }
 
 async function findMuseTab({ openIfMissing = false, targetUrl = null } = {}) {
+  if (reloadBinding) {
+    const tab = await chrome.tabs.get(reloadBinding.tabId).catch(() => null);
+    if (!tab || tab.url !== reloadBinding.url || !isMuseUrl(tab.url || '') || tab.discarded || tab.frozen) {
+      lastError = '原桥接标签页不可用；请手动刷新并重新连接';
+      return null;
+    }
+    activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url };
+    return tab;
+  }
+  if (preferredReloadTab && (!targetUrl || targetUrl === preferredReloadTab.url)) {
+    const tab = await chrome.tabs.get(preferredReloadTab.tabId).catch(() => null);
+    if (tab && tab.url === preferredReloadTab.url && isMuseUrl(tab.url || '') && !tab.discarded && !tab.frozen) {
+      activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url };
+      return tab;
+    }
+    preferredReloadTab = null;
+  }
   const tabs = (await chrome.tabs.query({ url: 'https://muse.ai/*' })).filter(
     (t) => typeof t.id === 'number' && isMuseUrl(t.url || ''),
   );
@@ -409,6 +499,7 @@ async function handleDaemonMessage(raw) {
 
   if (msg.type === 'PING') {
     await probeActiveTabStatus();
+    if (await recoverReloadBinding()) sendReloadReadyHello();
     sendWs({
       type: 'PONG',
       ts: Date.now(),
@@ -431,6 +522,11 @@ async function handleDaemonMessage(raw) {
   }
 
   if (msg.type === 'RUN_TURN') {
+    if (await recoverReloadBinding()) sendReloadReadyHello();
+    if (reloadScheduled || reloadBinding) {
+      emitTaskErrorOnce(msg.taskId, 'RELOAD_BUSY', '扩展尚未完成重载，请勿重复发送');
+      return;
+    }
     const { taskId, prompt, files, timeoutMs, chat, newThread } = msg;
     diagnose(taskId, 'worker_received');
     try {
@@ -485,6 +581,14 @@ async function handleDaemonMessage(raw) {
 
   if (msg.type === 'RPC_REQUEST') {
     const { reqId, action, payload } = msg;
+    if (action === 'RELOAD_EXTENSION') {
+      await reloadBoundExtension(reqId);
+      return;
+    }
+    if (reloadScheduled) {
+      sendWs({ type: 'RPC_RESPONSE', reqId, ok: false, code: 'RELOAD_BUSY', error: '扩展正在重载' });
+      return;
+    }
     try {
       const targetUrl = action === 'GET_MESSAGES' ? resolveTargetThreadUrl(payload?.target) : null;
       const openIfMissing = action === 'DUMP_DOM';
@@ -565,8 +669,10 @@ function connectSocket() {
     lastDaemonSeenAt = Date.now();
     startKeepalive();
     await probeActiveTabStatus();
+    if (reloadBinding && !(await recoverReloadBinding())) lastError = '页面尚未恢复，请手动刷新原标签页';
     sendWs({
       type: 'HELLO',
+      reloadReady,
       version: chrome.runtime.getManifest().version || '1.0.0',
       workerStartedAt,
       tabUrl: activeTabInfo.url,
@@ -715,6 +821,10 @@ function boot() {
   if (bootPromise) return bootPromise;
   bootPromise = (async () => {
     await loadConfig();
+      const savedReload = (await chrome.storage.local.get(RELOAD_BINDING_KEY))[RELOAD_BINDING_KEY];
+      if (savedReload?.tabId != null && savedReload.url && savedReload.instance) {
+        reloadBinding = savedReload;
+      }
     if (config.enabled) {
       await ensureAlarm(true);
       connectSocket();

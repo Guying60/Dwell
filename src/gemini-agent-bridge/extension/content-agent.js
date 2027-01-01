@@ -8,6 +8,7 @@
 (() => {
   if (globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__ = true;
+  const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
 
   const BLOCKED_RE = /(?:captcha|recaptcha|unusual traffic|verify you are human|人机验证|异常流量)/i;
   const APPROVE_ALWAYS_RE = /(?:always\s*allow|allow\s*always|remember|trust\s*always|始终允许|总是允许|永久允许|以后都允许)/i;
@@ -1252,6 +1253,21 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
+
+    if (msg.type === 'CHECK_RELOAD') {
+      try {
+        const input = findComposerInput();
+        const root = findComposerContainer(input);
+        const ready = Boolean(input && root && detectAuthState() === 'READY');
+        const files = root && (Array.from(root.querySelectorAll('input[type="file"]')).some(el => el.files?.length) ||
+          Boolean(root.querySelector('img[src], video[src], [data-attachment], [data-testid*="attachment" i], [data-testid*="file-preview" i]')) ||
+          Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
+        const busy = Boolean(activeTaskId || isAgentGenerating() || scanApprovals().length);
+        const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft });
+      } catch { sendResponse({ ok: false }); }
+      return false;
+    }
 
     if (msg.type === 'TURN_TICK') {
       notifyPageKeepalive('__qq_hub_flush_raf__');

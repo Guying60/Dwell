@@ -280,6 +280,12 @@ export function createMuseAgentDaemon({
   let cachedApprovals = [];
   let activeTurn = null; // { taskId, resolve, reject, timer }
   let turnQueue = Promise.resolve();
+  let queuedTurns = 0;
+  let reloadUntil = 0;
+  let reloadPending = false;
+  let reloadCompleted = false;
+  let reloadAccepted = false;
+  let reloadConnection = null;
   const pendingRpc = new Map();
 
   function isExtensionHealthy() {
@@ -302,6 +308,9 @@ export function createMuseAgentDaemon({
   }
 
   function callExtensionRpc(action, payload = {}, timeoutMs = 15_000) {
+    if (action !== 'RELOAD_EXTENSION' && Date.now() < reloadUntil) {
+      return Promise.reject(Object.assign(new Error('扩展正在重新加载'), { statusCode: 409, code: 'RELOAD_BUSY' }));
+    }
     const reqId = `rpc_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     return new Promise((resolve, reject) => {
       try {
@@ -388,6 +397,12 @@ export function createMuseAgentDaemon({
     }
 
     if (msg.type === 'HELLO') {
+      if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true) {
+        reloadPending = false;
+        reloadCompleted = true;
+        reloadUntil = 0;
+        reloadConnection = null;
+      }
       extMeta.version = msg.version || '1.0.0';
       if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
@@ -474,9 +489,11 @@ export function createMuseAgentDaemon({
   }
 
   function runTurnSerial(opts) {
+    if (Date.now() < reloadUntil) return Promise.reject(Object.assign(new Error('扩展正在重新加载'), { statusCode: 409, code: 'RELOAD_BUSY' }));
+    queuedTurns += 1;
     const task = turnQueue.then(() => executeTurn(opts));
     turnQueue = task.catch(() => {});
-    return task;
+    return task.finally(() => { queuedTurns -= 1; });
   }
 
   function executeTurn({ prompt, files, timeoutMs, chat, newThread }) {
@@ -596,6 +613,8 @@ export function createMuseAgentDaemon({
           authState: extMeta.authState,
           pendingApprovals: cachedApprovals.length,
           activeTaskId: activeTurn?.taskId || null,
+          reloadPending: reloadPending && Date.now() < reloadUntil,
+          reloadCompleted,
           models: modelIds,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         });
@@ -603,6 +622,43 @@ export function createMuseAgentDaemon({
       }
 
       if (!requireAuth(req, res)) return;
+
+      if (method === 'POST' && pathname === '/v1/bridge/reload-extension') {
+        if (!token) { sendJson(res, 503, { error: { code: 'AUTH_REQUIRED', message: '必须配置桥接身份验证' } }); return; }
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+          sendJson(res, 400, { error: { code: 'INVALID_REQUEST', message: '需要空 JSON 对象' } }); return;
+        }
+        const raw = (await readBufferBody(req, 1024)).toString('utf8').trim();
+        if (!/^\{\s*\}$/.test(raw) || url.search) {
+          sendJson(res, 400, { error: { code: 'INVALID_REQUEST', message: '仅接受空 JSON 对象' } }); return;
+        }
+        if (activeTurn || queuedTurns || cachedApprovals.length || pendingRpc.size || Date.now() < reloadUntil) {
+          sendJson(res, 409, { error: { code: 'RELOAD_BUSY', message: '有任务或审批正在处理，暂不重载' } }); return;
+        }
+        if (!isExtensionHealthy()) { sendJson(res, 503, { error: { code: 'EXTENSION_DISCONNECTED', message: '扩展未连接，请手动加载' } }); return; }
+        reloadUntil = Date.now() + 20_000;
+        reloadPending = true;
+        reloadCompleted = false;
+        reloadAccepted = false;
+        reloadConnection = extConn;
+        try {
+          const data = await callExtensionRpc('RELOAD_EXTENSION', {}, 8000);
+          if (data?.accepted !== true) {
+            reloadUntil = 0;
+            reloadPending = false;
+            reloadConnection = null;
+            sendJson(res, data?.code === 'RELOAD_BUSY' ? 409 : 503, { error: { code: data?.code || 'RELOAD_UNAVAILABLE', message: '页面不满足安全重载条件' } });
+            return;
+          }
+          reloadAccepted = true;
+          sendJson(res, 200, { ok: true, accepted: true });
+        } catch (err) {
+          // The command may have been accepted but the old socket may disappear before its ACK.
+          // Leave readiness unknown instead of allowing an unsafe competing reload.
+          throw err;
+        }
+        return;
+      }
 
       if (method === 'GET' && pathname === '/v1/models') {
         sendJson(res, 200, {
