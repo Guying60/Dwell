@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BridgeManager } from './src/bridge-manager.mjs';
+import { ConfigStore } from './src/config-store.mjs';
 import { logger } from './src/logger.mjs';
 import { MediaStore } from './src/media-store.mjs';
 import { OneBotManager } from './src/onebot.mjs';
@@ -15,14 +16,6 @@ const CONFIG_PATH = path.resolve(process.env.HUB_CONFIG || path.join(__dirname, 
 const EXAMPLE_PATH = path.join(__dirname, 'config.example.json');
 logger.enableFile(path.join(__dirname, 'logs'));
 
-function loadConfig() {
-  if (!fs.existsSync(CONFIG_PATH)) {
-    fs.copyFileSync(EXAMPLE_PATH, CONFIG_PATH);
-    console.log(`[初始化] 已从 config.example.json 生成 ${CONFIG_PATH}`);
-  }
-  return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-}
-
 function openBrowser(url) {
   const [cmd, args] =
     process.platform === 'win32'
@@ -30,10 +23,13 @@ function openBrowser(url) {
       : process.platform === 'darwin'
         ? ['open', [url]]
         : ['xdg-open', [url]];
-  spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  child.on('error', () => {});
+  child.unref();
 }
 
-const config = loadConfig();
+const configStore = ConfigStore.load(CONFIG_PATH, EXAMPLE_PATH);
+const { config } = configStore;
 const mediaStore = new MediaStore(path.join(__dirname, 'data', 'media'));
 const onebot = new OneBotManager(config);
 const bridges = Object.fromEntries(
@@ -49,8 +45,7 @@ const orchestrator = new GroupOrchestrator({
 const bridgeManager = new BridgeManager({ rootDir: __dirname, config, bridges });
 const server = createHubServer({
   rootDir: __dirname,
-  config,
-  configPath: CONFIG_PATH,
+  configStore,
   onebot,
   bridges,
   orchestrator,
@@ -60,20 +55,26 @@ const server = createHubServer({
   onEnableDockerBind: rebindAllInterfaces,
 });
 
-const host = config.server?.host || '127.0.0.1';
-const port = Number(config.server?.port || 18765);
+const host = config.server.host;
+const port = config.server.port;
 const uiUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
 const shouldOpen = process.argv.includes('--open');
 let trayProc = null;
+let rebinding = false;
+let shuttingDown = false;
 
 function rebindAllInterfaces() {
-  if (config.server.host === '0.0.0.0') return;
-  config.server.host = '0.0.0.0';
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf8');
+  if (config.server.host === '0.0.0.0' || rebinding) return;
+  rebinding = true;
+  configStore.setServerHost('0.0.0.0');
   logger.info('hub', `为接入 Docker NapCat，切换监听地址到 0.0.0.0:${port}`);
   setTimeout(() => {
-    server.closeAllConnections?.();
-    server.close(() => server.listen(port, '0.0.0.0'));
+    server.closeAllConnections();
+    server.close(() => {
+      server.listen(port, '0.0.0.0', () => {
+        rebinding = false;
+      });
+    });
   }, 150);
 }
 
@@ -83,14 +84,29 @@ function startTray() {
   if (!fs.existsSync(script)) return;
   trayProc = spawn(
     'powershell.exe',
-    ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', script, '-ParentPid', String(process.pid), '-Url', uiUrl, '-LogDir', path.join(__dirname, 'logs')],
+    [
+      '-NoProfile',
+      '-WindowStyle',
+      'Hidden',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      script,
+      '-ParentPid',
+      String(process.pid),
+      '-Url',
+      uiUrl,
+      '-LogDir',
+      path.join(__dirname, 'logs'),
+    ],
     { detached: false, stdio: 'ignore', windowsHide: true },
   );
-  trayProc.unref?.();
+  trayProc.on('error', () => {});
+  trayProc.unref();
 }
 
 server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
+  if (err.code === 'EADDRINUSE' && !rebinding) {
     logger.warn('hub', `端口 ${port} 已被占用，直接打开已有控制台`, uiUrl);
     if (shouldOpen) openBrowser(uiUrl);
     process.exit(0);
@@ -99,14 +115,15 @@ server.on('error', (err) => {
   process.exit(1);
 });
 
-server.listen(port, host, async () => {
+server.listen(port, host, () => {
   logger.info('hub', `QQ 三人 Agent 小群中枢已启动 (${uiUrl})`, `日志目录: ${path.join(__dirname, 'logs')}`);
   console.log('======================================================');
   console.log('  QQ 三人 Agent 小群中枢已启动 (零第三方依赖)');
   console.log(`  本地控制台:     ${uiUrl}`);
   console.log(`  日志文件:       ${logger.getCurrentLogFile()}`);
-  console.log(`  NapCat Muse WS:   ws://${host}:${port}/onebot/muse`);
-  console.log(`  NapCat Gemini WS: ws://${host}:${port}/onebot/gemini`);
+  for (const [key, agentCfg] of Object.entries(config.agents)) {
+    console.log(`  NapCat ${agentCfg.display_name} WS: ws://${host}:${port}/onebot/${key}`);
+  }
   console.log('======================================================');
 
   if (shouldOpen) openBrowser(uiUrl);
@@ -119,17 +136,26 @@ server.listen(port, host, async () => {
   }
 });
 
-function shutdown() {
+function shutdown(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info('hub', '收到退出信号，正在关闭中枢与本地桥接');
   try { trayProc?.kill(); } catch {}
+  server.dispose();
   bridgeManager.stopAll();
   orchestrator.stop();
   onebot.stop();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1500).unref();
+  server.closeAllConnections();
+  server.close(() => process.exit(exitCode));
+  setTimeout(() => process.exit(exitCode), 1500).unref();
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-process.on('uncaughtException', (err) => logger.error('hub', `未捕获异常: ${err.message}`, err));
-process.on('unhandledRejection', (err) => logger.error('hub', `未处理 Promise 拒绝: ${err?.message || err}`, err));
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
+process.on('uncaughtException', (err) => {
+  logger.error('hub', `未捕获异常，准备退出: ${err.message}`, err);
+  shutdown(1);
+});
+process.on('unhandledRejection', (err) => {
+  logger.error('hub', `未处理 Promise 拒绝: ${err?.message || err}`, err);
+});

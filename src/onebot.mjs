@@ -2,6 +2,16 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { logger } from './logger.mjs';
 
+const DEFAULT_HEARTBEAT_MS = 30000;
+
+function unescapeCq(str) {
+  return str
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&#44;/g, ',')
+    .replace(/&amp;/g, '&');
+}
+
 /**
  * Parses OneBot v11 message payload (supports both segment array & CQ string).
  * Returns { text, atTargets, hasMedia, images }.
@@ -24,7 +34,9 @@ export function parseOneBotMessage(event) {
         if (qq) atTargets.push(qq);
       } else if (seg.type === 'image') {
         hasMedia = true;
-        const imgUrl = seg.data?.url || (typeof seg.data?.file === 'string' && /^https?:\/\//i.test(seg.data.file) ? seg.data.file : '');
+        const imgUrl =
+          seg.data?.url ||
+          (typeof seg.data?.file === 'string' && /^https?:\/\//i.test(seg.data.file) ? seg.data.file : '');
         if (imgUrl) images.push(imgUrl);
         parts.push('[图片]');
       } else if (seg.type === 'face') {
@@ -46,46 +58,48 @@ export function parseOneBotMessage(event) {
     for (const match of raw.matchAll(/\[CQ:at,[^\]]*qq=([^,\]]+)[^\]]*\]/g)) {
       atTargets.push(match[1].trim());
     }
-    for (const match of raw.matchAll(/\[CQ:image,[^\]]*url=([^,\]]+)[^\]]*\]/g)) {
-      images.push(match[1].replace(/&amp;/g, '&').trim());
+    for (const match of raw.matchAll(/\[CQ:image,([^\]]+)\]/g)) {
+      const attrs = match[1];
+      const urlMatch = /(?:^|,)url=([^,\]]+)/.exec(attrs);
+      const fileMatch = /(?:^|,)file=(https?:\/\/[^,\]]+)/i.exec(attrs);
+      const rawUrl = urlMatch?.[1] || fileMatch?.[1];
+      if (rawUrl) images.push(unescapeCq(rawUrl).trim());
     }
-    text = raw
-      .replace(/\[CQ:at,[^\]]*\]/g, '')
-      .replace(/\[CQ:reply,[^\]]*\]/g, '')
-      .replace(/\[CQ:image,[^\]]*\]/g, () => {
-        hasMedia = true;
-        return '[图片]';
-      })
-      .replace(/\[CQ:face,[^\]]*\]/g, '[表情]')
-      .replace(/\[CQ:record,[^\]]*\]/g, () => {
-        hasMedia = true;
-        return '[语音]';
-      })
-      .replace(/\[CQ:video,[^\]]*\]/g, () => {
-        hasMedia = true;
-        return '[视频]';
-      })
-      .replace(/\[CQ:[^\]]+\]/g, '')
-      .replace(/&#91;/g, '[')
-      .replace(/&#93;/g, ']')
-      .replace(/&#44;/g, ',')
-      .replace(/&amp;/g, '&')
-      .trim();
+    text = unescapeCq(
+      raw
+        .replace(/\[CQ:at,[^\]]*\]/g, '')
+        .replace(/\[CQ:reply,[^\]]*\]/g, '')
+        .replace(/\[CQ:image,[^\]]*\]/g, () => {
+          hasMedia = true;
+          return '[图片]';
+        })
+        .replace(/\[CQ:face,[^\]]*\]/g, '[表情]')
+        .replace(/\[CQ:record,[^\]]*\]/g, () => {
+          hasMedia = true;
+          return '[语音]';
+        })
+        .replace(/\[CQ:video,[^\]]*\]/g, () => {
+          hasMedia = true;
+          return '[视频]';
+        })
+        .replace(/\[CQ:[^\]]+\]/g, ''),
+    ).trim();
   }
 
   return { text, atTargets, hasMedia, images };
 }
 
 /**
- * Manages OneBot v11 WebSocket links for named bot accounts (muse, gemini).
+ * Manages OneBot v11 WebSocket links for configured bot accounts.
  * Supports both Reverse WS (NapCat connects to us) and Forward WS (we connect to NapCat).
  */
 export class OneBotManager extends EventEmitter {
-  constructor(config) {
+  constructor(config, { heartbeatIntervalMs = DEFAULT_HEARTBEAT_MS } = {}) {
     super();
     this.config = config;
-    this.sockets = new Map(); // botKey -> { send(str), close(), mode, selfId, connectedAt }
-    this.pendingCalls = new Map(); // echo -> { resolve, reject, timer }
+    this.heartbeatIntervalMs = heartbeatIntervalMs;
+    this.sockets = new Map(); // botKey -> { _conn, send, close, mode, selfId, connectedAt, heartbeat }
+    this.pendingCalls = new Map(); // echo -> { botKey, resolve, reject, timer }
     this.forwardTimers = new Map();
     this.stopped = false;
   }
@@ -95,9 +109,7 @@ export class OneBotManager extends EventEmitter {
     const urls = this.config.qq.forward_ws_urls || {};
     for (const botKey of Object.keys(this.config.agents)) {
       const url = urls[botKey];
-      if (url) {
-        this._connectForward(botKey, url);
-      }
+      if (url) this._connectForward(botKey, url);
     }
   }
 
@@ -109,13 +121,29 @@ export class OneBotManager extends EventEmitter {
       url += (url.includes('?') ? '&' : '?') + `access_token=${encodeURIComponent(token)}`;
     }
 
-    const ws = new WebSocket(url);
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch (err) {
+      logger.error('onebot', `NapCat (${botKey}) 正向 WS 地址无效`, err.message);
+      return;
+    }
+
     ws.addEventListener('open', () => {
+      if (this.stopped) {
+        ws.close();
+        return;
+      }
       this._registerSocket(botKey, {
+        _conn: ws,
         mode: 'forward_ws',
         selfId: this.config.agents[botKey]?.qq || null,
         connectedAt: Date.now(),
-        send: (str) => ws.send(str),
+        send: (str) => {
+          if (ws.readyState !== WebSocket.OPEN) return false;
+          ws.send(str);
+          return true;
+        },
         close: () => ws.close(),
       });
     });
@@ -125,54 +153,71 @@ export class OneBotManager extends EventEmitter {
     });
 
     ws.addEventListener('close', () => {
-      this._unregisterSocket(botKey);
+      if (this.sockets.get(botKey)?._conn === ws) {
+        this._unregisterSocket(botKey);
+      }
       if (!this.stopped) {
-        const t = setTimeout(() => this._connectForward(botKey, baseUrl), 5000);
-        this.forwardTimers.set(botKey, t);
+        const timer = setTimeout(() => {
+          this.forwardTimers.delete(botKey);
+          this._connectForward(botKey, baseUrl);
+        }, 5000);
+        timer.unref();
+        this.forwardTimers.set(botKey, timer);
       }
     });
 
     ws.addEventListener('error', () => {
-      // Close handler will trigger reconnect
+      // Followed by close event which triggers reconnect
     });
   }
 
   attachReverseSocket(botKey, conn, selfIdHeader) {
     const existing = this.sockets.get(botKey);
     if (existing) {
-      try {
-        existing.close();
-      } catch {
-        // Ignore
-      }
+      clearInterval(existing.heartbeat);
+      try { existing.close(); } catch {}
     }
+
+    let alive = true;
+    const heartbeat =
+      this.heartbeatIntervalMs > 0
+        ? setInterval(() => {
+            if (!alive) {
+              logger.warn('onebot', `NapCat (${botKey}) 心跳超时，主动断开僵死连接`);
+              conn.close(1001, 'Heartbeat timeout');
+              return;
+            }
+            alive = false;
+            conn.ping();
+          }, this.heartbeatIntervalMs)
+        : null;
+    heartbeat?.unref();
 
     const selfId = selfIdHeader ? Number(selfIdHeader) : this.config.agents[botKey]?.qq || null;
     this._registerSocket(botKey, {
+      _conn: conn,
       mode: 'reverse_ws',
       selfId,
       connectedAt: Date.now(),
+      heartbeat,
       send: (str) => conn.send(str),
       close: () => conn.close(),
     });
 
+    conn.on('pong', () => { alive = true; });
     conn.on('message', (raw) => {
-      if (typeof raw === 'string') {
-        this._handleRawMessage(botKey, raw);
-      }
+      alive = true;
+      if (typeof raw === 'string') this._handleRawMessage(botKey, raw);
     });
-
+    conn.on('error', (err) => {
+      logger.warn('onebot', `NapCat (${botKey}) 连接异常`, err.message);
+    });
     conn.on('close', () => {
-      // Only unregister if this is still the active connection
-      const cur = this.sockets.get(botKey);
-      if (cur && cur._conn === conn) {
+      clearInterval(heartbeat);
+      if (this.sockets.get(botKey)?._conn === conn) {
         this._unregisterSocket(botKey);
       }
     });
-
-    // Save ref for identity check
-    const entry = this.sockets.get(botKey);
-    if (entry) entry._conn = conn;
   }
 
   _registerSocket(botKey, entry) {
@@ -182,10 +227,18 @@ export class OneBotManager extends EventEmitter {
   }
 
   _unregisterSocket(botKey) {
-    if (this.sockets.delete(botKey)) {
-      logger.warn('onebot', `NapCat (${botKey}) 连接已断开`);
-      this.emit('status_change', this.getStatus());
+    const entry = this.sockets.get(botKey);
+    if (!entry) return;
+    clearInterval(entry.heartbeat);
+    this.sockets.delete(botKey);
+    for (const [echo, pending] of this.pendingCalls) {
+      if (pending.botKey !== botKey) continue;
+      clearTimeout(pending.timer);
+      this.pendingCalls.delete(echo);
+      pending.reject(new Error(`NapCat (${botKey}) 连接已断开`));
     }
+    logger.warn('onebot', `NapCat (${botKey}) 连接已断开`);
+    this.emit('status_change', this.getStatus());
   }
 
   _handleRawMessage(botKey, raw) {
@@ -196,15 +249,11 @@ export class OneBotManager extends EventEmitter {
       return;
     }
 
-    // Track self_id if reported by NapCat
     if (data.self_id) {
       const entry = this.sockets.get(botKey);
-      if (entry && !entry.selfId) {
-        entry.selfId = Number(data.self_id);
-      }
+      if (entry && !entry.selfId) entry.selfId = Number(data.self_id);
     }
 
-    // API call response
     if (data.echo && this.pendingCalls.has(data.echo)) {
       const pending = this.pendingCalls.get(data.echo);
       clearTimeout(pending.timer);
@@ -219,7 +268,6 @@ export class OneBotManager extends EventEmitter {
       return;
     }
 
-    // Group message event
     if (data.post_type === 'message' && data.message_type === 'group') {
       const parsed = parseOneBotMessage(data);
       this.emit('group_message', {
@@ -266,8 +314,19 @@ export class OneBotManager extends EventEmitter {
         this.pendingCalls.delete(echo);
         reject(new Error(`OneBot API timeout: ${action} (${botKey})`));
       }, timeoutMs);
-      this.pendingCalls.set(echo, { resolve, reject, timer });
-      entry.send(JSON.stringify({ action, params, echo }));
+      this.pendingCalls.set(echo, { botKey, resolve, reject, timer });
+      try {
+        const sent = entry.send(JSON.stringify({ action, params, echo }));
+        if (sent === false) {
+          clearTimeout(timer);
+          this.pendingCalls.delete(echo);
+          reject(new Error(`NapCat (${botKey}) 发送失败：连接未就绪`));
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingCalls.delete(echo);
+        reject(err);
+      }
     });
   }
 
@@ -281,9 +340,10 @@ export class OneBotManager extends EventEmitter {
       segments.push({ type: 'text', data: { text } });
     }
     for (const img of images || []) {
-      if (img?.filePath && fs.existsSync(img.filePath)) {
-        const b64 = fs.readFileSync(img.filePath).toString('base64');
-        segments.push({ type: 'image', data: { file: `base64://${b64}` } });
+      if (Buffer.isBuffer(img?.buf)) {
+        segments.push({ type: 'image', data: { file: `base64://${img.buf.toString('base64')}` } });
+      } else if (img?.filePath && fs.existsSync(img.filePath)) {
+        segments.push({ type: 'image', data: { file: `base64://${fs.readFileSync(img.filePath).toString('base64')}` } });
       } else if (img?.remoteUrl) {
         segments.push({ type: 'image', data: { file: img.remoteUrl } });
       }
@@ -297,7 +357,7 @@ export class OneBotManager extends EventEmitter {
 
   stop() {
     this.stopped = true;
-    for (const t of this.forwardTimers.values()) clearTimeout(t);
+    for (const timer of this.forwardTimers.values()) clearTimeout(timer);
     this.forwardTimers.clear();
     for (const pending of this.pendingCalls.values()) {
       clearTimeout(pending.timer);
@@ -305,11 +365,8 @@ export class OneBotManager extends EventEmitter {
     }
     this.pendingCalls.clear();
     for (const entry of this.sockets.values()) {
-      try {
-        entry.close();
-      } catch {
-        // Ignore
-      }
+      clearInterval(entry.heartbeat);
+      try { entry.close(); } catch {}
     }
     this.sockets.clear();
   }

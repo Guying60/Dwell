@@ -1,10 +1,27 @@
 import fs from 'node:fs';
 import { logger } from './logger.mjs';
 
+function isLoopbackOrigin(origin) {
+  try {
+    const host = new URL(origin).hostname;
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function isSameOrigin(targetUrl, origin) {
+  if (!origin) return false;
+  try {
+    return new URL(targetUrl).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Standard OpenAI-compatible HTTP client for local bridges with dual-protocol image support:
- * - Meta Muse (duclm1x1/Muse-Chat-MCP) / standard OpenAI bridges: multimodal `image_url`
- * - Gemini Web (JefferyWanJian/gemini-web-bridge): `/v1/uploads` + `file_ids` + `attachments` extraction
+ * OpenAI-compatible HTTP client supporting both standard multimodal `image_url`
+ * and `/v1/uploads` + `file_ids` bridges.
  */
 export class OpenAIBridgeClient {
   constructor(agentKey, agentConfig, { mediaStore = null } = {}) {
@@ -12,43 +29,54 @@ export class OpenAIBridgeClient {
     this.config = agentConfig;
     this.mediaStore = mediaStore;
     this._queue = Promise.resolve();
-    this._busy = false;
+    this._pendingCount = 0;
     this._lastHealth = { ok: false, checkedAt: 0, detail: '尚未检测' };
   }
 
   get isBusy() {
-    return this._busy;
+    return this._pendingCount > 0;
   }
 
   get lastHealth() {
     return this._lastHealth;
   }
 
-  /**
-   * Serializes calls per agent so browser-backed bridges never get concurrent tab collisions.
-   */
-  sendTurn(promptText, images = []) {
-    const task = this._queue.then(() => this._doChatCompletion(promptText, images));
-    this._queue = task.catch(() => {});
-    return task;
+  _baseUrl() {
+    return String(this.config.openai_base_url || '').trim().replace(/\/+$/, '');
   }
 
-  async sendPrompt(promptText) {
-    const res = await this.sendTurn(promptText, []);
-    return res.text;
+  _uploadMode() {
+    if (this.config.upload_mode) return this.config.upload_mode;
+    return this.agentKey === 'gemini' ? 'v1_uploads' : 'image_url';
+  }
+
+  _healthProbe() {
+    if (this.config.health_probe) return this.config.health_probe;
+    if (this._uploadMode() === 'v1_uploads') return 'gemini_bridge';
+    return this.agentKey === 'muse' ? 'muse' : 'models';
+  }
+
+  /**
+   * Serializes calls per agent so browser-backed bridges never suffer concurrent tab collisions.
+   */
+  sendTurn(promptText, images = []) {
+    this._pendingCount += 1;
+    const task = this._queue.then(() => this._doChatCompletion(promptText, images));
+    this._queue = task.catch(() => {});
+    return task.finally(() => {
+      this._pendingCount = Math.max(0, this._pendingCount - 1);
+    });
   }
 
   _authHeaders() {
-    const headers = {};
-    if (this.config.api_key) headers['Authorization'] = `Bearer ${this.config.api_key}`;
-    return headers;
+    return this.config.api_key ? { Authorization: `Bearer ${this.config.api_key}` } : {};
   }
 
   _resolveImages(images) {
     if (!Array.isArray(images) || images.length === 0) return [];
     const out = [];
     for (const item of images.slice(0, 4)) {
-      if (item?.buf && item?.dataUrl) {
+      if (item?.buf && item?.mime) {
         out.push(item);
       } else if (item?.id && this.mediaStore) {
         const resolved = this.mediaStore.resolveFile(item.id);
@@ -72,7 +100,7 @@ export class OpenAIBridgeClient {
         body: img.buf,
         signal,
       });
-      if (res.status === 404 || res.status === 405) return null; // Bridge does not use /v1/uploads; fallback to image_url
+      if (res.status === 404 || res.status === 405) return null;
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
         throw new Error(`图片上传失败 HTTP ${res.status}: ${txt.slice(0, 160)}`);
@@ -81,16 +109,19 @@ export class OpenAIBridgeClient {
       const id = meta.upload_id || meta.id;
       if (id) ids.push(id);
     }
-    return ids;
+    return ids.length > 0 ? ids : null;
   }
 
   async _extractReplyImages(data, replyText, baseUrl) {
     if (!this.mediaStore) return [];
     const out = [];
     const authHeaders = this._authHeaders();
-    const origin = (() => { try { return new URL(baseUrl).origin; } catch { return ''; } })();
+    let origin = '';
+    try {
+      origin = new URL(baseUrl).origin;
+    } catch {}
+    const allowLocalPath = isLoopbackOrigin(origin);
 
-    // 1. gemini-web-bridge structured attachments
     const attachments = [
       ...(Array.isArray(data?.choices?.[0]?.message?.attachments) ? data.choices[0].message.attachments : []),
       ...(Array.isArray(data?.attachments) ? data.attachments : []),
@@ -100,32 +131,39 @@ export class OpenAIBridgeClient {
       const isImg = att?.kind === 'image' || String(att?.mimeType || '').startsWith('image/');
       if (!isImg) continue;
       try {
-        if (att.path && fs.existsSync(att.path)) {
+        if (allowLocalPath && att.path && fs.existsSync(att.path)) {
           out.push(this.mediaStore.saveLocalFile(att.path, att.filename));
           continue;
         }
         const dl = att.downloadUrl || att.localUrl || (att.downloadPath && origin ? `${origin}${att.downloadPath}` : '');
-        if (dl) out.push(await this.mediaStore.saveFromUrl(dl, { headers: authHeaders }));
+        if (dl) {
+          const headers = isSameOrigin(dl, origin) ? authHeaders : {};
+          out.push(await this.mediaStore.saveFromUrl(dl, { headers }));
+        }
       } catch (err) {
         logger.warn('bridge', `[${this.agentKey}] 回传图片提取失败: ${err.message}`);
       }
     }
 
-    // 2. Markdown image links in reply text (e.g. Muse-Chat-MCP or other bridges)
-    for (const m of String(replyText || '').matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/g)) {
+    for (const match of String(replyText || '').matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/g)) {
       if (out.length >= 4) break;
+      const imgUrl = match[1];
       try {
-        out.push(await this.mediaStore.saveFromUrl(m[1], { headers: authHeaders }));
-      } catch {}
+        const headers = isSameOrigin(imgUrl, origin) ? authHeaders : {};
+        out.push(await this.mediaStore.saveFromUrl(imgUrl, { headers }));
+      } catch (err) {
+        logger.debug('bridge', `[${this.agentKey}] Markdown 图片拉取失败: ${err.message}`);
+      }
     }
 
     return out;
   }
 
   async _doChatCompletion(promptText, images = []) {
-    this._busy = true;
     const t0 = Date.now();
-    const baseUrl = String(this.config.openai_base_url || '').replace(/\/+$/, '');
+    const baseUrl = this._baseUrl();
+    if (!baseUrl) throw new Error(`[${this.agentKey}] 未配置 openai_base_url`);
+
     const url = `${baseUrl}/chat/completions`;
     const timeoutMs = Number(this.config.timeout_ms || 240000);
     const controller = new AbortController();
@@ -143,8 +181,7 @@ export class OpenAIBridgeClient {
       let fileIds = null;
 
       if (resolvedImages.length > 0) {
-        const preferV1Uploads = this.config.upload_mode === 'v1_uploads' || (!this.config.upload_mode && this.agentKey === 'gemini');
-        if (preferV1Uploads) {
+        if (this._uploadMode() === 'v1_uploads') {
           fileIds = await this._uploadViaV1Uploads(baseUrl, resolvedImages, controller.signal);
         }
         if (!fileIds) {
@@ -160,7 +197,7 @@ export class OpenAIBridgeClient {
         messages: [{ role: 'user', content: userContent }],
         stream: false,
       };
-      if (fileIds?.length) body.file_ids = fileIds;
+      if (fileIds) body.file_ids = fileIds;
 
       if (this.config.extra_body && typeof this.config.extra_body === 'object') {
         for (const [k, v] of Object.entries(this.config.extra_body)) {
@@ -177,10 +214,8 @@ export class OpenAIBridgeClient {
           const hasNonAscii = /[^\x00-\xff]/.test(strVal);
           if (hasNonAscii && k.toLowerCase() === 'x-muse-chat') {
             body.chat = strVal;
-          } else if (!hasNonAscii) {
-            headers[k] = strVal;
           } else {
-            headers[k] = encodeURIComponent(strVal);
+            headers[k] = hasNonAscii ? encodeURIComponent(strVal) : strVal;
           }
         }
       }
@@ -200,7 +235,15 @@ export class OpenAIBridgeClient {
       const data = await res.json();
       const content = extractReplyText(data);
       const replyImages = await this._extractReplyImages(data, content, baseUrl);
-      this._lastHealth = { ok: true, checkedAt: Date.now(), detail: '正常响应' };
+      const probe = this._healthProbe();
+      this._lastHealth = {
+        ...this._lastHealth,
+        ok: true,
+        checkedAt: Date.now(),
+        detail: '正常响应',
+        ...(probe === 'muse' ? { museLoggedIn: true } : {}),
+        ...(probe === 'gemini_bridge' ? { extensionConnected: true } : {}),
+      };
       logger.info(
         'bridge',
         `[${this.agentKey}] 回复完成 (${Date.now() - t0}ms, ${content.length} 字${replyImages.length ? `, ${replyImages.length} 图` : ''})`,
@@ -208,12 +251,11 @@ export class OpenAIBridgeClient {
       return { text: content, images: replyImages };
     } catch (err) {
       const msg = err?.name === 'AbortError' ? `请求超时 (${Math.round(timeoutMs / 1000)}s)` : err?.message || String(err);
-      this._lastHealth = { ok: false, checkedAt: Date.now(), detail: msg };
+      this._lastHealth = { ...this._lastHealth, ok: false, checkedAt: Date.now(), detail: msg };
       logger.error('bridge', `[${this.agentKey}] 调用失败 (${Date.now() - t0}ms)`, msg);
       throw new Error(`[${this.agentKey}] ${msg}`);
     } finally {
       clearTimeout(timer);
-      this._busy = false;
     }
   }
 
@@ -236,54 +278,56 @@ export class OpenAIBridgeClient {
   }
 
   async checkHealth() {
-    const baseUrl = String(this.config.openai_base_url || '').replace(/\/+$/, '');
+    const baseUrl = this._baseUrl();
     if (!baseUrl) {
       this._lastHealth = { ok: false, checkedAt: Date.now(), detail: '未配置 openai_base_url' };
       return this._lastHealth;
     }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     try {
       const headers = this._authHeaders();
       const res = await fetch(`${baseUrl}/models`, { headers, signal: controller.signal });
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const models = Array.isArray(data?.data) ? data.data.map((m) => m.id).filter(Boolean) : [];
-        let detail = models.length > 0 ? `在线 (${models.slice(0, 3).join(', ')})` : '在线';
-        let extensionConnected = null;
-
-        // Probe gemini-web-bridge extension link status or Muse login status when applicable
-        let museLoggedIn = null;
-        if (this.agentKey === 'gemini' || this.config.upload_mode === 'v1_uploads') {
-          try {
-            const stRes = await fetch(`${baseUrl}/bridge/status`, { headers, signal: controller.signal });
-            if (stRes.ok) {
-              const st = await stRes.json().catch(() => null);
-              const conn = st?.extension?.connected ?? st?.extensionConnected ?? st?.connected;
-              if (typeof conn === 'boolean') {
-                extensionConnected = conn;
-                detail = conn ? '在线 · Chrome/Edge 扩展已连' : '服务在线 · 等待浏览器扩展连入';
-              }
-            }
-          } catch {}
-        } else if (this.agentKey === 'muse') {
-          try {
-            const origin = new URL(baseUrl).origin;
-            const stRes = await fetch(`${origin}/health`, { headers, signal: controller.signal });
-            if (stRes.ok) {
-              const st = await stRes.json().catch(() => null);
-              if (st?.browserRunning === true && typeof st.loggedIn === 'boolean') {
-                museLoggedIn = st.loggedIn;
-                detail = st.loggedIn ? '在线 · Muse 已登录' : '服务在线 · Muse 尚未登录';
-              }
-            }
-          } catch {}
-        }
-
-        this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn };
-      } else {
+      if (!res.ok) {
         this._lastHealth = { ok: false, checkedAt: Date.now(), detail: `HTTP ${res.status}` };
+        return this._lastHealth;
       }
+
+      const data = await res.json().catch(() => ({}));
+      const models = Array.isArray(data?.data) ? data.data.map((m) => m.id).filter(Boolean) : [];
+      let detail = models.length > 0 ? `在线 (${models.slice(0, 3).join(', ')})` : '在线';
+      let extensionConnected = null;
+      let museLoggedIn = null;
+
+      const probe = this._healthProbe();
+      if (probe === 'gemini_bridge') {
+        try {
+          const stRes = await fetch(`${baseUrl}/bridge/status`, { headers, signal: controller.signal });
+          if (stRes.ok) {
+            const st = await stRes.json().catch(() => null);
+            const conn = st?.extension?.connected ?? st?.extensionConnected ?? st?.connected;
+            if (typeof conn === 'boolean') {
+              extensionConnected = conn;
+              detail = conn ? '在线 · Chrome/Edge 扩展已连' : '服务在线 · 等待浏览器扩展连入';
+            }
+          }
+        } catch {}
+      } else if (probe === 'muse') {
+        try {
+          const origin = new URL(baseUrl).origin;
+          const stRes = await fetch(`${origin}/health`, { headers, signal: controller.signal });
+          if (stRes.ok) {
+            const st = await stRes.json().catch(() => null);
+            if (st?.browserRunning === true && typeof st.loggedIn === 'boolean') {
+              museLoggedIn = st.loggedIn;
+              detail = st.loggedIn ? '在线 · Muse 已登录' : '服务在线 · Muse 尚未登录';
+            }
+          }
+        } catch {}
+      }
+
+      this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn };
     } catch (err) {
       this._lastHealth = {
         ok: false,
@@ -309,13 +353,14 @@ export class OpenAIBridgeClient {
       for (let i = list.length - 1; i >= 0; i -= 1) {
         const item = list[i];
         const role = String(item?.role || item?.sender || '').toLowerCase();
-        if (role === 'assistant' || role === 'model' || role === 'muse') {
+        if (role === 'assistant' || role === 'model' || role === this.agentKey) {
           const text = String(item?.content ?? item?.text ?? '').trim();
           if (text) return text;
         }
       }
       return null;
-    } catch {
+    } catch (err) {
+      logger.debug('bridge', `[${this.agentKey}] 主动消息拉取失败: ${err.message}`);
       return null;
     } finally {
       clearTimeout(timer);
@@ -334,7 +379,5 @@ export function extractReplyText(data) {
       .join('')
       .trim();
   }
-  if (typeof choice?.text === 'string') return choice.text.trim();
-  if (typeof data.reply === 'string') return data.reply.trim();
   return '';
 }

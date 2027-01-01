@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { logger } from './logger.mjs';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_STORED_FILES = 200;
+const VALID_MEDIA_ID = /^[a-zA-Z0-9_-]+\.(png|jpg|gif|webp)$/;
 
 const MIME_TO_EXT = {
   'image/png': '.png',
@@ -11,6 +13,8 @@ const MIME_TO_EXT = {
   'image/gif': '.gif',
   'image/webp': '.webp',
 };
+
+const EXT_TO_MIME = Object.fromEntries(Object.entries(MIME_TO_EXT).map(([m, e]) => [e, m]));
 
 /**
  * Detects real image MIME type from magic bytes so uploads never fail strict type checks.
@@ -24,30 +28,58 @@ export function detectImageMime(buf) {
   return null;
 }
 
+async function readResponseWithLimit(res, maxBytes) {
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel();
+    throw new Error('图片超过 10MB 限制');
+  }
+  if (!res.body) return Buffer.alloc(0);
+
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new Error('图片超过 10MB 限制');
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 export class MediaStore {
   constructor(mediaDir) {
     this.dir = mediaDir;
     this._meta = new Map();
   }
 
-  _ensureDir() {
-    fs.mkdirSync(this.dir, { recursive: true });
-  }
-
   _prune() {
+    let entries;
     try {
-      const files = fs
-        .readdirSync(this.dir)
-        .map((name) => {
-          const full = path.join(this.dir, name);
-          return { name, full, mtime: fs.statSync(full).mtimeMs };
-        })
-        .sort((a, b) => a.mtime - b.mtime);
-      for (const old of files.slice(0, Math.max(0, files.length - MAX_STORED_FILES))) {
+      entries = fs.readdirSync(this.dir);
+    } catch (err) {
+      logger.warn('media', `扫描媒体目录失败: ${err.message}`);
+      return;
+    }
+
+    const files = [];
+    for (const name of entries) {
+      const full = path.join(this.dir, name);
+      try {
+        files.push({ name, full, mtime: fs.statSync(full).mtimeMs });
+      } catch {}
+    }
+    files.sort((a, b) => a.mtime - b.mtime);
+
+    for (const old of files.slice(0, Math.max(0, files.length - MAX_STORED_FILES))) {
+      try {
         fs.unlinkSync(old.full);
         this._meta.delete(old.name);
+      } catch (err) {
+        logger.warn('media', `清理过期媒体失败 (${old.name}): ${err.message}`);
       }
-    } catch {}
+    }
   }
 
   saveBuffer(buf, origName = 'image') {
@@ -55,18 +87,26 @@ export class MediaStore {
     if (buf.length > MAX_IMAGE_BYTES) throw new Error('图片超过 10MB 限制');
     const mime = detectImageMime(buf);
     if (!mime) throw new Error('仅支持 PNG / JPG / GIF / WebP 图片');
+
     const ext = MIME_TO_EXT[mime];
-    const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12);
-    const id = `${Date.now().toString(36)}_${hash}${ext}`;
-    this._ensureDir();
+    const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+    const id = `${hash}${ext}`;
+    fs.mkdirSync(this.dir, { recursive: true });
     const filePath = path.join(this.dir, id);
-    if (!fs.existsSync(filePath)) {
+
+    if (fs.existsSync(filePath)) {
+      const now = new Date();
+      try { fs.utimesSync(filePath, now, now); } catch {}
+    } else {
       fs.writeFileSync(filePath, buf);
       this._prune();
     }
-    const base = path.basename(String(origName || 'image'), path.extname(String(origName || '')))
+
+    const base = path
+      .basename(String(origName || 'image'), path.extname(String(origName || '')))
       .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_')
       .slice(0, 32) || 'image';
+
     const item = {
       id,
       url: `/api/media/${id}`,
@@ -79,9 +119,13 @@ export class MediaStore {
   }
 
   saveDataUrl(dataUrl, origName = 'image') {
-    const m = /^data:([^;]+);base64,(.+)$/i.exec(String(dataUrl || '').trim());
+    const m = /^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$/i.exec(String(dataUrl || '').trim());
     if (!m) throw new Error('无效的图片 Base64 数据');
-    return this.saveBuffer(Buffer.from(m[2], 'base64'), origName);
+    const b64 = m[2].replace(/\s+/g, '');
+    if (Math.floor((b64.length * 3) / 4) > MAX_IMAGE_BYTES + 4) {
+      throw new Error('图片超过 10MB 限制');
+    }
+    return this.saveBuffer(Buffer.from(b64, 'base64'), origName);
   }
 
   async saveFromUrl(remoteUrl, { headers = {}, timeoutMs = 15000 } = {}) {
@@ -90,10 +134,11 @@ export class MediaStore {
     try {
       const res = await fetch(remoteUrl, { headers, signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      const urlName = (() => {
-        try { return path.basename(new URL(remoteUrl).pathname) || 'image'; } catch { return 'image'; }
-      })();
+      const buf = await readResponseWithLimit(res, MAX_IMAGE_BYTES);
+      let urlName = 'image';
+      try {
+        urlName = path.basename(new URL(remoteUrl).pathname) || 'image';
+      } catch {}
       return this.saveBuffer(buf, urlName);
     } finally {
       clearTimeout(timer);
@@ -101,24 +146,56 @@ export class MediaStore {
   }
 
   saveLocalFile(srcPath, origName) {
-    const buf = fs.readFileSync(srcPath);
-    return this.saveBuffer(buf, origName || path.basename(srcPath));
+    const stat = fs.statSync(srcPath);
+    if (stat.size > MAX_IMAGE_BYTES) throw new Error('图片超过 10MB 限制');
+    return this.saveBuffer(fs.readFileSync(srcPath), origName || path.basename(srcPath));
   }
 
-  resolveFile(id) {
-    if (!id || !/^[a-zA-Z0-9_.-]+$/.test(id)) return null;
-    const filePath = path.join(this.dir, id);
-    if (!fs.existsSync(filePath)) return null;
-    const buf = fs.readFileSync(filePath);
-    const mime = detectImageMime(buf) || 'application/octet-stream';
+  _filePathFor(id) {
+    if (typeof id !== 'string' || !VALID_MEDIA_ID.test(id)) return null;
+    return path.join(this.dir, id);
+  }
+
+  _buildRecord(id, filePath, buf) {
+    const mime = EXT_TO_MIME[path.extname(id).toLowerCase()] || 'application/octet-stream';
     const meta = this._meta.get(id);
+    let cachedDataUrl = null;
     return {
       id,
       filePath,
       buf,
       mime,
       filename: meta?.filename || id,
-      dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+      get dataUrl() {
+        cachedDataUrl ??= `data:${mime};base64,${buf.toString('base64')}`;
+        return cachedDataUrl;
+      },
     };
+  }
+
+  resolveFile(id) {
+    const filePath = this._filePathFor(id);
+    if (!filePath) return null;
+    let buf;
+    try {
+      buf = fs.readFileSync(filePath);
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+    return this._buildRecord(id, filePath, buf);
+  }
+
+  async resolveFileAsync(id) {
+    const filePath = this._filePathFor(id);
+    if (!filePath) return null;
+    let buf;
+    try {
+      buf = await fs.promises.readFile(filePath);
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+    return this._buildRecord(id, filePath, buf);
   }
 }

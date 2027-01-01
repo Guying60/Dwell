@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { BridgeManager } from '../src/bridge-manager.mjs';
+import { ConfigStore } from '../src/config-store.mjs';
+import { MediaStore } from '../src/media-store.mjs';
 import { OneBotManager, parseOneBotMessage } from '../src/onebot.mjs';
 import { OpenAIBridgeClient } from '../src/openai-bridge.mjs';
 import { GroupOrchestrator, cleanAgentReply, isPassReply, splitMessage } from '../src/orchestrator.mjs';
-import { BridgeManager } from '../src/bridge-manager.mjs';
-import { MediaStore } from '../src/media-store.mjs';
 import { createHubServer } from '../src/server.mjs';
+import { SimpleWsConnection } from '../src/ws-server.mjs';
 
 function makeMockOpenAIServer(handler) {
   const requests = [];
@@ -624,4 +631,347 @@ test('multimodal images: OpenAI image_url for Muse, /v1/uploads + attachment rep
   // Test autostart read endpoint
   const auto = await fetch(`http://127.0.0.1:${hubPort}/api/autostart`).then((r) => r.json());
   assert.equal(auto.ok, true);
+});
+
+test('regressions: SSE survives host rebind, malformed media paths return 400/404, external image omits auth', async (t) => {
+  const TINY_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-sec-test-'));
+  const mediaStore = new MediaStore(path.join(tmpDir, 'media'));
+
+  let externalImgAuthHeader = null;
+  const externalImgSrv = http.createServer((req, res) => {
+    externalImgAuthHeader = req.headers.authorization || null;
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(TINY_PNG);
+  });
+  await new Promise((r) => externalImgSrv.listen(0, '127.0.0.1', r));
+  const extPort = externalImgSrv.address().port;
+
+  const mockMuse = await makeMockOpenAIServer((ctx) => {
+    if (ctx.type === 'chat') return `看图 ![pic](http://127.0.0.1:${extPort}/ext.png)`;
+    return { messages: [] };
+  });
+
+  const config = {
+    server: { host: '127.0.0.1', port: 0 },
+    qq: { group_id: 555111, owner_qq: 10001, owner_name: '玛', onebot_access_token: '', napcat_mode: 'reverse_ws', forward_ws_urls: {} },
+    agents: {
+      muse: { display_name: '八千代', qq: 20001, aliases: ['八千代'], openai_base_url: mockMuse.url, api_key: 'top-secret-key', model: 'muse', timeout_ms: 5000 },
+    },
+    routing: { paused: false, default_first_responder: 'muse', proactive_bot_to_bot: false, max_bot_hops: 0, debounce_ms: 0, send_delay_min_ms: 0, send_delay_max_ms: 0 },
+  };
+  const onebot = new OneBotManager(config);
+  const bridges = { muse: new OpenAIBridgeClient('muse', config.agents.muse, { mediaStore }) };
+  const orchestrator = new GroupOrchestrator({ config, onebot, bridges, mediaStore });
+  const server = createHubServer({ config, onebot, bridges, orchestrator, mediaStore });
+
+  t.after(async () => {
+    server.dispose();
+    orchestrator.stop();
+    onebot.stop();
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    await mockMuse.close();
+    externalImgSrv.closeAllConnections();
+    await new Promise((r) => externalImgSrv.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port1 = server.address().port;
+
+  // 1. Path traversal / malformed percent encoding on /api/media/ must return 404/400 without crashing
+  const dotdot = await fetch(`http://127.0.0.1:${port1}/api/media/%2e%2e`);
+  assert.equal(dotdot.status, 404);
+  const badUri = await fetch(`http://127.0.0.1:${port1}/api/media/%GG`);
+  assert.equal(badUri.status, 400);
+
+  // 2. External Markdown image download must NOT leak bridge API key
+  const turn = await bridges.muse.sendTurn('画张图');
+  assert.equal(turn.images.length, 1);
+  assert.equal(externalImgAuthHeader, null);
+  assert.equal(bridges.muse.lastHealth.museLoggedIn, true);
+
+  // 3. Rebinding server (close -> listen) must keep SSE live broadcasts alive
+  server.closeAllConnections();
+  await new Promise((r) => server.close(r));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port2 = server.address().port;
+
+  const ctrl = new AbortController();
+  t.after(() => ctrl.abort());
+  const sseRes = await fetch(`http://127.0.0.1:${port2}/api/events?compact=1`, { signal: ctrl.signal });
+  const reader = sseRes.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  const nextEvent = async () => {
+    while (!buf.includes('\n\n')) {
+      const { value } = await reader.read();
+      buf += value;
+    }
+    const i = buf.indexOf('\n\n');
+    const frame = buf.slice(0, i);
+    buf = buf.slice(i + 2);
+    return JSON.parse(frame.slice('data: '.length));
+  };
+
+  assert.equal((await nextEvent()).type, 'state');
+  orchestrator.recordSystemNotice('重绑后实时广播正常', 'info');
+  const logEvt = await nextEvent();
+  const msgEvt = await nextEvent();
+  assert.equal(logEvt.type, 'log');
+  assert.equal(msgEvt.type, 'message');
+  assert.equal(msgEvt.payload.text, '重绑后实时广播正常');
+});
+
+test('regressions: WS socket error cleanup, pending call rejection on disconnect, heartbeat & frame guards', async (t) => {
+  // 1. Socket error on SimpleWsConnection must clean up cleanly without unhandled error throw
+  const fakeSocket = new EventEmitter();
+  fakeSocket.setNoDelay = () => {};
+  fakeSocket.write = () => true;
+  fakeSocket.end = () => {};
+  fakeSocket.destroyed = false;
+
+  const config = {
+    qq: { group_id: 1, owner_qq: 2, owner_name: '玛', onebot_access_token: '', napcat_mode: 'reverse_ws', forward_ws_urls: {} },
+    agents: { muse: { display_name: '八千代', qq: 20001 } },
+  };
+  const onebot = new OneBotManager(config, { heartbeatIntervalMs: 0 });
+  const conn = new SimpleWsConnection(fakeSocket, { headers: {} });
+  onebot.attachReverseSocket('muse', conn, '20001');
+  assert.equal(onebot.isConnected('muse'), true);
+
+  const pendingCall = onebot.callApi('muse', 'send_group_msg', {}, 5000);
+  fakeSocket.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+
+  assert.equal(onebot.isConnected('muse'), false);
+  await assert.rejects(pendingCall, /连接已断开/);
+
+  // 2. Coalesced frames after a Close frame must NOT be emitted
+  const fakeSocket2 = new EventEmitter();
+  fakeSocket2.setNoDelay = () => {};
+  fakeSocket2.write = () => true;
+  fakeSocket2.end = () => {};
+  fakeSocket2.destroyed = false;
+  const conn2 = new SimpleWsConnection(fakeSocket2, { headers: {} });
+  const received = [];
+  conn2.on('message', (m) => received.push(m));
+  // Unmasked close frame (0x88, 0x00) followed by text frame "hi" (0x81, 0x02, 'h', 'i')
+  fakeSocket2.emit('data', Buffer.from([0x88, 0x00, 0x81, 0x02, 0x68, 0x69]));
+  assert.equal(conn2.readyState, 'CLOSED');
+  assert.deepEqual(received, []);
+
+  // 3. Reverse WS heartbeat closes silent dead connections
+  const hbOnebot = new OneBotManager(config, { heartbeatIntervalMs: 30 });
+  t.after(() => hbOnebot.stop());
+  const silentSock = new EventEmitter();
+  silentSock.setNoDelay = () => {};
+  silentSock.write = () => true;
+  silentSock.end = () => {};
+  silentSock.destroyed = false;
+  const silentConn = new SimpleWsConnection(silentSock, { headers: {} });
+  hbOnebot.attachReverseSocket('muse', silentConn, '20001');
+  assert.equal(hbOnebot.isConnected('muse'), true);
+  await waitUntil(() => !hbOnebot.isConnected('muse'), 'silent ws evicted by heartbeat', 1000);
+});
+
+test('regressions: dedup consecutive identical msgs, text+image self-echo, epoch unread preservation, max_bot_hops=0 & dynamic slash cmds', async (t) => {
+  const TINY_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-orch-test-'));
+  const mediaStore = new MediaStore(path.join(tmpDir, 'media'));
+  const storedImg = mediaStore.saveBuffer(TINY_PNG, 'pic.png');
+
+  let releaseFirstTurn = null;
+  let museCallCount = 0;
+  const musePrompts = [];
+  const geminiPrompts = [];
+
+  const mockOnebot = Object.assign(new EventEmitter(), {
+    sent: [],
+    isConnected: () => true,
+    getStatus: () => ({ muse: { connected: true }, gemini: { connected: true } }),
+    async sendGroupMessage(botKey, groupId, text, atQq, images) {
+      this.sent.push({ botKey, groupId, text, images });
+      return { message_id: 9000 + this.sent.length };
+    },
+    stop() {},
+  });
+
+  const bridges = {
+    muse: {
+      isBusy: false,
+      lastHealth: { ok: true },
+      async sendTurn(prompt) {
+        museCallCount += 1;
+        musePrompts.push(prompt);
+        if (museCallCount === 1) {
+          await new Promise((resolve) => { releaseFirstTurn = resolve; });
+          return { text: '第一句过时回复', images: [] };
+        }
+        return { text: '画好啦', images: [storedImg] };
+      },
+    },
+    gemini: {
+      isBusy: false,
+      lastHealth: { ok: true },
+      async sendTurn(prompt) {
+        geminiPrompts.push(prompt);
+        return { text: '收到', images: [] };
+      },
+    },
+  };
+
+  const config = {
+    qq: { group_id: 888, owner_qq: 10001, owner_name: '玛', onebot_access_token: '', napcat_mode: 'reverse_ws', forward_ws_urls: {} },
+    agents: {
+      muse: { display_name: '小八', qq: 20001, aliases: ['小八', '阿八'], openai_base_url: 'http://127.0.0.1:8787/v1' },
+      gemini: { display_name: '小双', qq: 20002, aliases: ['小双'], openai_base_url: 'http://127.0.0.1:8765/v1' },
+    },
+    routing: {
+      paused: false,
+      default_first_responder: 'muse',
+      proactive_bot_to_bot: true,
+      max_bot_hops: 0,
+      debounce_ms: 0,
+      send_delay_min_ms: 0,
+      send_delay_max_ms: 0,
+    },
+  };
+
+  const orchestrator = new GroupOrchestrator({ config, onebot: mockOnebot, bridges, mediaStore });
+  t.after(() => {
+    orchestrator.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. Human sends msg A, then msg B while Muse is still thinking on A -> A must NOT be lost!
+  const p1 = orchestrator.handleSimulatedOwnerMessage('第一条消息A');
+  await waitUntil(() => releaseFirstTurn !== null, 'first turn in flight');
+  const p2 = orchestrator.handleSimulatedOwnerMessage('第二条消息B');
+  releaseFirstTurn();
+  await Promise.all([p1, p2]);
+
+  assert.equal(musePrompts.length, 2);
+  assert.match(musePrompts[1], /第一条消息A/);
+  assert.match(musePrompts[1], /第二条消息B/);
+
+  // 2. max_bot_hops === 0 must NOT emit any warn circuit-breaker system notice
+  assert.equal(orchestrator.transcript.some((m) => m.role === 'system' && m.level === 'warn'), false);
+
+  // 3. Text+image reply echo ("画好啦[图片]") from the other NapCat must be suppressed
+  const transcriptBeforeEcho = orchestrator.transcript.length;
+  await orchestrator.handleIncomingGroupMessage({
+    viaBot: 'gemini',
+    groupId: 888,
+    userId: 20001,
+    messageId: 'different_local_id_999',
+    senderName: '小八',
+    text: '画好啦[图片]',
+    atTargets: [],
+    hasMedia: true,
+    images: [],
+    timestamp: Date.now(),
+  });
+  assert.equal(orchestrator.transcript.length, transcriptBeforeEcho);
+  assert.equal(geminiPrompts.length, 0);
+
+  // 4. Consecutive identical image messages within 5s (simulated AND QQ) must NOT be dropped
+  await orchestrator.handleSimulatedOwnerMessage('', [storedImg]);
+  await orchestrator.handleSimulatedOwnerMessage('', [storedImg]);
+  const ownerImgs = orchestrator.transcript.filter((m) => m.role === 'owner' && m.text === '[图片]');
+  assert.equal(ownerImgs.length, 2);
+
+  // QQ cross-bot dedup with distinct local messageIds STILL deduplicates pair, while accepting 2nd send
+  const baseCount = orchestrator.transcript.filter((m) => m.role === 'owner' && m.text === '哈哈').length;
+  await orchestrator.handleIncomingGroupMessage({
+    viaBot: 'muse', groupId: 888, userId: 10001, messageId: 'm1', senderName: '玛', text: '哈哈', atTargets: [], images: [], timestamp: Date.now(),
+  });
+  await orchestrator.handleIncomingGroupMessage({
+    viaBot: 'gemini', groupId: 888, userId: 10001, messageId: 'g1', senderName: '玛', text: '哈哈', atTargets: [], images: [], timestamp: Date.now(),
+  });
+  await orchestrator.handleIncomingGroupMessage({
+    viaBot: 'muse', groupId: 888, userId: 10001, messageId: 'm2', senderName: '玛', text: '哈哈', atTargets: [], images: [], timestamp: Date.now(),
+  });
+  await orchestrator.handleIncomingGroupMessage({
+    viaBot: 'gemini', groupId: 888, userId: 10001, messageId: 'g2', senderName: '玛', text: '哈哈', atTargets: [], images: [], timestamp: Date.now(),
+  });
+  assert.equal(orchestrator.transcript.filter((m) => m.role === 'owner' && m.text === '哈哈').length, baseCount + 2);
+
+  // 5. Dynamic /status and /call with renamed display_name & aliases
+  await orchestrator.handleSimulatedOwnerMessage('/status');
+  const statusMsg = orchestrator.transcript.findLast((m) => m.role === 'system');
+  assert.match(statusMsg.text, /小八\(已连\)/);
+  assert.match(statusMsg.text, /小双\(已连\)/);
+
+  await orchestrator.handleSimulatedOwnerMessage('/call 小双');
+  await waitUntil(() => geminiPrompts.length === 1, '/call dynamic display_name triggers gemini');
+});
+
+test('regressions: ConfigStore validates atomically & BridgeManager stops managed child when switched to remote URL', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-cfg-test-'));
+  const cfgPath = path.join(tmpDir, 'config.json');
+  const store = new ConfigStore({
+    configPath: cfgPath,
+    config: {
+      qq: { group_id: 123, owner_qq: 456, owner_name: '玛' },
+      agents: { gemini: { display_name: 'Gemini', qq: 20002, openai_base_url: 'http://127.0.0.1:8765/v1' } },
+    },
+  });
+
+  // Invalid URL must throw without mutating existing config
+  assert.throws(() => store.applyPatch({ agents: { gemini: { openai_base_url: 'not-a-url' } } }), /不是合法的 URL/);
+  assert.equal(store.config.agents.gemini.openai_base_url, 'http://127.0.0.1:8765/v1');
+  store.save();
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).qq.group_id, 123);
+
+  // BridgeManager stops running local child when switched to a remote HTTPS endpoint
+  const freePort = await new Promise((resolve) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  const fakeDir = path.join(tmpDir, 'vendor', 'fake-bridge');
+  fs.mkdirSync(path.join(fakeDir, 'node_modules'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeDir, 'fake.mjs'),
+    `import http from 'node:http';
+     http.createServer((req, res) => {
+       res.writeHead(200, { 'Content-Type': 'application/json' });
+       res.end(JSON.stringify({ data: [{ id: 'fake-ok' }] }));
+     }).listen(${freePort}, '127.0.0.1');`,
+  );
+
+  const mgrConfig = { agents: { gemini: { openai_base_url: `http://127.0.0.1:${freePort}/v1` } } };
+  const bridges = { gemini: new OpenAIBridgeClient('gemini', mgrConfig.agents.gemini) };
+  const mgr = new BridgeManager({
+    rootDir: tmpDir,
+    config: mgrConfig,
+    bridges,
+    specs: {
+      gemini: { label: 'FakeGemini', dirName: 'fake-bridge', repo: '', entry: 'fake.mjs', args: ['fake.mjs'], defaultPort: freePort, allowAnyLocalPort: true },
+    },
+  });
+
+  t.after(() => {
+    mgr.stopAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await mgr.ensureAll();
+  await waitUntil(() => mgr.getStatus().gemini.state === 'running', 'child running', 4000);
+  assert.ok(mgr.getStatus().gemini.pid > 0);
+
+  mgrConfig.agents.gemini.openai_base_url = 'https://api.example.com/v1';
+  mgr.refreshConfig(mgrConfig);
+  assert.equal(mgr.getStatus().gemini.managed, false);
+  assert.equal(mgr.getStatus().gemini.state, 'external');
+  assert.equal(mgr.getStatus().gemini.pid, null);
 });

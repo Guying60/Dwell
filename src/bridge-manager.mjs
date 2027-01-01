@@ -20,20 +20,17 @@ export function findChromiumExe() {
     return candidates.find((p) => fs.existsSync(p)) || null;
   }
   if (process.platform === 'darwin') {
-    const candidates = [
+    return [
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
       '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    ];
-    return candidates.find((p) => fs.existsSync(p)) || null;
+    ].find((p) => fs.existsSync(p)) || null;
   }
   return ['/usr/bin/google-chrome', '/usr/bin/microsoft-edge', '/usr/bin/chromium'].find((p) => fs.existsSync(p)) || null;
 }
 
 export function detectMuseChannel() {
   if (process.env.MUSE_CHANNEL) return process.env.MUSE_CHANNEL;
-  const exe = findChromiumExe() || '';
-  if (/msedge/i.test(exe)) return 'msedge';
-  return 'chrome';
+  return /msedge/i.test(findChromiumExe() || '') ? 'msedge' : 'chrome';
 }
 
 /**
@@ -43,18 +40,30 @@ export function detectMuseChannel() {
 export function prepareGeminiExtension(distDir, port, token) {
   const bgPath = path.join(distDir, 'background.js');
   if (!fs.existsSync(bgPath)) return false;
+
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'gemini-bridge');
-  let src = fs.readFileSync(bgPath, 'utf8');
+  const orig = fs.readFileSync(bgPath, 'utf8');
+  const defaultRe = /var DEFAULT_LOCAL_BRIDGE_CONFIG = \{[\s\S]*?\};/;
+  if (!defaultRe.test(orig)) {
+    logger.warn('bridge', '未在 Gemini 扩展中匹配到 DEFAULT_LOCAL_BRIDGE_CONFIG，跳过自动预配置', bgPath);
+    return false;
+  }
+
   const nextDefault = `var DEFAULT_LOCAL_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok })};`;
-  src = src
-    .replace(/var DEFAULT_LOCAL_BRIDGE_CONFIG = \{[\s\S]*?\};/, nextDefault)
-    .replace(/enabled:\s*Boolean\(saved\?\.enabled\),/, 'enabled: typeof saved?.enabled === "boolean" ? saved.enabled : DEFAULT_LOCAL_BRIDGE_CONFIG.enabled,')
+  const next = orig
+    .replace(defaultRe, nextDefault)
+    .replace(
+      /enabled:\s*Boolean\(saved\?\.enabled\),/,
+      'enabled: typeof saved?.enabled === "boolean" ? saved.enabled : DEFAULT_LOCAL_BRIDGE_CONFIG.enabled,',
+    )
     .replace(
       /token:\s*typeof saved\?\.token === "string" \? saved\.token\.trim\(\) : ""/,
       'token: typeof saved?.token === "string" && saved.token.trim() ? saved.token.trim() : DEFAULT_LOCAL_BRIDGE_CONFIG.token',
     );
-  fs.writeFileSync(bgPath, src, 'utf8');
+  if (next !== orig) {
+    fs.writeFileSync(bgPath, next, 'utf8');
+  }
   return true;
 }
 
@@ -87,6 +96,7 @@ const DEFAULT_SPECS = {
       GEMINI_BRIDGE_PORT: String(port),
       GEMINI_BRIDGE_TOKEN: cfg.api_key || 'gemini-bridge',
     }),
+    prepare: (dir, cfg, port) => prepareGeminiExtension(path.join(dir, 'dist'), port, cfg.api_key || 'gemini-bridge'),
   },
 };
 
@@ -104,7 +114,10 @@ function parseLocalPort(baseUrl) {
 function isPortOpen(port) {
   return new Promise((resolve) => {
     const s = net.createConnection({ port, host: '127.0.0.1' });
-    const done = (ok) => { s.destroy(); resolve(ok); };
+    const done = (ok) => {
+      s.destroy();
+      resolve(ok);
+    };
     s.setTimeout(500, () => done(false));
     s.once('connect', () => done(true));
     s.once('error', () => done(false));
@@ -120,7 +133,9 @@ function runCmd(cmd, args, cwd) {
       windowsHide: true,
     });
     let errTail = '';
-    child.stderr?.on('data', (c) => { errTail = (errTail + c).slice(-400); });
+    child.stderr.on('data', (c) => {
+      errTail = (errTail + c).slice(-400);
+    });
     child.on('error', reject);
     child.on('close', (code) => {
       if (code === 0) resolve();
@@ -129,7 +144,7 @@ function runCmd(cmd, args, cwd) {
   });
 }
 
-function killTree(pid) {
+function killTreeSync(pid) {
   if (!pid) return;
   try {
     if (process.platform === 'win32') {
@@ -140,8 +155,36 @@ function killTree(pid) {
   } catch {}
 }
 
+function killTreeAsync(pid) {
+  if (!pid) return Promise.resolve();
+  if (process.platform !== 'win32') {
+    try { process.kill(pid, 'SIGTERM'); } catch {}
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    killer.on('error', () => resolve());
+    killer.on('close', () => resolve());
+    killer.unref();
+  });
+}
+
+function needsDependencies(dir, hasBuild) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const deps = Object.keys(pkg.dependencies || {}).length;
+    const devDeps = hasBuild ? Object.keys(pkg.devDependencies || {}).length : 0;
+    return deps + devDeps > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Auto-installs (and builds), starts, probes, and shuts down the local Muse & Gemini bridges.
+ * Auto-installs (and builds), starts, probes, and shuts down managed local bridges.
  */
 export class BridgeManager extends EventEmitter {
   constructor({ rootDir, config, bridges, specs = DEFAULT_SPECS }) {
@@ -158,14 +201,16 @@ export class BridgeManager extends EventEmitter {
       if (!cfg) continue;
       const localPort = parseLocalPort(cfg.openai_base_url);
       const managed = localPort != null && (spec.allowAnyLocalPort || localPort === spec.defaultPort);
-      const dir = path.join(this.vendorDir, spec.dirName);
+      const port = localPort || spec.defaultPort;
       this._entries.set(key, {
         key,
         spec,
-        dir,
-        port: localPort || spec.defaultPort,
+        dir: path.join(this.vendorDir, spec.dirName),
+        port,
         managed,
+        envSignature: this._computeEnvSignature(spec, cfg, port),
         child: null,
+        terminatingPid: null,
         state: managed ? 'stopped' : 'external',
         detail: '',
         busy: null,
@@ -174,15 +219,9 @@ export class BridgeManager extends EventEmitter {
     }
   }
 
-  _needsDeps(dir, hasBuild) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-      const deps = Object.keys(pkg.dependencies || {}).length;
-      const devDeps = hasBuild ? Object.keys(pkg.devDependencies || {}).length : 0;
-      return deps + devDeps > 0;
-    } catch {
-      return false;
-    }
+  _computeEnvSignature(spec, cfg, port) {
+    const env = spec.buildEnv ? spec.buildEnv(cfg || {}, port) : {};
+    return JSON.stringify([port, env]);
   }
 
   getStatus() {
@@ -207,82 +246,97 @@ export class BridgeManager extends EventEmitter {
 
   _ensure(e) {
     if (e.busy) return e.busy;
-    e.busy = this._ensureImpl(e).finally(() => { e.busy = null; });
+    e.busy = this._ensureImpl(e).finally(() => {
+      e.busy = null;
+    });
     return e.busy;
   }
 
+  async _installIfNeeded(e) {
+    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const hasRepo = fs.existsSync(path.join(e.dir, e.spec.entry));
+    const hasBuild = Boolean(e.spec.buildArtifact);
+    const buildPath = hasBuild ? path.join(e.dir, e.spec.buildArtifact) : null;
+    const nodeModulesPath = path.join(e.dir, 'node_modules');
+
+    let installDeps = false;
+    if (hasRepo) {
+      installDeps = !fs.existsSync(nodeModulesPath) && needsDependencies(e.dir, hasBuild);
+    }
+    const runBuild = hasBuild && !fs.existsSync(buildPath);
+
+    if (hasRepo && !installDeps && !runBuild) return true;
+
+    try {
+      fs.mkdirSync(this.vendorDir, { recursive: true });
+      e.state = 'installing';
+      if (!hasRepo) {
+        e.detail = '正在拉取仓库…';
+        logger.info('bridge', `拉取 ${e.spec.label}`, e.spec.repo);
+        this._notify(e, `首次启动：正在拉取 ${e.spec.label}…`);
+        fs.rmSync(e.dir, { recursive: true, force: true });
+        await runCmd('git', ['clone', '--depth', '1', e.spec.repo, e.dir], this.rootDir);
+        installDeps = !fs.existsSync(nodeModulesPath) && needsDependencies(e.dir, hasBuild);
+      }
+      if (installDeps) {
+        e.detail = '正在安装依赖…';
+        logger.info('bridge', `安装 ${e.spec.label} 依赖`, e.dir);
+        this._notify(e, `正在安装 ${e.spec.label} 依赖…`);
+        try {
+          await runCmd(npmBin, ['install', '--no-audit', '--no-fund'], e.dir);
+        } catch (err) {
+          fs.rmSync(nodeModulesPath, { recursive: true, force: true });
+          throw err;
+        }
+      }
+      if (hasBuild && !fs.existsSync(buildPath)) {
+        e.detail = '正在编译 Chrome 扩展…';
+        logger.info('bridge', `编译 ${e.spec.label} 扩展`, e.dir);
+        this._notify(e, `正在编译 ${e.spec.label} 扩展…`);
+        await runCmd(npmBin, e.spec.buildArgs || ['run', 'build'], e.dir);
+      }
+      return true;
+    } catch (err) {
+      e.state = 'error';
+      e.detail = '安装失败';
+      logger.error('bridge', `${e.spec.label} 自动安装失败: ${err.message}`, err);
+      this._notify(e, `${e.spec.label} 自动安装失败: ${err.message}`, 'error');
+      return false;
+    }
+  }
+
   async _ensureImpl(e) {
-    if (this._stopped || (e.child && e.child.exitCode === null)) return;
+    if (this._stopped || !e.managed || (e.child && e.child.exitCode === null)) return;
 
     if (await isPortOpen(e.port)) {
       const h = await this.bridges[e.key]?.checkHealth();
       if (h?.ok) {
         e.state = 'external';
         e.detail = '已在外部运行';
+        this._notify(e);
       } else {
         e.state = 'port_conflict';
         e.detail = `端口 ${e.port} 被其他程序占用`;
         logger.warn('bridge', `${e.spec.label} 端口 ${e.port} 已被其他程序占用`, h?.detail || '');
-        this._notify(e, `${e.spec.label} 端口 :${e.port} 被其他程序占用（${h?.detail || '非桥接服务'}），请关闭占用程序或在配置中更换端口`, 'warn');
-        return;
+        this._notify(
+          e,
+          `${e.spec.label} 端口 :${e.port} 被其他程序占用（${h?.detail || '非桥接服务'}），请关闭占用程序或在配置中更换端口`,
+          'warn',
+        );
       }
-      this._notify(e);
       return;
     }
 
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const entryPath = path.join(e.dir, e.spec.entry);
-    const hasRepo = fs.existsSync(entryPath);
-    const hasBuild = Boolean(e.spec.buildArtifact);
-    const needDeps = !hasRepo || (this._needsDeps(e.dir, hasBuild) && !fs.existsSync(path.join(e.dir, 'node_modules')));
-    const needBuild = hasBuild && !fs.existsSync(path.join(e.dir, e.spec.buildArtifact));
-
-    if (!hasRepo || needDeps || needBuild) {
-      try {
-        fs.mkdirSync(this.vendorDir, { recursive: true });
-        e.state = 'installing';
-        if (!hasRepo) {
-          e.detail = '正在拉取仓库…';
-          logger.info('bridge', `拉取 ${e.spec.label}`, e.spec.repo);
-          this._notify(e, `首次启动：正在拉取 ${e.spec.label}…`);
-          fs.rmSync(e.dir, { recursive: true, force: true });
-          await runCmd('git', ['clone', '--depth', '1', e.spec.repo, e.dir], this.rootDir);
-        }
-        if (this._needsDeps(e.dir, hasBuild) && !fs.existsSync(path.join(e.dir, 'node_modules'))) {
-          e.detail = '正在安装依赖…';
-          logger.info('bridge', `安装 ${e.spec.label} 依赖`, e.dir);
-          this._notify(e, `正在安装 ${e.spec.label} 依赖…`);
-          try {
-            await runCmd(npmBin, ['install', '--no-audit', '--no-fund'], e.dir);
-          } catch (err) {
-            fs.rmSync(path.join(e.dir, 'node_modules'), { recursive: true, force: true });
-            throw err;
-          }
-        }
-        if (hasBuild && !fs.existsSync(path.join(e.dir, e.spec.buildArtifact))) {
-          e.detail = '正在编译 Chrome 扩展…';
-          logger.info('bridge', `编译 ${e.spec.label} 扩展`, e.dir);
-          this._notify(e, `正在编译 ${e.spec.label} 扩展…`);
-          await runCmd(npmBin, e.spec.buildArgs || ['run', 'build'], e.dir);
-        }
-      } catch (err) {
-        e.state = 'error';
-        e.detail = '安装失败';
-        logger.error('bridge', `${e.spec.label} 自动安装失败: ${err.message}`, err);
-        this._notify(e, `${e.spec.label} 自动安装失败: ${err.message}`, 'error');
-        return;
-      }
-    }
-
-    if (this._stopped) return;
+    if (!(await this._installIfNeeded(e))) return;
+    if (this._stopped || !e.managed) return;
 
     e.state = 'starting';
     e.detail = '启动中…';
     const agentCfg = this.config.agents?.[e.key] || {};
-    if (e.key === 'gemini') {
-      prepareGeminiExtension(path.join(e.dir, 'dist'), e.port, agentCfg.api_key || 'gemini-bridge');
-    }
+    e.spec.prepare?.(e.dir, agentCfg, e.port);
     const extraEnv = e.spec.buildEnv ? e.spec.buildEnv(agentCfg, e.port) : {};
+    e.envSignature = JSON.stringify([e.port, extraEnv]);
+
     logger.info('bridge', `启动 ${e.spec.label} (:${e.port})`, e.spec.args.join(' '));
     this._notify(e, `正在启动 ${e.spec.label} (:${e.port})…`);
 
@@ -303,8 +357,18 @@ export class BridgeManager extends EventEmitter {
         logger.log(isErr ? 'warn' : 'debug', 'bridge', `[${e.spec.label}] ${s}`);
       }
     };
-    child.stdout?.on('data', (c) => logOut(c, false));
-    child.stderr?.on('data', (c) => logOut(c, true));
+    child.stdout.on('data', (c) => logOut(c, false));
+    child.stderr.on('data', (c) => logOut(c, true));
+
+    child.on('error', (err) => {
+      if (e.child !== child) return;
+      clearInterval(e.probe);
+      e.child = null;
+      e.state = 'error';
+      e.detail = `启动失败: ${err.message}`;
+      logger.error('bridge', `${e.spec.label} 进程启动失败: ${err.message}`);
+      this._notify(e, `${e.spec.label} 启动失败: ${err.message}`, 'error');
+    });
 
     child.on('exit', (code) => {
       if (e.child !== child) return;
@@ -313,32 +377,75 @@ export class BridgeManager extends EventEmitter {
       if (this._stopped) return;
       e.state = code === 0 ? 'stopped' : 'error';
       e.detail = code === 0 ? '已退出' : `异常退出 (${code})`;
-      this._notify(e, `${e.spec.label} 已停止 (${e.detail})${lastLine ? ` · ${lastLine.slice(0, 100)}` : ''}`, code === 0 ? 'info' : 'warn');
+      this._notify(
+        e,
+        `${e.spec.label} 已停止 (${e.detail})${lastLine ? ` · ${lastLine.slice(0, 100)}` : ''}`,
+        code === 0 ? 'info' : 'warn',
+      );
       this.bridges[e.key]?.checkHealth().then(() => this._notify(e));
     });
 
     let tries = 0;
+    let probing = false;
     clearInterval(e.probe);
     e.probe = setInterval(async () => {
+      if (probing) return;
+      probing = true;
       tries += 1;
-      if (this._stopped || e.child !== child || tries > 20) {
-        clearInterval(e.probe);
-        return;
-      }
-      const prevExt = this.bridges[e.key]?.lastHealth?.extensionConnected;
-      const h = await this.bridges[e.key]?.checkHealth();
-      if (h?.ok && e.state !== 'running') {
-        e.state = 'running';
-        e.detail = '运行中';
-        this._notify(e, `${e.spec.label} 已就绪`);
-      } else if (h?.extensionConnected !== prevExt) {
-        this._notify(e);
-      }
-      if (h?.ok && h.extensionConnected !== false) {
-        clearInterval(e.probe);
+      try {
+        if (this._stopped || e.child !== child) {
+          clearInterval(e.probe);
+          return;
+        }
+        const prevExt = this.bridges[e.key]?.lastHealth?.extensionConnected;
+        const h = await this.bridges[e.key]?.checkHealth();
+        if (this._stopped || e.child !== child) {
+          clearInterval(e.probe);
+          return;
+        }
+        if (h?.ok && e.state !== 'running') {
+          e.state = 'running';
+          e.detail = '运行中';
+          this._notify(e, `${e.spec.label} 已就绪`);
+        } else if (h?.extensionConnected !== prevExt) {
+          this._notify(e);
+        }
+        if (h?.ok && h.extensionConnected !== false) {
+          clearInterval(e.probe);
+        } else if (tries >= 20) {
+          clearInterval(e.probe);
+          if (e.state === 'starting') {
+            e.state = 'error';
+            e.detail = '启动超时，请查看日志';
+            this._notify(e, `${e.spec.label} 启动超时，请检查日志`, 'warn');
+          }
+        }
+      } finally {
+        probing = false;
       }
     }, 2000);
-    e.probe.unref?.();
+    e.probe.unref();
+  }
+
+  _stopEntrySync(e) {
+    clearInterval(e.probe);
+    e.probe = null;
+    const pid = e.child && e.child.exitCode === null ? e.child.pid : e.terminatingPid;
+    e.child = null;
+    e.terminatingPid = null;
+    if (pid) killTreeSync(pid);
+  }
+
+  _stopEntryAsync(e) {
+    clearInterval(e.probe);
+    e.probe = null;
+    const pid = e.child && e.child.exitCode === null ? e.child.pid : null;
+    e.child = null;
+    if (!pid) return Promise.resolve();
+    e.terminatingPid = pid;
+    return killTreeAsync(pid).finally(() => {
+      if (e.terminatingPid === pid) e.terminatingPid = null;
+    });
   }
 
   refreshConfig(config) {
@@ -346,23 +453,28 @@ export class BridgeManager extends EventEmitter {
     for (const [key, e] of this._entries) {
       const cfg = config.agents?.[key];
       if (!cfg) continue;
+
       const localPort = parseLocalPort(cfg.openai_base_url);
       const nextManaged = localPort != null && (e.spec.allowAnyLocalPort || localPort === e.spec.defaultPort);
-      const portChanged = localPort && localPort !== e.port;
+      const nextPort = localPort || e.spec.defaultPort;
+      const nextSig = this._computeEnvSignature(e.spec, cfg, nextPort);
+      const needsRestart = nextSig !== e.envSignature;
+
       e.managed = nextManaged;
-      if (localPort) e.port = localPort;
-      if (key === 'gemini') {
-        prepareGeminiExtension(path.join(e.dir, 'dist'), e.port, cfg.api_key || 'gemini-bridge');
-      }
-      if (portChanged && e.child && e.child.exitCode === null) {
-        clearInterval(e.probe);
-        killTree(e.child.pid);
-        e.child = null;
-        e.state = 'stopped';
-        if (nextManaged) this._ensure(e);
-      } else if (!nextManaged && !e.child) {
+      e.port = nextPort;
+      e.envSignature = nextSig;
+      e.spec.prepare?.(e.dir, cfg, e.port);
+
+      if (!nextManaged) {
+        if (e.child) this._stopEntryAsync(e);
         e.state = 'external';
         e.detail = '自定义端点';
+        this._notify(e);
+      } else if (needsRestart && e.child && e.child.exitCode === null) {
+        e.state = 'stopped';
+        this._stopEntryAsync(e).then(() => {
+          if (!this._stopped && e.managed) this._ensure(e);
+        });
       }
     }
   }
@@ -370,9 +482,7 @@ export class BridgeManager extends EventEmitter {
   stopAll() {
     this._stopped = true;
     for (const e of this._entries.values()) {
-      clearInterval(e.probe);
-      if (e.child && e.child.exitCode === null) killTree(e.child.pid);
-      e.child = null;
+      this._stopEntrySync(e);
     }
   }
 }
