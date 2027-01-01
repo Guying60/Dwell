@@ -55,8 +55,10 @@ test('dashboard uses full history export API and shared confirm path for all dan
   assert.doesNotMatch(src,/const rows = S\.transcript\.filter\(\(m\) => m\.role !== 'system'\)/);
   for (const [id,action] of [['clearChatBtn','clear'],['resetBtn','reset'],['shutdownBtn','shutdown']]) assert.match(src,new RegExp(`\\$\\('#${id}'\\)\\.onclick = \\(\\) => confirmedControl\\('${action}'\\)`));
   const tray=await fs.readFile(new URL('../src/tray.ps1',import.meta.url),'utf8');
-  assert.match(tray,/MessageBoxDefaultButton\]::Button2/);
+  assert.doesNotMatch(tray,/MessageBoxButtons\]::YesNo|确认关闭中枢/);
   assert.match(tray,/\/api\/control\/confirm/);
   assert.match(tray,/'X-Qunxi-Action' = 'control-shutdown'/);
-  assert.match(tray,/if \(\$choice -ne \[System.Windows.Forms.DialogResult\]::Yes\) \{ return \}/);
+  assert.match(tray,/if \(-not \$grant.ok -or -not \$grant.challenge\) \{ throw/);
+  assert.match(tray,/if \(-not \$result.ok\) \{ throw/);
+  assert.match(tray,/MessageBox\]::Show\(\$message, '未关闭中枢'[\s\S]*?return\s*\}/);
 });

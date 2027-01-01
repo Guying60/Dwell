@@ -40,13 +40,6 @@ $menu.Items.Add("-") | Out-Null
 
 $miExit = $menu.Items.Add("关闭中枢与桥接")
 $miExit.Add_Click({
-  $choice = [System.Windows.Forms.MessageBox]::Show(
-    "确定关闭中枢与本地桥接？这会断开 QQ 连接并停止自动回复，不删除聊天记录。正在处理消息或授权时会拒绝关闭。",
-    "确认关闭中枢",
-    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-    [System.Windows.Forms.MessageBoxIcon]::Warning,
-    [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-  if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) { return }
   try {
     $origin = ([Uri]$Url).GetLeftPart([UriPartial]::Authority)
     $cfg = Invoke-RestMethod -Method Get -Uri "$origin/api/config" -TimeoutSec 3
