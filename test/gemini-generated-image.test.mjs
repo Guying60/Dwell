@@ -36,15 +36,24 @@ const row = (role, text, ...children) => el('div', { 'data-testid': 'vega-bubble
 const img = (source = `data:image/png;base64,${PNG}`, ready = true) => Object.assign(el('img', {}, ''), { src: source, currentSrc: source, complete: ready, naturalWidth: ready ? 2048 : 0, naturalHeight: ready ? 2048 : 0 });
 const card = (...images) => el('div', { 'data-testid': 'vega-response-card' }, '', el('div', { 'data-testid': 'image-media-container' }, '', ...images));
 
-function harness(root, fetch = async () => { throw new Error('unexpected fetch'); }) {
+function harness(root, fetch = async () => { throw new Error('unexpected fetch'); }, extraContext={}) {
   return vm.runInNewContext(fixtureCode, {
     VEGA_ROW: '[data-testid="vega-bubble-action-row"]', VEGA_RESPONSE: '[data-testid="vega-response-card"]', VEGA_IMAGE: '[data-testid="image-media-container"]', VEGA_ASSISTANT_STACK: '[data-testid="vega-assistant-turn-stack"]',
     TURN_IMAGE_BYTES: 10 * 1024 * 1024, RASTER_MIME: /^(?:image\/(?:png|jpeg|gif|webp))$/i,
     document: root, location: { origin: 'https://gemini.google.com' }, HTMLElement: Element,
     getPageMode: () => 'agent', extractBubbleText: e => e.text, isVisible: () => true,
-    URL, AbortSignal, fetch, btoa, Uint8Array,
+    URL, AbortSignal, fetch, btoa, Uint8Array, ...extraContext,
   });
 }
+
+test('content never repeats a managed redirect whose approved target request failed',async()=>{
+  let requests=0;
+  const api=harness(el('main',{},''),async()=>assert.fail('do not repeat source or target fetch'),{
+    activeTaskId:'turn_fixture',chrome:{runtime:{sendMessage:async msg=>{assert.equal(msg.type,'READ_GENERATED_IMAGE');requests++;return {ok:false,code:'fetch',reason:'FETCH_NETWORK',redirected:true,redirectStatus:302};}}},
+  });
+  await assert.rejects(api.readImageSource('https://lh3.google.com/gg/fixture-existing-image',1000),/redirect/);
+  assert.equal(requests,1);
+});
 
 test('captures actual Vega standalone generated image card within only the anchored user turn', async () => {
   const old = row('user', 'old request');
@@ -193,15 +202,15 @@ test('Gemini daemon health distinguishes stale worker/content revisions and miss
   const get=async()=>await fetch(base+'/v1/bridge/status',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json());
   async function verify(msg,expectedOutdated,expectedContent) {
     socket.send(JSON.stringify(msg));
-    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.2');return;}await new Promise(r=>setTimeout(r,10));}
+    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.3');return;}await new Promise(r=>setTimeout(r,10));}
     assert.fail('version state not updated');
   }
   await verify({type:'HELLO',version:'1.0.0',tabUrl:'https://gemini.google.com/agent',authState:'READY'},true,null);
-  await verify({type:'STATUS',version:'1.0.2',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
-  await verify({type:'PONG',version:'1.0.2',contentVersion:'1.0.2',tabUrl:'https://gemini.google.com/agent'},false,'1.0.2');
-  await verify({type:'STATUS',version:'1.0.2',contentVersion:null,tabUrl:null},false,null);
+  await verify({type:'STATUS',version:'1.0.3',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
+  await verify({type:'PONG',version:'1.0.3',contentVersion:'1.0.3',tabUrl:'https://gemini.google.com/agent'},false,'1.0.3');
+  await verify({type:'STATUS',version:'1.0.3',contentVersion:null,tabUrl:null},false,null);
   assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'image_fetch',code:'FETCH_HTTP_403'}),/FETCH_HTTP_403/);
-  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.2'}),/1\.0\.2/);
+  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.3'}),/1\.0\.3/);
 });
 
 
@@ -250,8 +259,8 @@ test('diagnose-image RPC requires authentication, empty body and current loaded 
   assert.equal((await request('{}',false)).status,401);
   assert.equal((await request('{"url":"https://arbitrary.invalid"}')).status,400);
   assert.equal((await request()).status,409);
-  socket.send(JSON.stringify({type:'HELLO',version:'1.0.2',contentVersion:'1.0.2',tabUrl:'https://gemini.google.com/agent',authState:'READY'}));
-  for(let i=0;i<20;i++){const h=await fetch(base+'/health').then(r=>r.json());if(h.contentVersion==='1.0.2')break;await new Promise(r=>setTimeout(r,10));}
+  socket.send(JSON.stringify({type:'HELLO',version:'1.0.3',contentVersion:'1.0.3',tabUrl:'https://gemini.google.com/agent',authState:'READY'}));
+  for(let i=0;i<20;i++){const h=await fetch(base+'/health').then(r=>r.json());if(h.contentVersion==='1.0.3')break;await new Promise(r=>setTimeout(r,10));}
   let rpc;
   const gotRpc=new Promise(resolve=>socket.addEventListener('message',ev=>{const m=JSON.parse(ev.data);if(m.action==='DIAGNOSE_GENERATED_IMAGE'){rpc=m;resolve(m)}}));
   const pendingRen=request();await gotRpc;
@@ -267,8 +276,8 @@ test('diagnostic worker is bound to exact current tab/frame and refuses stale no
   const from=source.indexOf('async function diagnoseBoundGeneratedImage('),to=source.indexOf('async function handleDaemonMessage(',from);
   const page='https://gemini.google.com/agent';
   const selectedSource='https://lh3.google.com/gg/private';
-  let version='1.0.2',tab={id:7,url:page,status:'complete'},calls=[],fetches=0;
-  const context={usedImageDiagnosisNonces:new Set(),imageDiagnosisBusy:false,reloadScheduled:false,activeTurnTickers:new Map(),cachedApprovals:[],activeTabInfo:{tabId:7,url:page,authState:'READY'},contentVersion:version,extensionVersion:version,socket:{},connected:true,isAgentUrl:u=>u===page,isAppUrl:()=>false,MAX_TURN_IMAGE_BYTES,validateImageRequest,
+  let version='1.0.3',tab={id:7,url:page,status:'complete'},calls=[],fetches=0;
+  const context={fetch:undefined,usedImageDiagnosisNonces:new Set(),imageDiagnosisBusy:false,reloadScheduled:false,activeTurnTickers:new Map(),cachedApprovals:[],activeTabInfo:{tabId:7,url:page,authState:'READY'},contentVersion:version,extensionVersion:version,socket:{},connected:true,isAgentUrl:u=>u===page,isAppUrl:()=>false,MAX_TURN_IMAGE_BYTES,validateImageRequest,
     diagnoseGeneratedImage:async request=>{assert.equal(request.url,selectedSource);fetches++;return {code:'OK',stage:'fetch',bytes:123};},
     chrome:{permissions:{contains:async()=>true},tabs:{get:async id=>{assert.equal(id,7);return tab;},sendMessage:async(id,msg,scope)=>{assert.equal(id,7);assert.equal(scope.frameId,0);calls.push(msg.type);return {ok:true,nonce:msg.nonce,instance:'fixture-instance',source:selectedSource,contentVersion:version};}}}};
   const diagnose=vm.runInNewContext(source.slice(from,to)+'\ndiagnoseBoundGeneratedImage',context);

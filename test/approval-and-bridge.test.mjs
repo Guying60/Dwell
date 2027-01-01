@@ -54,8 +54,10 @@ test('extension static CSP/Trusted-Types safety gate: zero innerHTML/outerHTML/e
   const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.minimum_chrome_version, undefined);
-  assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*', 'https://lh3.google.com/*']);
+  assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*', 'https://lh3.google.com/*', 'https://lh3.googleusercontent.com/*']);
   assert.equal(manifest.permissions.includes('cookies'), false);
+  assert.equal(manifest.permissions.includes('webRequestBlocking'), false);
+  assert.equal(manifest.permissions.includes('downloads'), false);
 
   // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock + MAIN-world rAF shim
   const bg = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');

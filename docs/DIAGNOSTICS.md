@@ -10,7 +10,7 @@
 4. **图片和 QQ**：`IMAGE_CAPTURE`、`TURN_DIAG` 的 `image_fetch`、图片收取/存储/转发诊断，`QQ_NETWORK`、账号健康、`QQ_RECOVERY`、`QQ_QUICK_LOGIN`。有候选图片但 `fetch` 失败时，查 HTTP、权限、作用域、网络或超时错误分类；仅临时 502/503/504 自动重试一次，不重复生成或重发聊天。WebSocket 连通不等于 QQ 账号在线；图片捕获不等于 QQ 已收到。
 5. **页面与其他操作**：`SSE_CONNECTION`、`DRAFT_RECONCILE`、`SQLITE_STARTUP`、`SQLITE_MIGRATION`、`SQLITE_QUERY`、`HISTORY_PAGE`、`HISTORY_EXPORT`、`APPROVAL_STATE`、`EXTENSION_RELOAD`、`CONTROL_ACTION`、`HTTP_REQUEST_FAILED`。查失败原因与实际完成阶段，不要以点击按钮或确认挑战代替操作结果。
 
-Gemini 图片下载失败时，可在 Gemini 扩展及网页脚本均为当前版本、群聊空闲且已有生成图的情况下，手动诊断一次当前已绑定网页的最后一张已加载生成图。诊断严格只读取已批准的 `lh3.google.com/gg` 图片源，不跟随重定向、不生成新图、不下载到文件、不发送 QQ、不返回图片数据/签名 URL，也不需要新增权限。`IMAGE_READ_DIAG` 中的 `FETCH_REDIRECT` 表示浏览器阻止了重定向，`anonymousStatus` 和 `credentialedStatus` 分别是匿名请求与必要时使用现有登录态的 HTTP 状态；`FETCH_NETWORK` 表示 Fetch 未提供 HTTP 响应，仍须结合浏览器网络错误判断。可通过本机同源 `POST /api/bridge/diagnose-image`，JSON `{}`、请求头 `X-Qunxi-Action: diagnose-generated-image` 及控制台 `Origin` 发起，不接受任何 URL 或文件参数。
+Gemini 图片下载失败时，可在 Gemini 扩展及网页脚本均为当前版本、群聊空闲且已有生成图的情况下，手动诊断一次当前已绑定网页的最后一张已加载生成图。1.0.3 起须接受 `lh3.googleusercontent.com` 主机与非阻断 `webRequest` 权限：原 `lh3.google.com/gg/` 的单次 302 等重定向仅在当前扩展自身发起的精确生成图请求中观察 Location；严格验证目标为 `https://lh3.googleusercontent.com/rd-gg/` 后独立匿名读取一次，不跟随下一跳。无其他主机、浏览器下载或网络拦截权限。诊断不生成新图、不下载到文件、不发送 QQ、不返回图片数据/签名 URL。`IMAGE_READ_DIAG` 的 `FETCH_REDIRECT_OK` 和 `redirectStatus`、`targetStatus` 表明获准的一跳是否成功；无法观察或目标不合规、重复跳转、权限不足分别有固定失败分类。`anonymousStatus` 和 `credentialedStatus` 是原图匿名/必要时登录态的 HTTP 状态；`FETCH_NETWORK` 表示没有可见 HTTP 响应。可通过本机同源 `POST /api/bridge/diagnose-image`，JSON `{}`、请求头 `X-Qunxi-Action: diagnose-generated-image` 及控制台 `Origin` 发起，不接受任何 URL 或文件参数。
 
 ## Muse 后台显示“仍在发送中”
 

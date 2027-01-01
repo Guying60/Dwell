@@ -27,8 +27,8 @@ import { DeliveryReceipts } from '../delivery-receipts.mjs';
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BRIDGE_VERSION = '1.0.2';
-const EXPECTED_EXTENSION_VERSION = '1.0.2';
+const BRIDGE_VERSION = '1.0.3';
+const EXPECTED_EXTENSION_VERSION = '1.0.3';
 const safeVersion = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
 const WS_SUBPROTOCOL = 'gemini-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -42,8 +42,23 @@ const TURN_DIAG_STAGES = new Set([
   'approval_wait','image_settle_wait','image_fetch','reply_finished','reply_deadline','reply_timeout','content_done','content_error',
   'worker_error','daemon_done','daemon_error','daemon_timeout','socket_lost',
 ]);
-const IMAGE_DIAGNOSTIC_CODES = new Set(['OK','SCOPE','PERMISSION','SOURCE','LIMIT','FETCH_REDIRECT','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE']);
-const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY','FETCH_REDIRECT','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE']);
+const IMAGE_DIAGNOSTIC_CODES = new Set(['OK','SCOPE','PERMISSION','SOURCE','LIMIT','FETCH_REDIRECT','FETCH_REDIRECT_OK','FETCH_REDIRECT_UNOBSERVED','FETCH_REDIRECT_AMBIGUOUS','FETCH_REDIRECT_REJECTED','FETCH_REDIRECT_PERMISSION','FETCH_REDIRECT_STALE','FETCH_REDIRECT_CHAIN','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE']);
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY','FETCH_REDIRECT','FETCH_REDIRECT_OK','FETCH_REDIRECT_UNOBSERVED','FETCH_REDIRECT_AMBIGUOUS','FETCH_REDIRECT_REJECTED','FETCH_REDIRECT_PERMISSION','FETCH_REDIRECT_STALE','FETCH_REDIRECT_CHAIN','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE']);
+function addRedirectDiagnostic(target, data) {
+  if (Number.isSafeInteger(data?.redirectStatus) && data.redirectStatus >= 300 && data.redirectStatus <= 399) target.redirectStatus = data.redirectStatus;
+  if (Number.isSafeInteger(data?.targetStatus) && data.targetStatus >= 0 && data.targetStatus <= 599) target.targetStatus = data.targetStatus;
+  if (typeof data?.redirected === 'boolean') target.redirected = data.redirected;
+}
+
+export function formatGeminiImageDiagnostic(data) {
+  const diagnostic = { code: IMAGE_DIAGNOSTIC_CODES.has(data?.code) ? data.code : 'FETCH_TRANSPORT' };
+  if (['selection','permission','fetch'].includes(data?.stage)) diagnostic.stage = data.stage;
+  for (const key of ['anonymousStatus','credentialedStatus']) if (Number.isSafeInteger(data?.[key]) && data[key]>=0 && data[key]<=599) diagnostic[key]=data[key];
+  addRedirectDiagnostic(diagnostic, data);
+  if (['OK','FETCH_REDIRECT_OK'].includes(diagnostic.code) && Number.isSafeInteger(data?.bytes) && data.bytes>=64 && data.bytes<=10*1024*1024) diagnostic.bytes=data.bytes;
+  return diagnostic;
+}
+
 export function formatGeminiTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !TURN_DIAG_STAGES.has(msg.stage)) return null;
   const data = { taskId: msg.taskId, stage: msg.stage };
@@ -54,6 +69,7 @@ export function formatGeminiTurnDiagnostic(msg) {
     if (typeof msg[key] === 'boolean') data[key] = msg[key];
   }
   if (LOG_CODES.has(msg.code)) data.code = msg.code;
+  if (msg.stage === 'image_fetch') addRedirectDiagnostic(data, msg);
   if (['worker_received','content_received'].includes(msg.stage) && safeVersion(msg.version)) data.version = msg.version;
   return 'TURN_DIAG ' + JSON.stringify(data);
 }
@@ -631,10 +647,7 @@ export function createGeminiAgentDaemon({
         if (!extMeta.tabUrl || extMeta.authState !== 'READY' || extMeta.version !== EXPECTED_EXTENSION_VERSION || extMeta.contentVersion !== EXPECTED_EXTENSION_VERSION) {sendJson(res,409,{error:{code:'DIAG_NOT_READY'}});return;}
         try {
           const data=await callExtensionRpc('DIAGNOSE_GENERATED_IMAGE',{nonce:crypto.randomBytes(16).toString('hex')},22000);
-          const diagnostic={code:IMAGE_DIAGNOSTIC_CODES.has(data?.code) ? data.code : 'FETCH_TRANSPORT'};
-          if (['selection','permission','fetch'].includes(data?.stage)) diagnostic.stage=data.stage;
-          for (const key of ['anonymousStatus','credentialedStatus']) if (Number.isSafeInteger(data?.[key]) && data[key]>=0 && data[key]<=599) diagnostic[key]=data[key];
-          if (diagnostic.code==='OK' && Number.isSafeInteger(data?.bytes) && data.bytes>=64 && data.bytes<=10*1024*1024) diagnostic.bytes=data.bytes;
+          const diagnostic = formatGeminiImageDiagnostic(data);
           sendJson(res,200,{ok:true,diagnostic});
         } catch {sendJson(res,503,{error:{code:'FETCH_TRANSPORT'}});}
         return;

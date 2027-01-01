@@ -477,7 +477,7 @@ async function diagnoseBoundGeneratedImage(payload) {
     if (!verified?.ok || verified.nonce !== nonce || verified.instance !== selected.instance || !await current()) return fail('DIAG_STALE');
     if (!await chrome.permissions.contains({origins:['https://lh3.google.com/*']})) return fail('PERMISSION','permission');
     if (!await current()) return fail('DIAG_STALE');
-    const result = await diagnoseGeneratedImage(request);
+    const result = await diagnoseGeneratedImage(request,fetch,{chromeApi:chrome,valid:current});
     return await current() ? result : fail('DIAG_STALE');
   } catch { return fail('FETCH_TRANSPORT'); }
   finally { imageDiagnosisBusy = false; }
@@ -724,10 +724,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: 'PERMISSION' });
         return { ok: false, code: 'permission' };
       }
-      const result = await downloadGeneratedImage(request);
-      if (activeTurnTickers.get(msg.taskId) !== task) return { ok: false, code: 'cancelled' };
+      const boundSocket=socket, boundUrl=sender.url || sender.tab.url;
+      const current = async()=>{
+        if(activeTurnTickers.get(msg.taskId)!==task || socket!==boundSocket || !connected || reloadScheduled)return false;
+        const tab=await chrome.tabs.get(task.tabId);
+        return tab.url===boundUrl && tab.status==='complete' && !tab.frozen && !tab.discarded;
+      };
+      const result = await downloadGeneratedImage(request,fetch,{chromeApi:chrome,valid:current});
+      if (!await current()) return { ok: false, code: 'cancelled' };
       if (result.ok) { task.imageBytes += result.bytes; task.imageCount++; }
-      sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: result.ok ? 'OK' : result.reason || String(result.code || 'fetch').toUpperCase() });
+      sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: result.ok ? (result.redirected ? 'FETCH_REDIRECT_OK' : 'OK') : result.reason || String(result.code || 'fetch').toUpperCase(), ...(result.redirected?{redirected:true}:{}), ...(Number.isInteger(result.redirectStatus)?{redirectStatus:result.redirectStatus}:{}), ...(Number.isInteger(result.targetStatus)?{targetStatus:result.targetStatus}:{}) });
       return result;
     })().then(sendResponse).catch(() => { sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: 'FETCH_TRANSPORT' }); sendResponse({ ok: false, code: 'fetch' }); }).finally(() => { task.imageInFlight = false; });
     return true;
