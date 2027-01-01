@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { BridgeManager, prepareGeminiExtension, prepareMuseExtension } from '../src/bridge-manager.mjs';
 import { createGeminiAgentDaemon } from '../src/gemini-agent-bridge/daemon.mjs';
@@ -56,12 +57,18 @@ test('extension static CSP/Trusted-Types safety gate: zero innerHTML/outerHTML/e
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
   assert.equal(manifest.permissions.includes('cookies'), false);
 
-  // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock
+  // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock + MAIN-world rAF shim
   const bg = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
   const cs = fs.readFileSync(path.join(extDir, 'content-agent.js'), 'utf8');
   assert.match(bg, /type:\s*'TURN_TICK'/);
   assert.match(cs, /msg\.type\s*===\s*'TURN_TICK'/);
   assert.match(cs, /navigator\.locks/);
+  assert.match(cs, /aria-pressed/);
+  assert.match(cs, /mic_off/);
+  assert.ok(
+    manifest.content_scripts.some((s) => s.world === 'MAIN' && s.run_at === 'document_start' && s.js.includes('page-keepalive.js')),
+    'manifest must register MAIN-world page-keepalive.js at document_start',
+  );
 });
 
 test('GeminiAgentDaemon: subprotocol auth, uploads security, non-blocking mid-turn approval, attachments & dom-dump', async (t) => {
@@ -568,12 +575,106 @@ test('Muse extension static CSP/Trusted-Types safety gate: zero innerHTML/outerH
   assert.deepEqual(manifest.host_permissions, ['https://muse.ai/*']);
   assert.equal(manifest.permissions.includes('cookies'), false);
 
-  // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock
+  // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock + MAIN-world rAF shim
   const bg = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
   const cs = fs.readFileSync(path.join(extDir, 'content-muse.js'), 'utf8');
   assert.match(bg, /type:\s*'TURN_TICK'/);
   assert.match(cs, /msg\.type\s*===\s*'TURN_TICK'/);
   assert.match(cs, /navigator\.locks/);
+  assert.ok(
+    manifest.content_scripts.some((s) => s.world === 'MAIN' && s.run_at === 'document_start' && s.js.includes('page-keepalive.js')),
+    'manifest must register MAIN-world page-keepalive.js at document_start',
+  );
+});
+
+test('MAIN-world page-keepalive shim flushes paused rAF and spoofs visibility only during active hidden turns', () => {
+  for (const rel of [
+    'src/gemini-agent-bridge/extension/page-keepalive.js',
+    'src/muse-agent-bridge/extension/page-keepalive.js',
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    let realHidden = true;
+    const winListeners = new Map();
+    const docListeners = new Map();
+    let visChangeEvents = 0;
+
+    function FakeDocument() {}
+    Object.defineProperty(FakeDocument.prototype, 'hidden', {
+      configurable: true,
+      get() { return realHidden; },
+    });
+    Object.defineProperty(FakeDocument.prototype, 'visibilityState', {
+      configurable: true,
+      get() { return realHidden ? 'hidden' : 'visible'; },
+    });
+
+    const doc = new FakeDocument();
+    doc.addEventListener = (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    };
+    doc.dispatchEvent = (evt) => {
+      if (evt.type === 'visibilitychange') visChangeEvents += 1;
+      for (const fn of docListeners.get(evt.type) || []) fn(evt);
+    };
+
+    const nativeRafCalls = [];
+    const win = {
+      requestAnimationFrame: (cb) => {
+        nativeRafCalls.push(cb);
+        return nativeRafCalls.length;
+      },
+      cancelAnimationFrame: () => {},
+      addEventListener: (type, fn) => {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      dispatchEvent: (evt) => {
+        for (const fn of winListeners.get(evt.type) || []) fn(evt);
+      },
+    };
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      Document: FakeDocument,
+      Event: class FakeEvent { constructor(type) { this.type = type; } },
+      performance: { now: () => 1234.5 },
+      setTimeout,
+      clearTimeout,
+      globalThis: {},
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(src, sandbox);
+
+    // Idle hidden tab: real hidden state preserved
+    assert.equal(doc.hidden, true);
+    assert.equal(doc.visibilityState, 'hidden');
+
+    // Queue rAF while hidden (native rAF would be paused at 0 FPS by Chromium)
+    let flushedTs = 0;
+    win.requestAnimationFrame((ts) => { flushedTs = ts; });
+    assert.equal(flushedTs, 0);
+
+    // Turn starts -> document appears visible & queued rAF flushes immediately
+    win.dispatchEvent(new sandbox.Event('__qq_hub_turn_start__'));
+    assert.equal(doc.hidden, false);
+    assert.equal(doc.visibilityState, 'visible');
+    assert.equal(flushedTs, 1234.5);
+    assert.equal(visChangeEvents, 1);
+
+    // Subsequent rAF queued mid-turn flushes on Service Worker TURN_TICK -> __qq_hub_flush_raf__
+    let secondFlushed = false;
+    win.requestAnimationFrame(() => { secondFlushed = true; });
+    assert.equal(secondFlushed, false);
+    win.dispatchEvent(new sandbox.Event('__qq_hub_flush_raf__'));
+    assert.equal(secondFlushed, true);
+
+    // Turn ends -> real hidden state restored
+    win.dispatchEvent(new sandbox.Event('__qq_hub_turn_end__'));
+    assert.equal(doc.hidden, true);
+    assert.equal(doc.visibilityState, 'hidden');
+  }
 });
 
 test('Muse anchored turn capture regression: ignores late-hydrated stale history & isolates reply after new user message', () => {

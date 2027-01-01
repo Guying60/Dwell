@@ -62,6 +62,12 @@
     }
   }
 
+  function notifyPageKeepalive(eventName) {
+    try {
+      window.dispatchEvent(new Event(eventName));
+    } catch {}
+  }
+
   function acquireActiveTurnLock() {
     let release = () => {};
     try {
@@ -101,7 +107,21 @@
   function cleanButtonLabel(el) {
     const aria = (el.getAttribute('aria-label') || '').trim();
     const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    // Material Symbols buttons render icon ligature text (e.g. "mic", "plus"); prefer aria-label
+    if (aria && (!text || /^[a-z0-9_]+$/.test(text))) return aria;
     return text || aria;
+  }
+
+  function buttonDescriptor(el) {
+    return [
+      el.getAttribute('aria-label') || '',
+      el.getAttribute('title') || '',
+      el.getAttribute('data-testid') || '',
+      el.getAttribute('data-test-id') || '',
+      (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
+    ]
+      .filter(Boolean)
+      .join(' ');
   }
 
   function stableHash(str) {
@@ -173,7 +193,7 @@
     return String(input.innerText || input.textContent || '');
   }
 
-  function setInputValue(input, text) {
+  async function setInputValue(input, text) {
     input.focus();
     if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
       const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -185,7 +205,7 @@
       return;
     }
 
-    // contenteditable / Lexical / Quill
+    // Clear existing content in contenteditable / Lexical / Quill
     try {
       const sel = window.getSelection();
       const range = document.createRange();
@@ -193,14 +213,47 @@
       sel?.removeAllRanges();
       sel?.addRange(range);
       document.execCommand('delete', false);
+    } catch {}
+
+    // 1. Prefer synthetic ClipboardEvent('paste'): works in background tabs on Lexical
+    //    without window focus and updates Lexical EditorState so Send replaces Dictate (mic).
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      notifyPageKeepalive('__qq_hub_flush_raf__');
+      await sleepUnthrottled(100);
+      if (readInputValue(input).trim()) return;
+    } catch {}
+
+    // 2. Fallback: execCommand('insertText')
+    try {
+      input.focus();
       const inserted = document.execCommand('insertText', false, text);
-      if (inserted && readInputValue(input).trim()) {
-        return;
-      }
-      input.textContent = text;
-    } catch {
-      input.textContent = text;
-    }
+      notifyPageKeepalive('__qq_hub_flush_raf__');
+      await sleepUnthrottled(100);
+      if (inserted && readInputValue(input).trim()) return;
+    } catch {}
+
+    // 3. Fallback: beforeinput + direct textContent
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      input.dispatchEvent(
+        new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertFromPaste',
+          data: text,
+          dataTransfer: dt,
+        }),
+      );
+      notifyPageKeepalive('__qq_hub_flush_raf__');
+      await sleepUnthrottled(80);
+      if (readInputValue(input).trim()) return;
+    } catch {}
+
+    input.textContent = text;
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
   }
 
@@ -223,29 +276,40 @@
     }
   }
 
+  const NON_SEND_BUTTON_RE =
+    /\b(?:mic|mic_off|plus|add|menu|dictat\w*|microphone|voice|audio|attach|upload|stop|cancel|close|keyboard_voice)\b|open input menu|add file|停止|语音|麦克风|听写|上传|附件/i;
+  const SEND_ICON_TEXT_RE = /^(?:send|arrow_upward|north|arrow_up|发送|提交)$/i;
+
+  function isExcludedComposerButton(btn) {
+    if (!isEnabledButton(btn)) return true;
+    // Dictate / mic buttons are toggle buttons with aria-pressed
+    if (btn.hasAttribute('aria-pressed')) return true;
+    return NON_SEND_BUTTON_RE.test(buttonDescriptor(btn));
+  }
+
   function findSendButton(composerRoot) {
     const scope = composerRoot || document;
     const directSelectors = [
       'button[aria-label*="Send message" i]',
       'button[aria-label="Send" i]',
+      'button[aria-label*="Submit" i]',
       'button[aria-label*="发送"]',
+      'button[aria-label*="提交"]',
       'button.send-button',
       'button[type="submit"]',
     ];
     for (const sel of directSelectors) {
-      const btn = Array.from(scope.querySelectorAll(sel)).find(isEnabledButton);
+      const btn = Array.from(scope.querySelectorAll(sel)).find((b) => !isExcludedComposerButton(b));
       if (btn) return btn;
     }
     if (composerRoot) {
-      const candidates = Array.from(composerRoot.querySelectorAll('button')).filter((b) => {
-        if (!isEnabledButton(b)) return false;
-        const lbl = cleanButtonLabel(b);
-        if (/open input menu|attach|upload|add file|microphone|voice|dictat|stop|停止|语音|麦克风/i.test(lbl)) {
-          return false;
-        }
-        return true;
+      // Only accept explicit send icon ligatures (never blindly click unknown buttons like "mic"/"plus")
+      const byIcon = Array.from(composerRoot.querySelectorAll('button')).find((b) => {
+        if (isExcludedComposerButton(b)) return false;
+        const rawText = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+        return SEND_ICON_TEXT_RE.test(rawText);
       });
-      if (candidates.length > 0) return candidates[candidates.length - 1];
+      if (byIcon) return byIcon;
     }
     return null;
   }
@@ -855,6 +919,7 @@
 
   async function runTurn({ taskId, prompt, files = [], timeoutMs = 240_000 }) {
     const releaseLock = acquireActiveTurnLock();
+    notifyPageKeepalive('__qq_hub_turn_start__');
     let lastMutWake = 0;
     const turnObserver = new MutationObserver(() => {
       const now = Date.now();
@@ -902,27 +967,36 @@
       }
 
       if (prompt) {
-        setInputValue(input, prompt);
-        await sleepUnthrottled(200, ctrl.signal);
+        await setInputValue(input, prompt);
+        await sleepUnthrottled(150, ctrl.signal);
       }
 
-      // Submit via Enter first, or click Send button if input did not clear
-      const sendBtn = findSendButton(composerRoot);
+      // Wait briefly for Lexical/React to swap Dictate (mic) -> Send button
+      let sendBtn = null;
+      const sendWaitEnd = Date.now() + 1200;
+      while (Date.now() < sendWaitEnd) {
+        notifyPageKeepalive('__qq_hub_flush_raf__');
+        sendBtn = findSendButton(composerRoot);
+        if (sendBtn) break;
+        await waitNextTick(150, ctrl.signal);
+      }
+
       if (sendBtn) {
         reliableClick(sendBtn);
       } else {
         input.focus();
-        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
-        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
       }
 
       // Verify submission left the composer; fallback to alternate send action
       await sleepUnthrottled(500, ctrl.signal);
       if (prompt && readInputValue(input).trim() === prompt.trim()) {
+        notifyPageKeepalive('__qq_hub_flush_raf__');
         const retryBtn = findSendButton(composerRoot);
         if (retryBtn) reliableClick(retryBtn);
         else {
-          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
         }
       }
 
@@ -961,6 +1035,7 @@
       return errPayload;
     } finally {
       turnObserver.disconnect();
+      notifyPageKeepalive('__qq_hub_turn_end__');
       releaseLock();
       if (activeTaskId === taskId) {
         activeAbortController = null;
@@ -1047,6 +1122,7 @@
     if (!msg || typeof msg !== 'object') return false;
 
     if (msg.type === 'TURN_TICK') {
+      notifyPageKeepalive('__qq_hub_flush_raf__');
       wakeTurnWaiter();
       sendResponse({ ok: true });
       return false;

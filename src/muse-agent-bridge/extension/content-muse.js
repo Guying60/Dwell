@@ -82,6 +82,12 @@
     }
   }
 
+  function notifyPageKeepalive(eventName) {
+    try {
+      window.dispatchEvent(new Event(eventName));
+    } catch {}
+  }
+
   function acquireActiveTurnLock() {
     let release = () => {};
     try {
@@ -337,9 +343,14 @@
     const slot = scope.querySelector(SELECTORS.actionSlot);
     if (slot) {
       const slotBtns = Array.from(slot.querySelectorAll('button')).filter((b) => {
-        if (!isEnabledButton(b) || b.matches(SELECTORS.stopButton)) return false;
-        const lbl = cleanButtonLabel(b);
-        return !IGNORE_SEND_BTN_RE.test(lbl);
+        if (!isEnabledButton(b) || b.matches(SELECTORS.stopButton) || b.hasAttribute('aria-pressed')) return false;
+        const descriptor = [
+          cleanButtonLabel(b),
+          b.getAttribute('aria-label') || '',
+          b.getAttribute('data-pel-click') || '',
+          b.getAttribute('title') || '',
+        ].join(' ');
+        return !IGNORE_SEND_BTN_RE.test(descriptor);
       });
       if (slotBtns.length > 0) return slotBtns[slotBtns.length - 1];
     }
@@ -882,6 +893,7 @@
     activeTaskId = taskId;
 
     const releaseLock = acquireActiveTurnLock();
+    notifyPageKeepalive('__qq_hub_turn_start__');
     let lastMutWake = 0;
     const turnObserver = new MutationObserver(() => {
       const now = Date.now();
@@ -924,6 +936,7 @@
       }
       if (prompt) {
         await setInputValue(input, prompt);
+        notifyPageKeepalive('__qq_hub_flush_raf__');
         await sleepUnthrottled(180, ctrl.signal);
       }
 
@@ -1062,6 +1075,7 @@
       return errPayload;
     } finally {
       turnObserver.disconnect();
+      notifyPageKeepalive('__qq_hub_turn_end__');
       releaseLock();
       if (activeTaskId === taskId) {
         activeAbortController = null;
@@ -1136,6 +1150,7 @@
     if (!msg || typeof msg !== 'object') return false;
 
     if (msg.type === 'TURN_TICK') {
+      notifyPageKeepalive('__qq_hub_flush_raf__');
       wakeTurnWaiter();
       sendResponse({ ok: true });
       return false;

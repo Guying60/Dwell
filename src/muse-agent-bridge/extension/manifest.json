@@ -26,6 +26,16 @@
         "https://muse.ai/*"
       ],
       "js": [
+        "page-keepalive.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
         "content-muse.js"
       ],
       "run_at": "document_idle"

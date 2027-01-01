@@ -26,6 +26,16 @@
         "https://gemini.google.com/*"
       ],
       "js": [
+        "page-keepalive.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
         "content-agent.js"
       ],
       "run_at": "document_idle"
