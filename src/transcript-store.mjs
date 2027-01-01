@@ -45,6 +45,8 @@ export class TranscriptStore {
       this._insert = this.db.prepare('INSERT INTO history(owner, group_id, delivery_id, pending, entry) VALUES (?, ?, ?, ?, ?)');
       this._update = this.db.prepare('UPDATE history SET entry = ?, pending = ? WHERE seq = ?');
       this._latest = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? ORDER BY seq DESC LIMIT ?');
+      this._hasAny = this.db.prepare('SELECT 1 FROM history WHERE owner = ? AND group_id = ? LIMIT 1');
+      this._hasMore = this.db.prepare('SELECT 1 FROM history WHERE owner = ? AND group_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?');
       this._before = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?');
       this._find = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND delivery_id = ?');
       this._pending = this.db.prepare('SELECT seq, entry FROM history WHERE pending = 1 AND seq > ? ORDER BY seq ASC LIMIT 100');
@@ -147,6 +149,17 @@ export class TranscriptStore {
 
   page({ before = null, limit = 80 } = {}) {
     return this._read(Math.max(1, Math.min(PAGE_LIMIT, Number(limit) || 80)), before);
+  }
+
+  compactMeta(limit = 80) {
+    const { ownerQq, groupId } = this._scope();
+    const bounded = Math.max(1, Math.min(PAGE_LIMIT, Number(limit) || 80));
+    const hasAny = Boolean(this._hasAny.get(ownerQq, groupId));
+    return {
+      isEmpty: !hasAny,
+      hasMore: hasAny ? Boolean(this._hasMore.get(ownerQq, groupId, bounded)) : false,
+      historyVersion: this.historyVersion,
+    };
   }
 
   // A bounded, forward-only export snapshot. New appends beyond the first high

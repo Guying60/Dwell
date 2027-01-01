@@ -281,13 +281,14 @@ export function createHubServer({
       onEnableDockerBind,
     });
 
-  const buildState = (state = orchestrator.getState()) => {
+  const buildState = (state = null, { includeTranscript = true } = {}) => {
+    const base = state || orchestrator.getState({ includeTranscript });
     const bridgeProcs = bridgeManager ? bridgeManager.getStatus() : {};
     const pendingBlocker = shutdownRequested ? '中枢正在关闭' : pendingSimulation.size ? '正在接收网页消息，请等待消息接收状态确认' : null;
-    const controlBlockers = Object.fromEntries([...controlActions].map(action => [action, pendingBlocker || state.runtime?.control_blockers?.[action] || null]));
+    const controlBlockers = Object.fromEntries([...controlActions].map(action => [action, pendingBlocker || base.runtime?.control_blockers?.[action] || null]));
     return {
-      ...state,
-      runtime: { ...state.runtime, control_blockers: controlBlockers },
+      ...base,
+      runtime: { ...base.runtime, control_blockers: controlBlockers },
       avatars: buildAvatarsState(),
       bridge_procs: bridgeProcs,
       setup: setup.getStatus(bridgeProcs),
@@ -296,7 +297,25 @@ export function createHubServer({
 
   const broadcastSse = (event) => {
     if (!sseClients.size) return;
-    const state = event.type === 'state' ? buildState(event.payload) : null;
+    let state = null;
+    let fullState = null;
+    if (event.type === 'state') {
+      if (event.payload) {
+        state = buildState(event.payload);
+        fullState = state;
+      } else {
+        const currentScope = `${cfg.qq.owner_qq}:${cfg.qq.group_id}`;
+        let needsFull = false;
+        for (const meta of sseClients.values()) {
+          if (!meta.compact || meta.scopeKey !== currentScope) {
+            needsFull = true;
+            break;
+          }
+        }
+        state = buildState(null, { includeTranscript: needsFull });
+        if (needsFull) fullState = state;
+      }
+    }
     let fullFrame;
     let compactFrame;
     for (const [res, meta] of sseClients) {
@@ -304,11 +323,13 @@ export function createHubServer({
         const scopeKey = state ? String(state.qq.owner_qq) + ':' + String(state.qq.group_id) : null;
         const newScope = scopeKey !== null && meta.scopeKey !== scopeKey;
         if (scopeKey !== null) meta.scopeKey = scopeKey;
-        if (meta.compact && state?.transcript?.length && !newScope) {
+        const isEmptyTranscript = Array.isArray(state?.transcript) && state.transcript.length === 0;
+        if (meta.compact && state && !isEmptyTranscript && !newScope) {
           compactFrame ??= sseFrame({ type: 'state', payload: { ...state, transcript: undefined } });
           res.write(compactFrame);
         } else {
-          fullFrame ??= sseFrame(state ? { type: 'state', payload: state } : event);
+          if (state && !fullState) fullState = buildState(null, { includeTranscript: true });
+          fullFrame ??= sseFrame(state ? { type: 'state', payload: fullState } : event);
           res.write(fullFrame);
         }
       } catch {
