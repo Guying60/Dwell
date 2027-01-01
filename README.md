@@ -118,7 +118,7 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
 ### 2. 启动中枢
 
 ```bash
-git clone https://github.com/Guying60/qunxi.git Dwell
+git clone https://github.com/Guying60/Dwell.git Dwell
 cd Dwell
 npm start
 ```
