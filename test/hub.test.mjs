@@ -1033,3 +1033,88 @@ test('LuckyLilliaBot Docker helper: writes webui/auth tokens and surfaces real p
   ].join('\n');
   assert.match(extractDockerError(stderr, 1), /pull access denied/);
 });
+
+test('GroupOrchestrator prompt tiers: general owner follow-up omits [PASS], single-mention follow-up & pure bot-to-bot keep [PASS]', async (t) => {
+  const captured = [];
+  const onebot = Object.assign(new EventEmitter(), {
+    getStatus: () => ({}),
+    isConnected: () => false,
+    async sendGroupMessage() {
+      return { message_id: Date.now() };
+    },
+  });
+  const makeBridge = (agentKey, replies) => ({
+    isBusy: false,
+    lastHealth: { ok: true, detail: 'ok' },
+    async sendTurn(prompt) {
+      captured.push({ agentKey, prompt });
+      const text = replies.shift() ?? '[PASS]';
+      return { text, images: [], needsApproval: false };
+    },
+  });
+
+  const museReplies = [
+    '好，不急，玛你慢慢修。',
+    '[PASS]',
+    '我这就去查。',
+    '[PASS]',
+  ];
+  const geminiReplies = [
+    '行，你慢慢弄，我这边等着。',
+    '顺便提醒下可以先看日志。',
+  ];
+
+  const orchestrator = new GroupOrchestrator({
+    config: {
+      qq: { group_id: 999, owner_qq: 1001, owner_name: '玛' },
+      agents: {
+        muse: { display_name: '八千代', qq: 2001, aliases: ['八千代', 'muse'] },
+        gemini: { display_name: 'Gemini', qq: 2002, aliases: ['gemini'] },
+      },
+      routing: {
+        paused: false,
+        default_first_responder: 'muse',
+        proactive_bot_to_bot: true,
+        max_bot_hops: 3,
+        debounce_ms: 0,
+        send_delay_min_ms: 0,
+        send_delay_max_ms: 0,
+      },
+    },
+    onebot,
+    bridges: {
+      muse: makeBridge('muse', museReplies),
+      gemini: makeBridge('gemini', geminiReplies),
+    },
+  });
+  t.after(() => orchestrator.stop());
+
+  // 1. General owner message (no @mention): Muse answers first, Gemini follows without [PASS], then Muse gets pure bot-to-bot with [PASS]
+  await orchestrator.handleSimulatedOwnerMessage('别急 等我修');
+  assert.equal(captured.length, 3);
+  assert.equal(captured[0].agentKey, 'muse');
+  assert.doesNotMatch(captured[0].prompt, /\[PASS\]/);
+
+  assert.equal(captured[1].agentKey, 'gemini');
+  assert.match(captured[1].prompt, /玛 刚在群里发的新消息，八千代 先回了一句，这一轮你还没说过话/);
+  assert.doesNotMatch(captured[1].prompt, /\[PASS\]/);
+
+  assert.equal(captured[2].agentKey, 'muse');
+  assert.match(captured[2].prompt, /上面是 Gemini 在群里刚发的新消息/);
+  assert.match(captured[2].prompt, /\[PASS\]/);
+
+  // 2. Single-agent mention: Muse answers first, Gemini follow-up keeps [PASS] because owner directed to Muse, then Muse gets pure bot-to-bot
+  captured.length = 0;
+  await orchestrator.handleSimulatedOwnerMessage('八千代 帮我查一下这个');
+  assert.equal(captured.length, 3);
+  assert.equal(captured[0].agentKey, 'muse');
+  assert.doesNotMatch(captured[0].prompt, /\[PASS\]/);
+
+  assert.equal(captured[1].agentKey, 'gemini');
+  assert.match(captured[1].prompt, /玛 在群里点名和 八千代 的对话，八千代 已先回复/);
+  assert.match(captured[1].prompt, /\[PASS\]/);
+
+  assert.equal(captured[2].agentKey, 'muse');
+  assert.match(captured[2].prompt, /上面是 Gemini 在群里刚发的新消息/);
+  assert.match(captured[2].prompt, /\[PASS\]/);
+});
