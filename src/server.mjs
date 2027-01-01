@@ -23,8 +23,8 @@ function isLoopbackAddress(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-function isLocalReloadRequest(req) {
-  if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers['x-qunxi-action'] !== 'reload-extension') return false;
+function isLocalActionRequest(req, action) {
+  if (!isLoopbackAddress(req.socket.remoteAddress) || req.headers['x-qunxi-action'] !== action) return false;
   if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') return false;
   if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return false;
   try {
@@ -511,10 +511,22 @@ export function createHubServer({
           if (img?.dataUrl) savedImages.push(mediaStore.saveDataUrl(img.dataUrl, img.filename));
         }
       }
-      orchestrator.handleSimulatedOwnerMessage(text, savedImages).catch((err) => {
-        orchestrator.recordSystemNotice(`模拟发送异常: ${err.message}`, 'error');
+      const id = await new Promise((resolve, reject) => {
+        orchestrator.handleSimulatedOwnerMessage(text, savedImages, resolve).then(() => resolve(null), err => {
+          orchestrator.recordSystemNotice(`模拟发送异常: ${err.message}`, 'error');
+          reject(err);
+        });
       });
-      sendJson(res, 200, { ok: true, images: savedImages });
+      sendJson(res, 200, { ok: true, id, images: savedImages });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/messages/retry') {
+      if (!isLocalActionRequest(req, 'retry-message')) throw new HttpError(403, '仅允许本机同源控制台重试消息');
+      const body = await readJsonBody(req);
+      if (!body || Object.keys(body).length !== 3 || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(body.id || '') || !['muse', 'gemini'].includes(body.agent) || !Number.isSafeInteger(body.attempt) || body.attempt < 0) throw new HttpError(400, '无效的消息重试请求');
+      try { sendJson(res, 200, orchestrator.retryOwnerMessage(body.id, body.agent, body.attempt)); }
+      catch (err) { throw new HttpError(409, err.message); }
       return;
     }
 
@@ -530,7 +542,7 @@ export function createHubServer({
 
     if (method === 'POST' && pathname === '/api/bridge/reload-extension') {
       // Docker reverse WS needs an all-interface listener, but extension reload is a local UI action only.
-      if (!isLocalReloadRequest(req)) throw new HttpError(403, '仅允许本机同源控制台重载浏览器扩展');
+      if (!isLocalActionRequest(req, 'reload-extension')) throw new HttpError(403, '仅允许本机同源控制台重载浏览器扩展');
       const body = await readJsonBody(req);
       if (!body || Object.keys(body).length !== 1 || !['muse', 'gemini'].includes(body.agent)) throw new HttpError(400, '仅支持内置 Muse / Gemini 扩展');
       const key = body.agent;

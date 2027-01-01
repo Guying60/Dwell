@@ -272,11 +272,11 @@ function emitTaskDoneOnce(taskId, payload) {
   sendWs({ type: 'TASK_DONE', taskId, ...payload });
 }
 
-function emitTaskErrorOnce(taskId, code, error) {
+function emitTaskErrorOnce(taskId, code, error, deliveryState) {
   stopTurnTicker(taskId);
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   deliveredTaskIds.add(taskId);
-  sendWs({ type: 'TASK_ERROR', taskId, code, error });
+  sendWs({ type: 'TASK_ERROR', taskId, code, error, deliveryState });
 }
 
 function scheduleReconnect() {
@@ -468,13 +468,17 @@ async function handleDaemonMessage(raw) {
   if (msg.type === 'RUN_TURN') {
     if (await recoverReloadBinding()) sendReloadReadyHello();
     if (reloadScheduled || reloadBinding) {
-      emitTaskErrorOnce(msg.taskId, 'RELOAD_BUSY', '扩展尚未完成重载，请勿重复发送');
+      emitTaskErrorOnce(msg.taskId, 'RELOAD_BUSY', '扩展尚未完成重载，请勿重复发送', 'not_sent');
       return;
     }
     const { taskId, prompt, files, timeoutMs } = msg;
+    let contentDispatched = false;
     try {
       const tab = await findGeminiTab({ openIfMissing: true });
+      if (tab.frozen) throw Object.assign(new Error('Gemini page frozen'), { code: 'TAB_FROZEN' });
+      if (deliveredTaskIds.has(taskId)) return;
       startTurnTicker(taskId, tab.id, timeoutMs);
+      contentDispatched = true;
       const res = await sendToTabContent(tab.id, {
         type: 'RUN_TURN',
         taskId,
@@ -483,7 +487,7 @@ async function handleDaemonMessage(raw) {
         timeoutMs: Number(timeoutMs) || 240000,
       });
       if (!res || res.ok === false) {
-        emitTaskErrorOnce(taskId, res?.code || 'TASK_ERROR', res?.error || 'Gemini Agent 页面执行失败');
+        emitTaskErrorOnce(taskId, res?.code || 'TASK_ERROR', res?.error || 'Gemini Agent 页面执行失败', res?.deliveryState);
         return;
       }
       activeTabInfo = {
@@ -494,6 +498,7 @@ async function handleDaemonMessage(raw) {
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
       emitTaskDoneOnce(taskId, {
+        deliveryState: res.deliveryState,
         text: res.text || '',
         attachments: Array.isArray(res.attachments) ? res.attachments : [],
         imageCapture: res.imageCapture,
@@ -503,7 +508,7 @@ async function handleDaemonMessage(raw) {
         pageMode: activeTabInfo.pageMode,
       });
     } catch (err) {
-      emitTaskErrorOnce(taskId, 'EXTENSION_EXEC_ERROR', String(err?.message || err));
+      emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err), contentDispatched ? 'unknown' : 'not_sent');
     } finally {
       stopTurnTicker(taskId);
     }
@@ -659,8 +664,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })().then(sendResponse).catch(() => sendResponse({ ok: false, code: 'fetch' })).finally(() => { task.imageInFlight = false; });
     return true;
   }
+  if (msg?.type === 'CONTENT_TURN_DELIVERY' && msg.state === 'anchored' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id) {
+    sendWs({ type: 'TURN_DELIVERY', taskId: msg.taskId, state: 'anchored' });
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg?.type === 'CONTENT_TASK_DONE' && msg.taskId) {
     const tab = sender?.tab;
+    const deliveryState = activeTurnTickers.get(msg.taskId)?.tabId === tab?.id && tab?.id != null ? msg.deliveryState : undefined;
     if (tab?.id != null) {
       activeTabInfo = {
         tabId: tab.id,
@@ -671,9 +682,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (Array.isArray(msg.approvals)) cachedApprovals = msg.approvals;
     if (msg.ok === false) {
-      emitTaskErrorOnce(msg.taskId, msg.code || 'TASK_ERROR', msg.error || 'Gemini Agent 页面执行失败');
+      emitTaskErrorOnce(msg.taskId, msg.code || 'TASK_ERROR', msg.error || 'Gemini Agent 页面执行失败', deliveryState);
     } else {
       emitTaskDoneOnce(msg.taskId, {
+        deliveryState,
         text: msg.text || '',
         attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
         imageCapture: msg.imageCapture,

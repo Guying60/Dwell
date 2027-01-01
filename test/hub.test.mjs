@@ -539,6 +539,10 @@ test('multimodal images: OpenAI image_url for Muse, /v1/uploads + attachment rep
       res.writeHead(200, { 'Content-Type': 'image/png' });
       return res.end(TINY_PNG);
     }
+    if (req.method !== 'POST') {
+      res.writeHead(404);
+      return res.end();
+    }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
@@ -859,7 +863,8 @@ test('regressions: dedup consecutive identical msgs, text+image self-echo, epoch
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  // 1. Human sends msg A, then msg B while Muse is still thinking on A -> A must NOT be lost!
+  // 1. A first reply was superseded by B. A remains in history, but without a native receipt
+  // its possible submission must not be automatically replayed into Muse with B.
   const p1 = orchestrator.handleSimulatedOwnerMessage('第一条消息A');
   await waitUntil(() => releaseFirstTurn !== null, 'first turn in flight');
   const p2 = orchestrator.handleSimulatedOwnerMessage('第二条消息B');
@@ -867,7 +872,8 @@ test('regressions: dedup consecutive identical msgs, text+image self-echo, epoch
   await Promise.all([p1, p2]);
 
   assert.equal(musePrompts.length, 2);
-  assert.match(musePrompts[1], /第一条消息A/);
+  assert.doesNotMatch(musePrompts[1], /第一条消息A/);
+  assert.equal(orchestrator.transcript.find(m => m.text === '第一条消息A').deliveries.muse.state, 'unknown');
   assert.match(musePrompts[1], /第二条消息B/);
 
   // 2. max_bot_hops === 0 must NOT emit any warn circuit-breaker system notice

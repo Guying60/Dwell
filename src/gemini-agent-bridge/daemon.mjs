@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
+import { DeliveryReceipts } from '../delivery-receipts.mjs';
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -194,6 +195,7 @@ export function createGeminiAgentDaemon({
     lastPongAt: 0,
   };
   let cachedApprovals = [];
+  const receipts = new DeliveryReceipts({ onChange: receipt => logger(`DELIVERY_RECEIPT ${JSON.stringify(receipt)}`) });
   let activeTurn = null; // { taskId, resolve, reject, timer, onDelta }
   let turnQueue = Promise.resolve();
   let queuedTurns = 0;
@@ -301,6 +303,12 @@ export function createGeminiAgentDaemon({
     }
     extMeta.lastSeenAt = Date.now();
 
+    // Only the extension's content-side explicit native user-message proof counts.
+    if (msg.type === 'TURN_DELIVERY' && msg.state === 'anchored') {
+      receipts.byTaskUpdate(msg.taskId, 'anchored');
+      return;
+    }
+
     if (msg.type === 'HELLO') {
       if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true) {
         reloadPending = false;
@@ -345,6 +353,11 @@ export function createGeminiAgentDaemon({
         pending.resolve(msg.data ?? {});
       }
       return;
+    }
+
+    if (msg.type === 'TASK_DONE' || msg.type === 'TASK_ERROR') {
+      const state = msg.deliveryState === 'anchored' ? 'anchored' : msg.type === 'TASK_ERROR' && msg.deliveryState === 'not_sent' ? 'not_sent' : 'unknown';
+      receipts.byTaskUpdate(msg.taskId, state, msg.code);
     }
 
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
@@ -392,17 +405,22 @@ export function createGeminiAgentDaemon({
     }
   }
 
-  function runTurnSerial(prompt, files, timeoutMs) {
+  function runTurnSerial(prompt, files, timeoutMs, receipt) {
     if (Date.now() < reloadUntil) return Promise.reject(Object.assign(new Error('扩展正在重新加载'), { statusCode: 409, code: 'RELOAD_BUSY' }));
     queuedTurns += 1;
-    const task = turnQueue.then(() => executeTurn(prompt, files, timeoutMs));
+    const task = turnQueue.then(() => executeTurn(prompt, files, timeoutMs, receipt));
     turnQueue = task.catch(() => {});
     return task.finally(() => { queuedTurns -= 1; });
   }
 
-  function executeTurn(prompt, files, timeoutMs) {
+  function executeTurn(prompt, files, timeoutMs, receipt) {
     return new Promise((resolve, reject) => {
       const taskId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      if (!extConn || extConn.readyState !== 'OPEN') {
+        receipts.update(receipt, 'not_sent', 'EXTENSION_DISCONNECTED');
+      } else {
+        receipts.bind(receipt, taskId);
+      }
       try {
         sendToExtension({
           type: 'RUN_TURN',
@@ -495,6 +513,7 @@ export function createGeminiAgentDaemon({
 
     const { method } = req;
     const { pathname } = url;
+    let receipt = null;
 
     try {
       if (method === 'GET' && (pathname === '/health' || pathname === '/')) {
@@ -518,6 +537,13 @@ export function createGeminiAgentDaemon({
       }
 
       if (!requireAuth(req, res)) return;
+
+      if (method === 'GET' && pathname === '/v1/turn-status') {
+        const id = url.searchParams.get('request_id');
+        const status = receipts.status(receipts.get(id));
+        sendJson(res, status ? 200 : 404, status || { error: { code: 'RECEIPT_UNAVAILABLE', message: 'Delivery receipt unavailable' } });
+        return;
+      }
 
       if (method === 'POST' && pathname === '/v1/bridge/reload-extension') {
         if (!token) { sendJson(res, 503, { error: { code: 'AUTH_REQUIRED', message: '必须配置桥接身份验证' } }); return; }
@@ -627,16 +653,18 @@ export function createGeminiAgentDaemon({
 
       if (method === 'POST' && pathname === '/v1/chat/completions') {
         const body = await readJsonBody(req);
+        receipt = receipts.register(body.delivery_request_id);
         const { prompt, inlineImages } = extractPromptAndInlineImages(body);
         const uploadedFiles = uploadStore.resolveMany(body.file_ids);
         const files = [...uploadedFiles, ...inlineImages].slice(0, 4);
         if (!prompt && files.length === 0) {
-          sendJson(res, 400, { error: { message: 'Prompt or image is required' } });
+          receipts.update(receipt, 'not_sent', 'EMPTY_PROMPT');
+          sendJson(res, 400, { error: { message: 'Prompt or image is required' }, ...(receipt ? { delivery_status: receipts.status(receipt) } : {}) });
           return;
         }
 
         const timeoutMs = Math.max(15_000, Math.min(600_000, Number(body.timeout_ms || 240_000)));
-        const result = await runTurnSerial(prompt, files, timeoutMs);
+        const result = await runTurnSerial(prompt, files, timeoutMs, receipt);
         const attachments = persistReplyAttachments(result.attachments);
         const capture = result.imageCapture;
         if (capture && (capture.candidates > 0 || capture.unanchored > 0)) {
@@ -652,6 +680,7 @@ export function createGeminiAgentDaemon({
         sendJson(res, 200, {
           id: `chatcmpl-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
           object: 'chat.completion',
+          ...(receipt ? { delivery_status: receipts.status(receipt) } : {}),
           created: Math.floor(Date.now() / 1000),
           model,
           choices: [
@@ -744,7 +773,10 @@ export function createGeminiAgentDaemon({
       sendJson(res, 404, { error: { message: `Unknown route: ${method} ${pathname}` } });
     } catch (err) {
       const status = Number(err?.statusCode) || 500;
+      if (receipt && receipt.state === 'dispatching') receipts.update(receipt, receipt.task_id ? 'unknown' : 'not_sent', err?.code);
+      const deliveryStatus = err?.deliveryStatus || receipts.status(receipt);
       sendJson(res, status, {
+        ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
         error: {
           message: err?.message || String(err),
           code: err?.code || null,

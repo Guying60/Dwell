@@ -321,12 +321,12 @@ function emitTaskDoneOnce(taskId, payload) {
   sendWs({ type: 'TASK_DONE', taskId, ...payload });
 }
 
-function emitTaskErrorOnce(taskId, code, error) {
+function emitTaskErrorOnce(taskId, code, error, deliveryState) {
   stopTurnTicker(taskId);
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   deliveredTaskIds.add(taskId);
   if (deliveredTaskIds.size > 30) deliveredTaskIds.delete(deliveredTaskIds.values().next().value);
-  sendWs({ type: 'TASK_ERROR', taskId, code, error });
+  sendWs({ type: 'TASK_ERROR', taskId, code, error, deliveryState });
 }
 
 function scheduleReconnect() {
@@ -524,11 +524,12 @@ async function handleDaemonMessage(raw) {
   if (msg.type === 'RUN_TURN') {
     if (await recoverReloadBinding()) sendReloadReadyHello();
     if (reloadScheduled || reloadBinding) {
-      emitTaskErrorOnce(msg.taskId, 'RELOAD_BUSY', '扩展尚未完成重载，请勿重复发送');
+      emitTaskErrorOnce(msg.taskId, 'RELOAD_BUSY', '扩展尚未完成重载，请勿重复发送', 'not_sent');
       return;
     }
     const { taskId, prompt, files, timeoutMs, chat, newThread } = msg;
     diagnose(taskId, 'worker_received');
+    let contentDispatched = false;
     try {
       const targetUrl = resolveTargetThreadUrl(chat);
       const tab = await findMuseTab({ openIfMissing: true, targetUrl });
@@ -542,6 +543,7 @@ async function handleDaemonMessage(raw) {
       if (!ready?.ok) throw Object.assign(new Error('Muse 页面仍运行旧版扩展脚本，请刷新 Muse 页面'), { code: 'CONTENT_NOT_READY' });
       if (deliveredTaskIds.has(taskId)) return;
       startTurnTicker(taskId, tab.id, timeoutMs);
+      contentDispatched = true;
       diagnose(taskId, 'content_dispatched', { tabId: tab.id });
       const res = await sendToTabContent(tab.id, {
         type: 'RUN_TURN',
@@ -553,7 +555,7 @@ async function handleDaemonMessage(raw) {
         newThread: Boolean(newThread),
       });
       if (!res || res.ok === false) {
-        emitTaskErrorOnce(taskId, res?.code || 'TASK_ERROR', res?.error || 'Meta Muse 页面执行失败');
+        emitTaskErrorOnce(taskId, res?.code || 'TASK_ERROR', res?.error || 'Meta Muse 页面执行失败', res?.deliveryState);
         return;
       }
       activeTabInfo = {
@@ -563,6 +565,7 @@ async function handleDaemonMessage(raw) {
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
       emitTaskDoneOnce(taskId, {
+        deliveryState: res.deliveryState,
         text: res.text || '',
         attachments: Array.isArray(res.attachments) ? res.attachments : [],
         needsApproval: Boolean(res.needsApproval),
@@ -572,7 +575,7 @@ async function handleDaemonMessage(raw) {
       });
     } catch (err) {
       diagnose(taskId, 'worker_error', { code: err?.code || 'EXTENSION_EXEC_ERROR' });
-      emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err));
+      emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err), contentDispatched ? 'unknown' : 'not_sent');
     } finally {
       stopTurnTicker(taskId);
     }
@@ -721,8 +724,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
     return false;
   }
+  if (msg?.type === 'CONTENT_TURN_DELIVERY' && msg.state === 'anchored' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id) {
+    sendWs({ type: 'TURN_DELIVERY', taskId: msg.taskId, state: 'anchored' });
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg?.type === 'CONTENT_TASK_DONE' && msg.taskId) {
     const tab = sender?.tab;
+    const deliveryState = activeTurnTickers.get(msg.taskId)?.tabId === tab?.id && tab?.id != null ? msg.deliveryState : undefined;
     if (tab?.id != null) {
       activeTabInfo = {
         tabId: tab.id,
@@ -732,9 +741,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (Array.isArray(msg.approvals)) cachedApprovals = msg.approvals;
     if (msg.ok === false) {
-      emitTaskErrorOnce(msg.taskId, msg.code || 'TASK_ERROR', msg.error || 'Meta Muse 页面执行失败');
+      emitTaskErrorOnce(msg.taskId, msg.code || 'TASK_ERROR', msg.error || 'Meta Muse 页面执行失败', deliveryState);
     } else {
       emitTaskDoneOnce(msg.taskId, {
+        deliveryState,
         text: msg.text || '',
         attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
         needsApproval: Boolean(msg.needsApproval),

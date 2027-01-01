@@ -280,6 +280,8 @@ function connect() {
       scheduleState(evt.payload);
     } else if (evt.type === 'message' && S.ready) {
       onLiveMessage(evt.payload);
+    } else if (evt.type === 'delivery' && S.ready) {
+      onDeliveryUpdate(evt.payload);
     } else if (evt.type === 'log') {
       onLiveLog(evt.payload);
     }
@@ -314,6 +316,36 @@ function renderTranscript(list) {
   if (!S.matches.length) scrollBottom(false);
 }
 
+function deliveryMarkup(m) {
+  if (!m.deliveries || !m.id) return '';
+  const labels = { queued: '等待调度', sending: '提交中', delivered: '已送达', not_sent: '未送达', unknown: '送达未确认' };
+  const reasons = {
+    TAB_FROZEN: '浏览器冻结了目标页面，尚未发送', TAB_DISCARDED: '目标标签页已被浏览器回收',
+    HUB_RESTARTED: '中枢已重启', SEND_UNCONFIRMED: '无法确认原网页是否已经发送，勿重复提交',
+    NO_NATIVE_RECEIPT: '未收到原网页的新用户消息凭证', ATTACHMENTS_OMITTED: '本次提交未包含全部原始附件',
+    ATTACHMENT_MISSING: '原附件不可读取，未发送', QUEUE_RESET: '未发送的队列已重置', QUEUE_LIMIT: '超过未读队列上限，未发送',
+    EXTENSION_DISCONNECTED: '浏览器扩展未连接', RELOAD_BUSY: '扩展正在重载，尚未发送', CONTENT_NOT_READY: '请刷新目标网页加载新扩展',
+  };
+  const reply = { completed: ' · 已生成回复', silent: ' · 已读静默', approval: ' · 等待授权', skipped: ' · 回复未发布', failed: ' · 调用结束' };
+  return Object.entries(m.deliveries).map(([key, d]) => {
+    const state = labels[d.state] ? d.state : 'unknown';
+    const title = reasons[d.code] || (state === 'delivered' ? '已在 AI 原网页确认出现本次提交的新用户消息' : state === 'unknown' ? '可能已发送，不能安全重试' : state === 'queued' ? '已记录到中枢，尚未向该 AI 提交' : labels[state]);
+    const retry = state === 'not_sent' ? `<button type="button" class="delivery-retry" data-retry-message="${esc(m.id)}" data-retry-target="${esc(key)}" data-retry-attempt="${Number(d.attempt)}">重试</button>` : '';
+    return `<span class="delivery-item ${state}" title="${esc(title)}">${esc(agentName(key))}：${labels[state]}${reply[d.reply] || ''}${retry}</span>`;
+  }).join('');
+}
+
+function onDeliveryUpdate(update) {
+  const m = S.transcript.find(e => e.id === update.id) || S.incoming.find(e => e.id === update.id);
+  if (!m) return;
+  m.deliveries = update.deliveries;
+  const bubble = el.list.querySelector(`[data-message-id="${CSS.escape(update.id)}"]`);
+  if (bubble) {
+    const status = bubble.querySelector('.delivery-status');
+    if (status) status.innerHTML = deliveryMarkup(m);
+  }
+}
+
 function appendEntry(m, live, target = el.list) {
   const day = dayKey(m.timestamp);
   if (day !== S.lastDay) {
@@ -325,11 +357,8 @@ function appendEntry(m, live, target = el.list) {
   if (m.role === 'system') {
     const lvl = m.level === 'error' || m.level === 'warn' ? m.level : 'info';
     const ic = lvl === 'error' ? 'alert' : lvl === 'warn' ? 'shield' : 'info';
-    const retry = m.retryAgent
-      ? `<button type="button" class="sys-retry" data-retry="${esc(m.retryAgent)}">重试</button>`
-      : '';
     target.append(
-      h(`<div class="sys ${lvl}${live ? ' anim' : ''}"><div>${icon(ic)}<span>${esc(m.text)}</span>${retry}<time>${hm(m.timestamp, true)}</time></div></div>`),
+      h(`<div class="sys ${lvl}${live ? ' anim' : ''}"><div>${icon(ic)}<span>${esc(m.text)}</span><time>${hm(m.timestamp, true)}</time></div></div>`),
     );
     S.last = null;
     return;
@@ -366,9 +395,9 @@ function appendEntry(m, live, target = el.list) {
     : '';
   const showTxt = m.text && !(imgs && m.text.trim() === '[图片]');
   const bubble = h(
-    `<div class="bubble${live && grouped ? ' anim' : ''}" title="${esc(fullTime(m.timestamp))}">${
+    `<div class="bubble${live && grouped ? ' anim' : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
       showTxt ? `<div class="txt">${md(m.text)}</div>` : ''
-    }${imgs}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
+    }${imgs}${m.deliveries ? `<div class="delivery-status">${deliveryMarkup(m)}</div>` : ''}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
   );
   bubble._raw = m.text;
   body.append(bubble);
@@ -2037,7 +2066,7 @@ function bind() {
 
   // Delegated clicks
   document.addEventListener('click', (e) => {
-    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-edit-avatar],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],[data-reload-extension],#avatarDropZone,#firstSeg button');
+    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry-message],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-edit-avatar],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],[data-reload-extension],#avatarDropZone,#firstSeg button');
     if (!t) return;
     if (t.dataset.editAvatar) {
       openAvatarModal(t.dataset.editAvatar);
@@ -2089,11 +2118,11 @@ function bind() {
       showDialog($('#lightbox'));
       return;
     }
-    if (t.dataset.retry) {
-      const k = t.dataset.retry;
+    if (t.dataset.retryMessage) {
+      const k = t.dataset.retryTarget;
       t.disabled = true;
-      post('/api/action', { action: 'trigger', agent: k })
-        .then(() => toast(`正在重新触发 ${agentName(k)}…`, 'info'))
+      post('/api/messages/retry', { id: t.dataset.retryMessage, agent: k, attempt: Number(t.dataset.retryAttempt) }, { 'X-Qunxi-Action': 'retry-message' })
+        .then(() => toast(`正在将这条消息重新提交给 ${agentName(k)}…`, 'info'))
         .catch((err) => { t.disabled = false; toast(`重试失败：${err.message}`, 'err'); });
       return;
     }

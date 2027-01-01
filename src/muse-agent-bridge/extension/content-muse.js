@@ -543,8 +543,23 @@
       knownUserIds,
       knownAssistantIds,
       userCount,
+      knownUserEls: new Set(messages.filter(m => m.role === "user").map(m => m.el)),
+      lastKnownUserId: messages.filter(m => m.role === "user").at(-1)?.id,
       anchorUserId: '',
     };
+  }
+
+  function hasDeliveryAnchor(messages, snapshot, prompt, hasFiles) {
+    const users = messages.filter(m => m.role === 'user');
+    const expected = normalizePromptText(prompt);
+    return users.length > snapshot.userCount && users.some((m, index) =>
+      index === users.length - 1 && index >= snapshot.userCount &&
+      (!snapshot.userCount || (!!snapshot.lastKnownUserId && users[index - 1]?.id === snapshot.lastKnownUserId)) &&
+      !snapshot.knownUserEls.has(m.el) &&
+      !!m.id && !snapshot.knownUserIds.has(m.id) &&
+      normalizePromptText(m.text) === expected &&
+      (!hasFiles || m.hasMedia)
+    );
   }
 
   function resolveAnchoredTurn(messages, snapshot, { prompt = '', hasFiles = false } = {}) {
@@ -916,7 +931,7 @@
   async function runTurn({ taskId, prompt = '', files = [], timeoutMs = 240_000, chat = null, newThread = false }) {
     const hasFiles = Array.isArray(files) && files.length > 0;
     if (!String(prompt || '').trim() && !hasFiles) {
-      return { ok: false, code: 'EMPTY_PROMPT', error: 'prompt is empty' };
+      return { ok: false, deliveryState: 'not_sent', code: 'EMPTY_PROMPT', error: 'prompt is empty' };
     }
 
     if (activeAbortController) {
@@ -928,6 +943,13 @@
     const receivedAt = Date.now();
     const trace = (stage, fields = {}) => diagnoseTurn(taskId, stage, { elapsedMs: Date.now() - receivedAt, ...fields });
     trace('content_received');
+    let submitAttempted = false;
+    let deliveryAnchored = false;
+    const observeDelivery = (messages, snapshot) => {
+      if (deliveryAnchored || !submitAttempted || !hasDeliveryAnchor(messages, snapshot, prompt, hasFiles)) return;
+      deliveryAnchored = true;
+      chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DELIVERY', taskId, state: 'anchored' }).catch(() => {});
+    };
 
     const releaseLock = acquireActiveTurnLock();
     notifyPageKeepalive('__qq_hub_turn_start__');
@@ -955,17 +977,25 @@
       const { input, authState } = await waitForPageHydrated(20_000);
       trace('composer_checked', { inputReady: !!input, authState, historyReady: document.querySelector('[role="log"]')?.getAttribute('data-initial-history-motion') === 'complete' });
       if (authState === 'UNAUTHENTICATED') {
-        return { ok: false, code: 'AUTH_REQUIRED', error: 'Meta Muse 尚未登录，请先在主浏览器打开 https://muse.ai/ 完成登录' };
+        return { ok: false, deliveryState: 'not_sent', code: 'AUTH_REQUIRED', error: 'Meta Muse 尚未登录，请先在主浏览器打开 https://muse.ai/ 完成登录' };
       }
       if (authState === 'BLOCKED') {
-        return { ok: false, code: 'MUSE_BLOCKED', error: 'Meta Muse 页面触发人机验证，请在浏览器处理后重试' };
+        return { ok: false, deliveryState: 'not_sent', code: 'MUSE_BLOCKED', error: 'Meta Muse 页面触发人机验证，请在浏览器处理后重试' };
       }
       if (!input) {
-        return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Muse 页面找到输入框（请确认已打开 https://muse.ai/）' };
+        return { ok: false, deliveryState: 'not_sent', code: 'INPUT_NOT_READY', error: '未在当前 Muse 页面找到输入框（请确认已打开 https://muse.ai/）' };
       }
       if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
 
       const composerRoot = findComposerRoot();
+      const pendingFiles = composerRoot && (
+        Array.from(composerRoot.querySelectorAll('input[type="file"]')).some(el => el.files?.length) ||
+        !!composerRoot.querySelector('[data-attachment-id], [data-testid*="attachment-preview" i], [data-testid*="file-preview" i]') ||
+        Array.from(composerRoot.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || ''))
+      );
+      if (readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || pendingFiles) {
+        return { ok: false, deliveryState: 'not_sent', code: 'COMPOSER_DRAFT', error: '原网页存在未发送草稿或附件，请先确认处理后重试' };
+      }
       const beforeMsgs = collectMuseMessages();
       const snapshot = createTurnSnapshot(beforeMsgs);
       const beforeErrorEl = document.querySelector(SELECTORS.errorNotice);
@@ -993,6 +1023,7 @@
         sendBtn = findSendButton(composerRoot);
       }
       if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
+      submitAttempted = true;
       trace('submit_attempt', { sendButton: !!sendBtn });
       if (sendBtn) {
         reliableClick(sendBtn);
@@ -1006,7 +1037,9 @@
         await sleepUnthrottled(250, ctrl.signal);
         if (ctrl.signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'CANCELLED' });
         const curInput = readInputValue(input).trim();
-        const anchoredNow = resolveAnchoredTurn(collectMuseMessages(), snapshot, { prompt, hasFiles }).anchored;
+        const currentMessages = collectMuseMessages();
+        observeDelivery(currentMessages, snapshot);
+        const anchoredNow = resolveAnchoredTurn(currentMessages, snapshot, { prompt, hasFiles }).anchored;
         const generating = isMuseGenerating();
         if (!curInput || generating || anchoredNow) {
           sentConfirmed = true;
@@ -1042,6 +1075,8 @@
         if (generating && !sawGeneration) trace('generation_observed');
         if (generating) sawGeneration = true;
 
+        const msgs = collectMuseMessages();
+        observeDelivery(msgs, snapshot);
         if (now - lastApprovalCheck >= 800) {
           lastApprovalCheck = now;
           const approvals = pushApprovalsIfChanged(false);
@@ -1053,7 +1088,6 @@
           }
         }
 
-        const msgs = collectMuseMessages();
         const resolved = resolveAnchoredTurn(msgs, snapshot, { prompt, hasFiles });
         if (resolved.anchored && !sawAnchor) {
           sawAnchor = true;
@@ -1091,7 +1125,9 @@
       }
 
       // Final read from anchored assistant bubbles
-      const finalResolved = resolveAnchoredTurn(collectMuseMessages(), snapshot, { prompt, hasFiles });
+      const finalMessages = collectMuseMessages();
+      observeDelivery(finalMessages, snapshot);
+      const finalResolved = resolveAnchoredTurn(finalMessages, snapshot, { prompt, hasFiles });
       if (finalResolved.anchored && finalResolved.assistantMessages.length > 0) {
         latestAssistantEls = finalResolved.assistantMessages.map((m) => m.el);
         if (finalResolved.combinedText) lastCombinedText = finalResolved.combinedText;
@@ -1109,6 +1145,7 @@
 
       const donePayload = {
         ok: true,
+        deliveryState: deliveryAnchored ? 'anchored' : 'unknown',
         text: lastCombinedText,
         attachments,
         needsApproval: approvals.length > 0,
@@ -1125,6 +1162,7 @@
       trace('content_error', { code: err?.code || 'TASK_ERROR' });
       const errPayload = {
         ok: false,
+        deliveryState: deliveryAnchored ? 'anchored' : submitAttempted ? 'unknown' : 'not_sent',
         code: err?.code || 'TASK_ERROR',
         error: String(err?.message || err),
       };

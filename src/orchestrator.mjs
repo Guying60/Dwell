@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { ApprovalManager } from './approval-manager.mjs';
 import { normalizeConfig } from './config-store.mjs';
 import { logger } from './logger.mjs';
@@ -126,6 +127,19 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     this._unreadSeq = 0;
+    // No automatic replay after restart. A persisted in-flight send may already be on the native site.
+    let recovered = false;
+    for (const entry of this.transcriptStore.entries) {
+      for (const delivery of Object.values(entry.deliveries || {})) {
+        if (delivery.state === 'queued' || delivery.state === 'sending') {
+          delivery.code = 'HUB_RESTARTED';
+          delivery.state = delivery.state === 'sending' ? 'unknown' : 'not_sent';
+          delivery.updatedAt = Date.now();
+          recovered = true;
+        }
+      }
+    }
+    if (recovered) this.transcriptStore.flushSync();
     this.botHops = 0;
     this.conversationEpoch = 0;
     this.alternateIdx = 0;
@@ -427,7 +441,11 @@ export class GroupOrchestrator extends EventEmitter {
     this.conversationEpoch += 1;
     this.botHops = 0;
     this._cancelPendingDispatch();
-    for (const k of this.agentKeys) this.unread[k] = [];
+    for (const k of this.agentKeys) {
+      const queued = this._deliveryEntries(k, this.unread[k]).filter(e => e.deliveries[k].state === 'queued');
+      this._updateDeliveries(queued, k, { state: 'not_sent', code: 'QUEUE_RESET' });
+      this.unread[k] = [];
+    }
     this.recordSystemNotice('已重置互聊轮数与未读队列', 'info');
     this._emitEvent('state', this.getState());
   }
@@ -435,7 +453,7 @@ export class GroupOrchestrator extends EventEmitter {
   /**
    * Entry point for simulated owner messages from the local Web Dashboard.
    */
-  async handleSimulatedOwnerMessage(text, images = []) {
+  async handleSimulatedOwnerMessage(text, images = [], onAccepted = null) {
     const clean = String(text || '').trim();
     const imgList = Array.isArray(images) ? images : [];
     if (!clean && imgList.length === 0) return;
@@ -451,6 +469,7 @@ export class GroupOrchestrator extends EventEmitter {
       images: imgList,
       timestamp: Date.now(),
       isSimulated: true,
+      onAccepted,
     });
   }
 
@@ -466,7 +485,8 @@ export class GroupOrchestrator extends EventEmitter {
         timestamp: Date.now(),
       });
     } else if (this.unread[agentKey].length === 0) {
-      const recent = this.transcriptStore.entries.filter((m) => m.role !== 'system').slice(-2);
+      // Tracked owner messages must only be intentionally retried, never pulled from history as a new send.
+      const recent = this.transcriptStore.entries.filter((m) => m.role !== 'system' && !m.deliveries).slice(-2);
       for (const item of recent) {
         this._pushUnread(agentKey, {
           senderRole: item.role,
@@ -564,10 +584,11 @@ export class GroupOrchestrator extends EventEmitter {
 
     // Owner slash commands execute immediately and are never forwarded to agents
     if (senderRole === 'owner' && text.startsWith('/') && images.length === 0) {
-      if (await this._handleSlashCommand(text, evt.isSimulated)) return;
+      if (await this._handleSlashCommand(text, evt.isSimulated)) { evt.onAccepted?.(null); return; }
     }
 
-    this._recordTranscript({
+    const deliveryId = senderRole === 'owner' ? randomUUID() : null;
+    const entry = {
       role: senderRole,
       senderName,
       senderQq: evt.userId || null,
@@ -575,7 +596,15 @@ export class GroupOrchestrator extends EventEmitter {
       images,
       timestamp: evt.timestamp,
       source: evt.isSimulated ? 'simulator' : 'qq',
-    });
+      ...(deliveryId ? { id: deliveryId, groupId: this.config.qq.group_id, deliveries: Object.fromEntries(this.agentKeys.map(k => [k, { state: 'queued', attempt: 0, updatedAt: Date.now() }])) } : {}),
+    };
+    if (deliveryId) {
+      this.transcriptStore.append(entry);
+      // The web acknowledgement and any later native submission are contingent on a durable record.
+      this.transcriptStore.flushSync({ strict: true });
+      this._emitEvent('message', entry);
+    } else this._recordTranscript(entry);
+    evt.onAccepted?.(deliveryId);
 
     for (const k of this.agentKeys) {
       this._pushUnread(k, {
@@ -584,6 +613,7 @@ export class GroupOrchestrator extends EventEmitter {
         text,
         images,
         timestamp: evt.timestamp,
+        ...(deliveryId ? { deliveryId } : {}),
       });
     }
 
@@ -675,8 +705,45 @@ export class GroupOrchestrator extends EventEmitter {
     });
   }
 
-  async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch }) {
+  _deliveryEntries(agentKey, items) {
+    const ids = new Set(items.map(m => m.deliveryId).filter(Boolean));
+    return this.transcriptStore.entries.filter(e => ids.has(e.id) && e.deliveries?.[agentKey]);
+  }
+
+  _updateDeliveries(entries, agentKey, patch, { strict = false, requestId = null } = {}) {
+    const changed = [];
+    for (const entry of entries) {
+      const d = entry.deliveries[agentKey];
+      if (requestId && d.requestId !== requestId) continue;
+      if (d.state === 'delivered' && patch.state && patch.state !== 'delivered') continue;
+      if (Object.entries(patch).every(([k, v]) => d[k] === v)) continue;
+      Object.assign(d, patch, { updatedAt: Date.now() });
+      changed.push(entry);
+    }
+    if (!changed.length) return;
+    this.transcriptStore.flushSync({ strict });
+    for (const entry of changed) this._emitEvent('delivery', { id: entry.id, deliveries: entry.deliveries });
+  }
+
+  retryOwnerMessage(id, agentKey, attempt) {
+    if (!this.agentKeys.includes(agentKey)) throw new Error('未知 Agent');
+    const entry = this.transcriptStore.entries.find(e => e.id === id && e.role === 'owner' && Number(e.senderQq) === this.config.qq.owner_qq && e.groupId === this.config.qq.group_id);
+    const d = entry?.deliveries?.[agentKey];
+    if (!d || d.state !== 'not_sent' || d.attempt !== attempt) throw new Error('这条消息没有可安全重试的失败记录，或状态已经改变');
+    if (this.config.routing.paused || this.extensionReloadBlocker()) throw new Error('请先恢复调度并等当前任务完成');
+    const old = { ...d };
+    try { this._updateDeliveries([entry], agentKey, { state: 'queued', code: null, reply: null, requestId: null, taskId: null }, { strict: true }); }
+    catch (err) { Object.assign(d, old); throw err; }
+    // Retry just this original owner message and its attachments. No new transcript entry,
+    // no automatic inter-agent follow-up, no global epoch/round reset.
+    const pending = this._runAgentTurn(agentKey, { required: true, allowFollowUp: false, isBotToBotTurn: false, epoch: this.conversationEpoch, retryEntry: entry });
+    pending.catch(err => this.recordSystemNotice(`重试失败: ${err.message}`, 'error'));
+    return { ok: true };
+  }
+
+  async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch, retryEntry = null }) {
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
+      if (retryEntry) this._updateDeliveries([retryEntry], agentKey, { state: 'not_sent', code: 'ROUTING_CHANGED' });
       return { published: false, followUpKey: null };
     }
 
@@ -691,30 +758,59 @@ export class GroupOrchestrator extends EventEmitter {
       return { published: false, followUpKey: null };
     }
 
-    const items = this.unread[agentKey].slice();
+    const items = retryEntry ? [{ senderRole: 'owner', senderName: retryEntry.senderName, text: retryEntry.text, images: retryEntry.images, deliveryId: retryEntry.id }] : this.unread[agentKey].filter(m => !m.deliveryId || this._deliveryEntries(agentKey, [m])[0]?.deliveries[agentKey].state === 'queued');
     if (items.length === 0) return { published: false, followUpKey: null };
-    const lastSeq = items[items.length - 1]._seq;
+    const lastSeq = retryEntry ? null : items[items.length - 1]._seq;
 
     const agentCfg = this.config.agents[agentKey];
     const bridge = this.bridges[agentKey];
     const prompt = this.buildPrompt(agentKey, items, { required });
     const batchImages = items.flatMap((m) => m.images || []).slice(-4);
+    const tracked = this._deliveryEntries(agentKey, items);
+    const requestId = tracked.length ? randomUUID() : null;
+    const applyReceipt = receipt => {
+      if (!requestId || receipt?.request_id !== requestId) return;
+      const state = { anchored: 'delivered', not_sent: 'not_sent', unknown: 'unknown' }[receipt.state];
+      if (!state) return;
+      for (const entry of tracked) {
+        // An omitted image means the whole original message cannot be claimed delivered.
+        const omitted = (entry.images || []).some(im => !batchImages.some(i => i.id === im.id));
+        this._updateDeliveries([entry], agentKey, { state: state === 'delivered' && omitted ? 'unknown' : state, code: state === 'delivered' && omitted ? 'ATTACHMENTS_OMITTED' : receipt.code || null, taskId: receipt.task_id || null }, { requestId });
+      }
+    };
 
     this._thinkingCounts[agentKey] += 1;
     this._emitEvent('state', this.getState());
     this.approvals.poke(agentKey);
 
-    let turnResult;
+    let turnResult, bridgeCalled = false;
     try {
-      turnResult = await bridge.sendTurn(prompt, batchImages);
+      for (const entry of tracked) {
+        this._updateDeliveries([entry], agentKey, { state: 'sending', attempt: entry.deliveries[agentKey].attempt + 1, requestId, taskId: null, code: null, reply: 'pending' }, { strict: true });
+      }
+      bridgeCalled = true;
+      turnResult = await bridge.sendTurn(prompt, batchImages, { requestId, onDeliveryStatus: applyReceipt });
+      applyReceipt(turnResult?.deliveryStatus);
     } catch (err) {
+      applyReceipt(err?.deliveryStatus);
+      for (const entry of tracked) {
+        if (!bridgeCalled) this._updateDeliveries([entry], agentKey, { state: 'not_sent', code: 'PERSIST_FAILED', requestId });
+        else if (entry.deliveries[agentKey].state === 'sending') this._updateDeliveries([entry], agentKey, { state: 'unknown', code: 'SEND_UNCONFIRMED' }, { requestId });
+      }
+      this._updateDeliveries(tracked, agentKey, { reply: 'failed' }, { requestId });
+      // Old or failed native submissions must never be implicitly replayed on a later turn.
+      const ids = new Set(tracked.map(e => e.id));
+      this.unread[agentKey] = this.unread[agentKey].filter(m => !ids.has(m.deliveryId));
       this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
-      // Unread items remain intact in chronological order for retry
-      this.recordSystemNotice(`${agentCfg.display_name} 调用失败: ${err.message}`, 'error', { retryAgent: agentKey });
+      this.recordSystemNotice(`${agentCfg.display_name} 调用失败: ${err.message}`, 'error');
       this._emitEvent('state', this.getState());
       this.approvals.poke(agentKey);
       return { published: false, followUpKey: null };
     }
+
+    for (const entry of tracked) if (entry.deliveries[agentKey].state === 'sending') this._updateDeliveries([entry], agentKey, { state: 'unknown', code: 'NO_NATIVE_RECEIPT' }, { requestId });
+    const ids = new Set(tracked.map(e => e.id));
+    this.unread[agentKey] = this.unread[agentKey].filter(m => !ids.has(m.deliveryId));
 
     this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
     if (turnResult?.needsApproval) {
@@ -722,7 +818,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
-      // Preserve unread items so a newer turn still has the unanswered messages
+      this._updateDeliveries(tracked, agentKey, { reply: 'skipped' }, { requestId });
       this.recordSystemNotice(`${agentCfg.display_name} 回复完成，但期间群聊状态已切换，跳过发送`, 'info');
       this._emitEvent('state', this.getState());
       return { published: false, followUpKey: null };
@@ -731,11 +827,14 @@ export class GroupOrchestrator extends EventEmitter {
     const cleaned = cleanAgentReply(turnResult?.text, agentCfg.display_name);
     const replyImages = Array.isArray(turnResult?.images) ? turnResult.images : [];
     if (isPassReply(cleaned) && replyImages.length === 0) {
-      this._consumeUnread(agentKey, lastSeq);
+      if (lastSeq != null) this._consumeUnread(agentKey, lastSeq);
+      this._updateDeliveries(tracked, agentKey, { reply: turnResult?.needsApproval ? 'approval' : 'silent' }, { requestId });
       this.recordSystemNotice(`${agentCfg.display_name} 看完消息后选择静默 ([PASS])`, 'info');
       this._emitEvent('state', this.getState());
       return { published: false, followUpKey: null };
     }
+
+    this._updateDeliveries(tracked, agentKey, { reply: turnResult?.needsApproval ? 'approval' : 'completed' }, { requestId });
 
     return this._deliverAgentReply(agentKey, cleaned, {
       source: 'orchestrator',
@@ -1033,6 +1132,8 @@ export class GroupOrchestrator extends EventEmitter {
     const maxLen = this.config.routing.max_unread_context;
     this.unread[agentKey].push({ ...item, _seq: ++this._unreadSeq });
     if (this.unread[agentKey].length > maxLen) {
+      const dropped = this._deliveryEntries(agentKey, this.unread[agentKey].slice(0, -maxLen)).filter(e => e.deliveries[agentKey].state === 'queued');
+      this._updateDeliveries(dropped, agentKey, { state: 'not_sent', code: 'QUEUE_LIMIT' });
       this.unread[agentKey] = this.unread[agentKey].slice(-maxLen);
     }
   }

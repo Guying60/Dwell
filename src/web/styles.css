@@ -417,6 +417,12 @@ button:disabled { cursor: default; }
   overflow-wrap: anywhere;
 }
 .bubble .txt { white-space: pre-wrap; }
+.delivery-status { display: flex; flex-wrap: wrap; gap: 5px 10px; align-items: center; margin-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding-top: 5px; font-size: 11px; line-height: 1.45; }
+.delivery-item { display: inline-flex; align-items: center; gap: 5px; opacity: .85; }
+.delivery-item.delivered { opacity: 1; }
+.delivery-item.not_sent, .delivery-item.unknown { font-weight: 700; opacity: 1; }
+.delivery-retry { color: inherit; border: 1px solid currentColor; border-radius: 4px; background: transparent; font-size: inherit; padding: 1px 5px; cursor: pointer; }
+.delivery-retry:disabled { opacity: .55; cursor: default; }
 .bubble .txt :is(ul, ol) { margin: 0.25em 0; padding-inline-start: 1.5em; }
 .bubble .txt li { margin: 0.2em 0; }
 .bubble .txt li > :is(ul, ol) { margin: 0; }

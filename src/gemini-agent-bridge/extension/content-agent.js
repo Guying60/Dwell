@@ -647,6 +647,19 @@
     return { assistants, users, expectedPrompt, priorImages: new Set(collectImageCandidates(assistants).images.map(imageSource)) };
   }
 
+  function hasDeliveryAnchor(bubbles, snapshot, hasFiles) {
+    const normalize = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const users = bubbles.filter(b => b.role === 'user');
+    const expected = normalize(snapshot.expectedPrompt);
+    return users.length > snapshot.users.length && users.some((b, index) =>
+      index === users.length - 1 && index >= snapshot.users.length &&
+      (!snapshot.users.length || users[index - 1]?.el === snapshot.users.at(-1).el) &&
+      !snapshot.users.some(old => old.el === b.el) &&
+      normalize(b.text) === expected &&
+      (!hasFiles || !!b.el.querySelector('img[src]'))
+    );
+  }
+
   function freshReply(bubbles, snapshot) {
     if (snapshot.expectedPrompt !== undefined) {
       const normalize = s => String(s || '').replace(/\s+/g, ' ').trim();
@@ -965,6 +978,7 @@
     quietWindowMs = 2000,
     signal = null,
     allowEmptyOnIdle = false,
+    observeDelivery = () => {},
   }) {
     const startAt = Date.now();
     let deadline = startAt + timeoutMs;
@@ -987,6 +1001,8 @@
       const generating = isAgentGenerating();
       if (generating) sawGeneration = true;
 
+      const bubbles = collectConversationBubbles();
+      observeDelivery(bubbles);
       if (now - lastApprovalCheck >= 800) {
         lastApprovalCheck = now;
         const approvals = pushApprovalsIfChanged(false);
@@ -1000,7 +1016,7 @@
         }
       }
 
-      const fresh = freshReply(collectConversationBubbles(), replySnapshot);
+      const fresh = freshReply(bubbles, replySnapshot);
       const combined = fresh.textBubbles.map((b) => b.text).filter(Boolean).join('\n\n').trim();
       const { images, placeholders } = collectImageCandidates(fresh.imageBubbles);
       const newImgs = images.filter(img => !skipSources.has(imageSource(img)));
@@ -1029,7 +1045,9 @@
     }
 
     const finalApprovals = pushApprovalsIfChanged(true);
-    const latest = freshReply(collectConversationBubbles(), replySnapshot);
+    const finalBubbles = collectConversationBubbles();
+    observeDelivery(finalBubbles);
+    const latest = freshReply(finalBubbles, replySnapshot);
     const imageResult = await extractImagesFromBubbles(latest.imageBubbles, skipSources);
     imageResult.imageCapture.unanchored = latest.unanchored;
     if (lastCombinedText || imageResult.attachments.length > 0 || finalApprovals.length > 0) {
@@ -1053,6 +1071,8 @@
   }
 
   async function runTurn({ taskId, prompt, files = [], timeoutMs = 240_000 }) {
+    let submitAttempted = false;
+    let deliveryAnchored = false;
     const releaseLock = acquireActiveTurnLock();
     notifyPageKeepalive('__qq_hub_turn_start__');
     let lastMutWake = 0;
@@ -1076,13 +1096,13 @@
     try {
       const { input, authState } = await waitForComposerReady(15_000);
       if (authState === 'UNAUTHENTICATED') {
-        return { ok: false, code: 'AUTH_REQUIRED', error: 'Gemini 尚未登录，请先在浏览器完成 Google 登录' };
+        return { ok: false, deliveryState: 'not_sent', code: 'AUTH_REQUIRED', error: 'Gemini 尚未登录，请先在浏览器完成 Google 登录' };
       }
       if (authState === 'BLOCKED') {
-        return { ok: false, code: 'GEMINI_BLOCKED', error: 'Gemini 页面触发人机验证，请在浏览器处理后重试' };
+        return { ok: false, deliveryState: 'not_sent', code: 'GEMINI_BLOCKED', error: 'Gemini 页面触发人机验证，请在浏览器处理后重试' };
       }
       if (!input) {
-        return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Gemini 页面找到输入框（请确认已打开 https://gemini.google.com/agent）' };
+        return { ok: false, deliveryState: 'not_sent', code: 'INPUT_NOT_READY', error: '未在当前 Gemini 页面找到输入框（请确认已打开 https://gemini.google.com/agent）' };
       }
 
       if (activeAbortController) {
@@ -1093,7 +1113,20 @@
       activeTaskId = taskId;
 
       const composerRoot = findComposerContainer(input);
+      const pendingFiles = composerRoot && (
+        Array.from(composerRoot.querySelectorAll('input[type="file"]')).some(el => el.files?.length) ||
+        !!composerRoot.querySelector('[data-attachment-id], [data-testid*="attachment-preview" i], [data-testid*="file-preview" i]') ||
+        Array.from(composerRoot.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || ''))
+      );
+      if (readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || pendingFiles) {
+        return { ok: false, deliveryState: 'not_sent', code: 'COMPOSER_DRAFT', error: '原网页存在未发送草稿或附件，请先确认处理后重试' };
+      }
       const replySnapshot = snapshotReply(collectConversationBubbles(), prompt);
+      const observeDelivery = bubbles => {
+        if (deliveryAnchored || !submitAttempted || !hasDeliveryAnchor(bubbles, replySnapshot, files.length > 0)) return;
+        deliveryAnchored = true;
+        chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DELIVERY', taskId, state: 'anchored' }).catch(() => {});
+      };
 
       if (files.length > 0) {
         await attachFilesToComposer(input, composerRoot, files);
@@ -1102,6 +1135,10 @@
       if (prompt) {
         await setInputValue(input, prompt);
         await sleepUnthrottled(150, ctrl.signal);
+      }
+
+      if (prompt && readInputValue(input).replace(/\s+/g, ' ').trim() !== String(prompt).replace(/\s+/g, ' ').trim()) {
+        throw Object.assign(new Error('Gemini 输入框未完整收到消息，未点击发送'), { code: 'INPUT_NOT_READY' });
       }
 
       // Wait briefly for Lexical/React to swap Dictate (mic) -> Send button
@@ -1114,6 +1151,8 @@
         await waitNextTick(150, ctrl.signal);
       }
 
+      if (ctrl.signal.aborted) throw Object.assign(new Error('Task cancelled'), { code: 'CANCELLED' });
+      submitAttempted = true;
       if (sendBtn) {
         reliableClick(sendBtn);
       } else {
@@ -1122,26 +1161,20 @@
         input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
       }
 
-      // Verify submission left the composer; fallback to alternate send action
-      await sleepUnthrottled(500, ctrl.signal);
-      if (prompt && readInputValue(input).trim() === prompt.trim()) {
-        notifyPageKeepalive('__qq_hub_flush_raf__');
-        const retryBtn = findSendButton(composerRoot);
-        if (retryBtn) reliableClick(retryBtn);
-        else {
-          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        }
-      }
+      // A slow acknowledgement is ambiguous; never click Send a second time.
+      observeDelivery(collectConversationBubbles());
 
       const result = await waitForAssistantCompletion({
         replySnapshot,
         timeoutMs,
         signal: ctrl.signal,
+        observeDelivery,
       });
 
       const approvals = pushApprovalsIfChanged(false);
       const donePayload = {
         ok: true,
+        deliveryState: deliveryAnchored ? 'anchored' : 'unknown',
         text: result.text,
         attachments: result.attachments,
         imageCapture: result.imageCapture,
@@ -1159,6 +1192,7 @@
     } catch (err) {
       const errPayload = {
         ok: false,
+        deliveryState: deliveryAnchored ? 'anchored' : submitAttempted ? 'unknown' : 'not_sent',
         code: err?.code || 'TASK_ERROR',
         error: String(err?.message || err),
       };

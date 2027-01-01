@@ -27,6 +27,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gemini-agent-bridge/store.mjs';
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
+import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
 const BRIDGE_VERSION = '1.0.0';
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
@@ -278,6 +279,7 @@ export function createMuseAgentDaemon({
     lastPongAt: 0,
   };
   let cachedApprovals = [];
+  const receipts = new DeliveryReceipts({ onChange: receipt => logger(`DELIVERY_RECEIPT ${JSON.stringify(receipt)}`) });
   let activeTurn = null; // { taskId, resolve, reject, timer }
   let turnQueue = Promise.resolve();
   let queuedTurns = 0;
@@ -388,6 +390,12 @@ export function createMuseAgentDaemon({
     }
     extMeta.lastSeenAt = Date.now();
 
+    // Only the extension's content-side explicit native user-message proof counts.
+    if (msg.type === 'TURN_DELIVERY' && msg.state === 'anchored') {
+      receipts.byTaskUpdate(msg.taskId, 'anchored');
+      return;
+    }
+
     if (msg.type === 'TURN_DIAGNOSTIC') {
       if (activeTurn?.taskId === msg.taskId) {
         const line = formatTurnDiagnostic(msg);
@@ -438,6 +446,11 @@ export function createMuseAgentDaemon({
         pending.resolve(msg.data ?? {});
       }
       return;
+    }
+
+    if (msg.type === 'TASK_DONE' || msg.type === 'TASK_ERROR') {
+      const state = msg.deliveryState === 'anchored' ? 'anchored' : msg.type === 'TASK_ERROR' && msg.deliveryState === 'not_sent' ? 'not_sent' : 'unknown';
+      receipts.byTaskUpdate(msg.taskId, state, msg.code);
     }
 
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
@@ -496,9 +509,14 @@ export function createMuseAgentDaemon({
     return task.finally(() => { queuedTurns -= 1; });
   }
 
-  function executeTurn({ prompt, files, timeoutMs, chat, newThread }) {
+  function executeTurn({ prompt, files, timeoutMs, chat, newThread, receipt }) {
     return new Promise((resolve, reject) => {
       const taskId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      if (!extConn || extConn.readyState !== 'OPEN') {
+        receipts.update(receipt, 'not_sent', 'EXTENSION_DISCONNECTED');
+      } else {
+        receipts.bind(receipt, taskId);
+      }
       const startedAt = Date.now();
       try {
         sendToExtension({
@@ -596,6 +614,7 @@ export function createMuseAgentDaemon({
 
     const { method } = req;
     const { pathname } = url;
+    let receipt = null;
 
     try {
       if (method === 'GET' && (pathname === '/health' || pathname === '/')) {
@@ -622,6 +641,13 @@ export function createMuseAgentDaemon({
       }
 
       if (!requireAuth(req, res)) return;
+
+      if (method === 'GET' && pathname === '/v1/turn-status') {
+        const id = url.searchParams.get('request_id');
+        const status = receipts.status(receipts.get(id));
+        sendJson(res, status ? 200 : 404, status || { error: { code: 'RECEIPT_UNAVAILABLE', message: 'Delivery receipt unavailable' } });
+        return;
+      }
 
       if (method === 'POST' && pathname === '/v1/bridge/reload-extension') {
         if (!token) { sendJson(res, 503, { error: { code: 'AUTH_REQUIRED', message: '必须配置桥接身份验证' } }); return; }
@@ -727,11 +753,13 @@ export function createMuseAgentDaemon({
 
       if (method === 'POST' && pathname === '/v1/chat/completions') {
         const body = await readJsonBody(req);
+        receipt = receipts.register(body.delivery_request_id);
         const { prompt, inlineFiles } = extractPromptAndInlineFiles(body);
         const uploadedFiles = uploadStore.resolveMany(body.file_ids);
         const files = [...uploadedFiles, ...inlineFiles].slice(0, 4);
         if (!prompt && files.length === 0) {
-          sendJson(res, 400, { error: { message: 'Prompt or image is required' } });
+          receipts.update(receipt, 'not_sent', 'EMPTY_PROMPT');
+          sendJson(res, 400, { error: { message: 'Prompt or image is required' }, ...(receipt ? { delivery_status: receipts.status(receipt) } : {}) });
           return;
         }
 
@@ -744,7 +772,7 @@ export function createMuseAgentDaemon({
           try { chat = decodeURIComponent(chat); } catch {}
         }
 
-        const result = await runTurnSerial({ prompt, files, timeoutMs, chat, newThread });
+        const result = await runTurnSerial({ prompt, files, timeoutMs, chat, newThread, receipt });
         const attachments = persistReplyAttachments(result.attachments);
         const replyText = String(result.text || '').trim();
         const model = String(body.model || 'muse');
@@ -752,6 +780,7 @@ export function createMuseAgentDaemon({
         sendJson(res, 200, {
           id: `chatcmpl-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
           object: 'chat.completion',
+          ...(receipt ? { delivery_status: receipts.status(receipt) } : {}),
           created: Math.floor(Date.now() / 1000),
           model,
           choices: [
@@ -854,7 +883,10 @@ export function createMuseAgentDaemon({
       sendJson(res, 404, { error: { message: `Unknown route: ${method} ${pathname}` } });
     } catch (err) {
       const status = Number(err?.statusCode) || 500;
+      if (receipt && receipt.state === 'dispatching') receipts.update(receipt, receipt.task_id ? 'unknown' : 'not_sent', err?.code);
+      const deliveryStatus = err?.deliveryStatus || receipts.status(receipt);
       sendJson(res, status, {
+        ...(deliveryStatus ? { delivery_status: deliveryStatus } : {}),
         error: {
           message: err?.message || String(err),
           code: err?.code || null,

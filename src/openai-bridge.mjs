@@ -54,10 +54,10 @@ export class OpenAIBridgeClient {
   /**
    * Serializes calls per agent so browser-backed bridges never suffer concurrent tab collisions.
    */
-  sendTurn(promptText, images = []) {
-    if (this._reloadingExtension) return Promise.reject(new Error('浏览器扩展正在重载，请稍后再试'));
+  sendTurn(promptText, images = [], { requestId = null, onDeliveryStatus = () => {} } = {}) {
+    if (this._reloadingExtension) return Promise.reject(Object.assign(new Error('浏览器扩展正在重载，请稍后再试'), { deliveryStatus: requestId ? { request_id: requestId, state: 'not_sent', code: 'RELOAD_BUSY' } : null }));
     this._pendingCount += 1;
-    const task = this._queue.then(() => this._doChatCompletion(promptText, images));
+    const task = this._queue.then(() => this._doChatCompletion(promptText, images, { requestId, onDeliveryStatus }));
     this._queue = task.catch(() => {});
     return task.finally(() => {
       this._pendingCount = Math.max(0, this._pendingCount - 1);
@@ -203,10 +203,10 @@ export class OpenAIBridgeClient {
     return out;
   }
 
-  async _doChatCompletion(promptText, images = []) {
+  async _doChatCompletion(promptText, images = [], { requestId = null, onDeliveryStatus = () => {} } = {}) {
     const t0 = Date.now();
     const baseUrl = this._baseUrl();
-    if (!baseUrl) throw new Error(`[${this.agentKey}] 未配置 openai_base_url`);
+    if (!baseUrl) throw Object.assign(new Error(`[${this.agentKey}] 未配置 openai_base_url`), { deliveryStatus: requestId ? { request_id: requestId, state: 'not_sent', code: 'BRIDGE_NOT_CONFIGURED' } : null });
 
     const url = `${baseUrl}/chat/completions`;
     const timeoutMs = Number(this.config.timeout_ms || 240000);
@@ -215,7 +215,34 @@ export class OpenAIBridgeClient {
     const resolvedImages = this._resolveImages(images);
     logger.debug('bridge', `[${this.agentKey}] 发送请求`, `${url} (${promptText.length} chars, ${resolvedImages.length} imgs)`);
 
+    // Receipts are supported only by the two authenticated, native loopback bridges.
+    let receiptEndpoint = null;
+    if (requestId && this.config.api_key && ['muse', 'gemini'].includes(this.agentKey)) {
+      try {
+        const base = new URL(baseUrl);
+        if (base.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname) && base.pathname === '/v1' && !base.username && !base.password && !base.search && !base.hash) receiptEndpoint = `${baseUrl}/turn-status?request_id=${encodeURIComponent(requestId)}`;
+      } catch {}
+    }
+    let receipt = null, receiptPoll = null, polling = false, dispatched = false;
+    const report = raw => {
+      if (raw?.request_id !== requestId || !['dispatching', 'anchored', 'not_sent', 'unknown'].includes(raw?.state)) return;
+      if (receipt?.state === 'anchored' && raw.state !== 'anchored') return;
+      if (receipt && receipt.state !== 'dispatching' && raw.state === 'dispatching') return;
+      const next = { request_id: requestId, state: raw.state };
+      if (/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(raw.task_id || '')) next.task_id = raw.task_id;
+      if (/^[A-Z0-9_]{1,64}$/.test(raw.code || '')) next.code = raw.code;
+      if (JSON.stringify(next) !== JSON.stringify(receipt)) { receipt = next; onDeliveryStatus(receipt); }
+    };
+    const readReceipt = async () => {
+      if (!receiptEndpoint || polling) return;
+      polling = true;
+      try {
+        const r = await fetch(receiptEndpoint, { headers: this._authHeaders(), redirect: 'error', signal: AbortSignal.timeout(1500) });
+        if (r.ok) report(await r.json());
+      } catch {} finally { polling = false; }
+    };
     try {
+      if (requestId && resolvedImages.length !== images.length) throw Object.assign(new Error('原消息附件无法读取，未提交'), { code: 'ATTACHMENT_MISSING' });
       const headers = {
         'Content-Type': 'application/json',
         ...this._authHeaders(),
@@ -264,6 +291,11 @@ export class OpenAIBridgeClient {
         }
       }
 
+      if (receiptEndpoint) body.delivery_request_id = requestId;
+      else delete body.delivery_request_id;
+      if (receiptEndpoint) receiptPoll = setInterval(() => { void readReceipt(); }, 700);
+      dispatched = true;
+
       const res = await fetch(url, {
         method: 'POST',
         headers,
@@ -273,10 +305,12 @@ export class OpenAIBridgeClient {
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        if (receiptEndpoint) { try { const data = JSON.parse(errText); report(data.delivery_status || data.error?.delivery_status); } catch {} }
         throw new Error(`HTTP ${res.status} from ${url}: ${errText.slice(0, 300)}`);
       }
 
       const data = await res.json();
+      if (receiptEndpoint) { report(data.delivery_status); await readReceipt(); }
       const content = extractReplyText(data);
       const replyImages = await this._extractReplyImages(data, content, baseUrl);
       const needsApproval = Boolean(data?.needs_approval || data?.needsApproval);
@@ -298,13 +332,18 @@ export class OpenAIBridgeClient {
         'bridge',
         `[${this.agentKey}] 回复完成 (${Date.now() - t0}ms, ${content.length} 字${replyImages.length ? `, ${replyImages.length} 图` : ''}${needsApproval ? ', 等待授权' : ''})`,
       );
-      return { text: content, images: replyImages, needsApproval };
+      return { text: content, images: replyImages, needsApproval, ...(requestId ? { deliveryStatus: receipt || { request_id: requestId, state: 'unknown', code: 'NO_NATIVE_RECEIPT' } } : {}) };
     } catch (err) {
+      if (requestId) {
+        if (dispatched) { await readReceipt(); if (!receipt || receipt.state === 'dispatching') report({ request_id: requestId, state: 'unknown', code: 'SEND_UNCONFIRMED' }); }
+        else report({ request_id: requestId, state: 'not_sent', code: err?.code || 'PRE_SUBMIT_FAILED' });
+      }
       const msg = err?.name === 'AbortError' ? `请求超时 (${Math.round(timeoutMs / 1000)}s)` : err?.message || String(err);
       this._lastHealth = { ...this._lastHealth, ok: false, checkedAt: Date.now(), detail: msg };
       logger.error('bridge', `[${this.agentKey}] 调用失败 (${Date.now() - t0}ms)`, msg);
-      throw new Error(`[${this.agentKey}] ${msg}`);
+      throw Object.assign(new Error(`[${this.agentKey}] ${msg}`), { deliveryStatus: receipt });
     } finally {
+      if (receiptPoll) clearInterval(receiptPoll);
       clearTimeout(timer);
     }
   }

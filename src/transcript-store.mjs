@@ -13,7 +13,6 @@ export class TranscriptStore {
   constructor(filePath = null) {
     this._filePath = filePath;
     this._saveTimer = null;
-    this._saveChain = Promise.resolve();
     this._entries = this._load();
   }
 
@@ -58,38 +57,25 @@ export class TranscriptStore {
     if (!this._filePath || this._saveTimer) return;
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      this._saveAsync();
+      this.flushSync();
     }, SAVE_DEBOUNCE_MS);
     this._saveTimer.unref();
   }
 
-  _saveAsync() {
-    if (!this._filePath) return;
-    const snapshot = JSON.stringify(this._entries.slice(-MAX_STORED), null, 2);
-    const dir = path.dirname(this._filePath);
-    const tmpPath = path.join(dir, `.${path.basename(this._filePath)}.${process.pid}.${Date.now()}.tmp`);
-    this._saveChain = this._saveChain
-      .then(async () => {
-        await fs.promises.mkdir(dir, { recursive: true });
-        await fs.promises.writeFile(tmpPath, snapshot, 'utf8');
-        await fs.promises.rename(tmpPath, this._filePath);
-      })
-      .catch(async (err) => {
-        await fs.promises.unlink(tmpPath).catch(() => {});
-        logger.warn('transcript', `保存聊天记录失败: ${err.message}`);
-      });
-  }
-
-  flushSync() {
+  // A delivery transition must reach disk before a potentially irreversible send.
+  // Use one atomic writer so an earlier deferred snapshot cannot overwrite a receipt.
+  flushSync({ strict = false } = {}) {
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
     if (!this._filePath) return;
     try {
+      fs.mkdirSync(path.dirname(this._filePath), { recursive: true });
       writeJsonAtomicSync(this._filePath, this._entries.slice(-MAX_STORED));
     } catch (err) {
       logger.warn('transcript', `同步保存聊天记录失败: ${err.message}`);
+      if (strict) throw err;
     }
   }
 }
