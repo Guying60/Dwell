@@ -4,6 +4,7 @@ import path from 'node:path';
 import { findChromiumExe, prepareGeminiExtension, prepareMuseExtension } from './bridge-manager.mjs';
 import { LlbotDockerHelper } from './llbot-docker.mjs';
 import { logger } from './logger.mjs';
+import { QqRecovery } from './qq-recovery.mjs';
 
 /**
  * Encapsulates onboarding environment inspection and local environment actions
@@ -35,6 +36,11 @@ export class SetupService {
       llbotDir: path.join(rootDir, 'llbot-configs'),
     };
     this.llbotDocker = new LlbotDockerHelper(this.paths.llbotDir);
+    this.qqRecovery = new QqRecovery({
+      config, onebot, docker: this.llbotDocker, onChange: onStateChange,
+      isBusy: key => Boolean(this.bridges[key]?.isBusy),
+    });
+    this.qqRecovery.start();
     this._musePollTimer = null;
     this._geminiPollTimer = null;
     this._timers = new Set();
@@ -173,6 +179,7 @@ export class SetupService {
         museConnected: Boolean(accounts.muse?.connected),
         geminiConnected: Boolean(accounts.gemini?.connected),
         docker: dockerStatus,
+        recovery: this.qqRecovery?.getStatus() || {},
         summary: llbotDone
           ? '两个 QQ 小号均已在线'
           : accounts.muse?.connected || accounts.gemini?.connected
@@ -385,6 +392,7 @@ export class SetupService {
   }
 
   dispose() {
+    this.qqRecovery?.stop();
     clearInterval(this._musePollTimer);
     this._musePollTimer = null;
     clearInterval(this._geminiPollTimer);

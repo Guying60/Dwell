@@ -9,6 +9,7 @@
     "owner_name": "玛",
     "onebot_access_token": "",
     "llbot_auth_token": "",
+    "llbot_auto_recover": false,
     "napcat_mode": "reverse_ws",
     "forward_ws_urls": {
       "muse": "ws://127.0.0.1:3001",

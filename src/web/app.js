@@ -651,7 +651,7 @@ function llbotAccounts(step) {
     const qq = S.state.agents?.[key]?.qq;
     const displayName = agentName(key);
     const name = esc(displayName);
-    const {qqOk: connected, qqLabel} = agentStatus(key, S.state.agents[key]);
+    const {qqOk: connected, qqLabel, recovery} = agentStatus(key, S.state.agents[key]);
     const id = hasNumber(key, qq) ? `QQ ${esc(qq)}` : '未填写 QQ 号';
     const wsUrl = `${wsProto}//${location.host}/onebot/${key}`;
     const webUrl = docker.webUrls?.[key] || `http://127.0.0.1:${key === 'muse' ? 3081 : 3082}`;
@@ -662,7 +662,7 @@ function llbotAccounts(step) {
     return `
       <div class="setup-account">
         ${avatar(key, displayName)}
-        <div class="account-id"><strong>${name}</strong><span>${id}</span></div>
+        <div class="account-id"><strong>${name}</strong><span>${id}</span>${recovery ? `<span>${esc(recovery)}</span>` : ''}</div>
         <span class="account-status${connected ? ' connected' : ''}">${qqLabel}</span>
         <div class="account-actions">
           <button class="btn sm" data-copy-text="${esc(wsUrl)}" data-copy-label="已复制 ${name} 的反向 WS 地址" aria-label="复制 ${name} 的反向 WS 地址" title="${esc(wsUrl)}">${icon('copy')}复制 WS 地址</button>
@@ -876,13 +876,14 @@ function closeSetup() {
 function agentStatus(k, a) {
   const nc = S.state.qq?.connections?.[k];
   const proc = S.state.bridge_procs?.[k];
-  const bridgeOk = Boolean(a.health?.ok);
+  const bridgeOk = Boolean(a?.health?.ok);
   const fresh = S.sse === 'open' && S.ready;
   const qqOk = fresh && nc?.connected === true && nc.qqOnline === true;
   const qqLabel = !fresh ? 'QQ 状态待确认' : !nc?.connected ? 'OneBot 未连接'
     : qqOk ? 'QQ 在线' : nc.qqOnline === false ? 'QQ 已掉线' : 'QQ 状态待确认';
   const booting = !bridgeOk && (proc?.state === 'installing' || proc?.state === 'starting');
-  return { nc, proc, bridgeOk, qqOk, qqLabel, booting };
+  const recovery = fresh && !qqOk ? S.state.setup?.steps?.find(s => s.id === 'llbot')?.recovery?.[k] || '' : '';
+  return { nc, proc, bridgeOk, qqOk, qqLabel, recovery, booting };
 }
 
 const PROC_LABEL = { installing: '安装中…', starting: '启动中…' };
@@ -904,7 +905,7 @@ function renderMembers() {
     </div>`;
   const agents = agentsOf()
     .map(([k, a]) => {
-      const { proc, bridgeOk, qqOk, qqLabel, booting } = agentStatus(k, a);
+      const { proc, bridgeOk, qqOk, qqLabel, recovery, booting } = agentStatus(k, a);
       const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk ? 'ok' : bridgeOk || qqOk ? 'warn' : '';
       const sub = a.busy
         ? '正在思考…'
@@ -922,10 +923,10 @@ function renderMembers() {
           ${avatar(k, a.display_name, { dot: dot || 'idle' })}
           <span class="av-edit" aria-hidden="true">${icon('camera')}</span>
         </button>
-        <button type="button" class="member-main" data-insert="@${esc(a.display_name)} " title="${esc(sub)} · 点击点名">
+        <button type="button" class="member-main" data-insert="@${esc(a.display_name)} " title="${esc(sub)}${recovery ? ` · ${esc(recovery)}` : ''} · 点击点名">
           <span class="info">
             <span class="nm">${esc(a.display_name)}<span class="you ai">AI</span></span>
-            <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqLabel}</span>
+            <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqLabel}${recovery ? ` · ${esc(recovery)}` : ''}</span>
           </span>
           ${a.unread_count > 0 ? `<span class="unread" title="下次发言将带上这些未读消息">${a.unread_count}</span>` : ''}
         </button>
@@ -957,14 +958,14 @@ function renderLinks() {
     },
   ];
   for (const [k, a] of agentsOf()) {
-    const { nc, qqOk, qqLabel } = agentStatus(k, a);
+    const { nc, qqOk, qqLabel, recovery } = agentStatus(k, a);
     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${wsProto}//${location.host}/onebot/${k}`;
     items.push({
       ic: 'message',
       label: `OneBot · ${a.display_name}`,
       det: qqLabel,
-      title: nc?.connected ? `OneBot 通道已连接 · ${qqLabel} · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
+      title: nc?.connected ? `OneBot 通道已连接 · ${qqLabel}${recovery ? ` · ${recovery}` : ''} · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
       copy: wsUrl,
       copyLabel: `已复制 OneBot 反向 WS 地址`,
       st: qqOk ? 'ok' : nc?.connected ? (nc.qqOnline === false && S.ready ? 'err' : 'warn') : 'idle',
@@ -1419,6 +1420,9 @@ async function openSettings({ expandAdvanced = false } = {}) {
           <label class="cfg-field"><span>群内称呼</span><input class="field" name="owner_name" value="${esc(cfg.qq.owner_name)}" required /></label>
           <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 LLBot / OneBot 保持一致" /></label>
           <label class="cfg-field full"><span>LuckyLillia Auth Token（Docker / 协议端免费领取）</span><input class="field" name="llbot_auth_token" type="password" autocomplete="off" value="${esc(cfg.qq.llbot_auth_token || '')}" placeholder="从 auth.luckylillia.com 获取，可留空稍后在 WebUI 填写" /></label>
+          <label class="cfg-check full">断网恢复后自动快速登录（Docker）
+            <span class="switch"><input type="checkbox" name="llbot_auto_recover"${cfg.qq.llbot_auto_recover ? ' checked' : ''} /><span class="knob"></span></span>
+          </label>
         </div>
       </section>
       <div class="cfg-accounts">
@@ -1784,6 +1788,7 @@ async function submitSettings(e) {
       owner_name: String(fd.get('owner_name') || '').trim(),
       onebot_access_token: String(fd.get('token') || '').trim(),
       llbot_auth_token: String(fd.get('llbot_auth_token') || '').trim(),
+      llbot_auto_recover: fd.get('llbot_auto_recover') === 'on',
     },
     agents: {},
   };

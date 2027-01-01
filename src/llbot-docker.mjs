@@ -131,6 +131,46 @@ function runDockerCompose(args, llbotDir, env) {
   });
 }
 
+export async function quickLoginViaWebui({ webPort, password, qq, canLogin, fetcher = fetch }) {
+  if (![3081, 3082].includes(webPort) || !canLogin()) return 'cancelled';
+  if (!password) return 'auth_required';
+  const headers = { 'X-Webui-Token': crypto.createHash('sha256').update(password).digest('hex') };
+  const call = async (route, body, timeout = 5000) => {
+    const res = await fetcher(`http://127.0.0.1:${webPort}/api/${route}`, {
+      headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      redirect: 'error', signal: AbortSignal.timeout(timeout),
+    });
+    if (res.status === 401 || res.status === 403) return { authRequired: true };
+    if (!res.ok) return {};
+    return await res.json();
+  };
+  try {
+    const inspectLogin = async () => {
+      const info = await call('login-info');
+      if (info.authRequired) return 'auth_required';
+      const data = info.data;
+      if (!info.success || data?.mode !== 'direct' || data.ntProtocol !== true || data.loginMethod !== 'qr' ||
+          (data.uin && String(data.uin) !== qq)) return 'failed';
+      return data.online === true ? 'already_online' : data.online === false ? 'offline' : 'failed';
+    };
+    const before = await inspectLogin();
+    if (before !== 'offline') return before;
+    const list = await call('quick-login-list');
+    if (list.authRequired) return 'auth_required';
+    if (!list.success || list.data?.ready !== true ||
+        !Array.isArray(list.data.LocalLoginInfoList) ||
+        !list.data.LocalLoginInfoList.some(a => String(a?.uin) === qq)) return 'no_cache';
+    // A person may have signed in while these reads were in flight.
+    const after = await inspectLogin();
+    if (after !== 'offline') return after;
+    if (!canLogin()) return 'cancelled';
+    const result = await call('quick-login', { uin: qq }, 65000);
+    if (result.authRequired) return 'auth_required';
+    return result.success === true && result.data?.result === '0' ? 'accepted' : 'failed';
+  } catch { return 'failed'; }
+}
+
 export class LlbotDockerHelper {
   constructor(llbotDir) {
     this.llbotDir = llbotDir;
@@ -142,6 +182,27 @@ export class LlbotDockerHelper {
     this.hasAuthToken = this._hasStoredAuthToken();
     this._busy = null;
     this._probeInitialAsync();
+  }
+
+  // Only the project's own loopback Docker WebUI may receive its existing password hash.
+  async quickLogin(key, qq, canLogin) {
+    const bot = DOCKER_BOTS.find(item => item.key === key);
+    if (!bot || !canLogin()) return 'cancelled';
+    const format = '{{json .State.Running}}|{{json .NetworkSettings.Ports}}|{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}|{{json (index .Config.Labels "com.docker.compose.service")}}';
+    try {
+      const { stdout } = await execFileAsync('docker', ['inspect', '--format', format, `llbot-${key}`], { windowsHide: true, timeout: 4000 });
+      const [running, ports, dir, service] = stdout.trim().split('|').map(x => JSON.parse(x));
+      const bindings = ports?.['3080/tcp'];
+      const sameDir = typeof dir === 'string' && (process.platform === 'win32'
+        ? path.resolve(dir).toLowerCase() === path.resolve(this.llbotDir).toLowerCase()
+        : path.resolve(dir) === path.resolve(this.llbotDir));
+      if (!running || !sameDir || service !== `llbot-${key}` || bindings?.length !== 1 ||
+          bindings[0].HostIp !== '127.0.0.1' || bindings[0].HostPort !== String(bot.webPort)) return 'failed';
+    } catch { return 'failed'; }
+    if (!canLogin()) return 'cancelled';
+    const password = readTrimmedFile(path.join(this.llbotDir, 'data', key, 'webui_token.txt'));
+    if (!password) return 'auth_required';
+    return quickLoginViaWebui({ webPort: bot.webPort, password, qq, canLogin });
   }
 
   _readExistingWebuiPassword() {
