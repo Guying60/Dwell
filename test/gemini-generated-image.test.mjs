@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
-import { validateImageRequest, downloadGeneratedImage, MAX_TURN_IMAGE_BYTES } from '../src/gemini-agent-bridge/extension/generated-image.js';
+import { validateImageRequest, downloadGeneratedImage, diagnoseGeneratedImage, MAX_TURN_IMAGE_BYTES } from '../src/gemini-agent-bridge/extension/generated-image.js';
 
 const src = await readFile(new URL('../src/gemini-agent-bridge/extension/content-agent.js', import.meta.url), 'utf8');
 const from = src.indexOf('  function approvedGeneratedSource(');
 const to = src.indexOf('  function classifyApprovalButtonRole(', from);
-const fixtureCode = `${src.slice(from, to)}\n({ collectConversationBubbles, snapshotReply, freshReply, collectImageCandidates, imageReady, extractImagesFromBubbles, readImageSource, readImageResponse })`;
+const fixtureCode = `${src.slice(from, to)}\n({ collectConversationBubbles, snapshotReply, freshReply, collectImageCandidates, imageReady, latestDiagnosticImage, extractImagesFromBubbles, readImageSource, readImageResponse })`;
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
 
 class Element {
@@ -120,7 +120,7 @@ test('image URL and raw-byte budget reject arbitrary URLs and oversized media', 
   assert.equal(calls.length, 0);
   const result = await api.readImageSource('https://gemini.google.com/fixture.png', 1000);
   assert.equal(result.base64, PNG);
-  assert.equal(calls[0].options.redirect, 'error');
+  assert.equal(calls[0].options.redirect, 'manual');
   await assert.rejects(api.readImageResponse(new Response(new Uint8Array(1000), { headers: { 'content-type': 'image/png' } }), 100), /limit/);
 });
 
@@ -151,8 +151,8 @@ test('original image bytes fetched without redirects; credentialed retry only fo
   });
   assert.deepEqual(result, { ok: true, bytes: bytes.length, mimeType: 'image/png', base64: PNG });
   assert.deepEqual(calls, [
-    { source: url, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' },
-    { source: url, credentials: 'include', redirect: 'error', referrerPolicy: 'no-referrer' },
+    { source: url, credentials: 'omit', redirect: 'manual', referrerPolicy: 'no-referrer' },
+    { source: url, credentials: 'include', redirect: 'manual', referrerPolicy: 'no-referrer' },
   ]);
   const unexpected = () => { assert.fail('Invalid target was requested'); };
   assert.deepEqual(await downloadGeneratedImage({ ...request, url: 'http://127.0.0.1/private' }, unexpected), { ok: false, code: 'source' });
@@ -193,13 +193,89 @@ test('Gemini daemon health distinguishes stale worker/content revisions and miss
   const get=async()=>await fetch(base+'/v1/bridge/status',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json());
   async function verify(msg,expectedOutdated,expectedContent) {
     socket.send(JSON.stringify(msg));
-    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.1');return;}await new Promise(r=>setTimeout(r,10));}
+    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.2');return;}await new Promise(r=>setTimeout(r,10));}
     assert.fail('version state not updated');
   }
   await verify({type:'HELLO',version:'1.0.0',tabUrl:'https://gemini.google.com/agent',authState:'READY'},true,null);
-  await verify({type:'STATUS',version:'1.0.1',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
-  await verify({type:'PONG',version:'1.0.1',contentVersion:'1.0.1',tabUrl:'https://gemini.google.com/agent'},false,'1.0.1');
-  await verify({type:'STATUS',version:'1.0.1',contentVersion:null,tabUrl:null},false,null);
+  await verify({type:'STATUS',version:'1.0.2',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
+  await verify({type:'PONG',version:'1.0.2',contentVersion:'1.0.2',tabUrl:'https://gemini.google.com/agent'},false,'1.0.2');
+  await verify({type:'STATUS',version:'1.0.2',contentVersion:null,tabUrl:null},false,null);
   assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'image_fetch',code:'FETCH_HTTP_403'}),/FETCH_HTTP_403/);
-  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.1'}),/1\.0\.1/);
+  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.2'}),/1\.0\.2/);
+});
+
+
+test('CDN redirect is detected without following or exporting Location', async () => {
+  const request = {url:'https://lh3.google.com/gg/fixture', limit:1000};
+  let calls=0;
+  const opaque=await downloadGeneratedImage(request, async(url,opts)=>{calls++;assert.equal(opts.redirect,'manual');return { type:'opaqueredirect',status:0, ok:false };});
+  assert.deepEqual(opaque,{ok:false,code:'fetch',reason:'FETCH_REDIRECT'});assert.equal(calls,1);
+  const ordinary=await downloadGeneratedImage(request,async()=>{calls++;return Response.redirect('https://external.invalid/never',302);});
+  assert.deepEqual(ordinary,{ok:false,code:'fetch',reason:'FETCH_REDIRECT'});assert.equal(calls,2);
+});
+
+
+test('diagnostic picks only latest visible assistant generated card and refuses ambiguity', () => {
+  const oldImage=img('https://lh3.google.com/gg/old');
+  const latestImage=img('https://lh3.google.com/gg/new');
+  const userImage=img('https://lh3.google.com/gg/user');
+  const root=el('main',{},'',row('user','previous'),card(oldImage),row('user','new',userImage),row('assistant','ok'),card(latestImage));
+  const api=harness(root);
+  assert.equal(api.latestDiagnosticImage(api.collectConversationBubbles()).source,latestImage.src);
+  root.children.push(card(img('https://lh3.google.com/gg/x'),img('https://lh3.google.com/gg/y')));
+  assert.equal(api.latestDiagnosticImage(api.collectConversationBubbles()).code,'DIAG_AMBIGUOUS');
+});
+
+test('direct image diagnosis reports anonymous/credentialed HTTP status, not source or bytes encoding', async () => {
+  const request={url:'https://lh3.google.com/gg/private-signed-url',limit:1000};
+  let calls=0;
+  const result=await diagnoseGeneratedImage(request,async(url,opts)=>{calls++;assert.equal(opts.redirect,'manual');return calls===1?new Response(null,{status:403}):new Response(Buffer.from(PNG,'base64'),{headers:{'content-type':'image/png'}});});
+  assert.deepEqual(result,{code:'OK',stage:'fetch',anonymousStatus:403,credentialedStatus:200,bytes:Buffer.from(PNG,'base64').length});
+  assert.equal(calls,2);assert.ok(!JSON.stringify(result).includes('private-signed-url'));assert.ok(!JSON.stringify(result).includes(PNG));
+  const opaque=await diagnoseGeneratedImage(request,async()=>({type:'opaqueredirect',status:0,ok:false}));
+  assert.deepEqual(opaque,{code:'FETCH_REDIRECT',stage:'fetch',anonymousStatus:0});
+});
+
+test('diagnose-image RPC requires authentication, empty body and current loaded bound content; returns metadata only', async t=> {
+  const { createGeminiAgentDaemon }=await import('../src/gemini-agent-bridge/daemon.mjs');
+  const fs=await import('node:fs/promises'),os=await import('node:os'),path=await import('node:path');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'gemini-diagnostic-fixture-'));
+  const token='fixture-diagnostic-token';
+  const daemon=createGeminiAgentDaemon({host:'127.0.0.1',port:0,token,attachmentsDir:dir,heartbeatIntervalMs:0,logger:()=>{}});
+  const address=await daemon.listen(),base='http://127.0.0.1:'+address.port;
+  const socket=new WebSocket('ws://127.0.0.1:'+address.port+'/ws',['gemini-agent-bridge','auth.'+Buffer.from(token).toString('hex')]);
+  t.after(async()=>{socket.close();await daemon.close();await fs.rm(dir,{recursive:true,force:true})});
+  await new Promise((r,j)=>{socket.addEventListener('open',r,{once:true});socket.addEventListener('error',j,{once:true})});
+  const request=(body='{}',auth=true)=>fetch(base+'/v1/bridge/diagnose-image',{method:'POST',headers:{'Content-Type':'application/json',...(auth?{Authorization:'Bearer '+token}:{})},body});
+  assert.equal((await request('{}',false)).status,401);
+  assert.equal((await request('{"url":"https://arbitrary.invalid"}')).status,400);
+  assert.equal((await request()).status,409);
+  socket.send(JSON.stringify({type:'HELLO',version:'1.0.2',contentVersion:'1.0.2',tabUrl:'https://gemini.google.com/agent',authState:'READY'}));
+  for(let i=0;i<20;i++){const h=await fetch(base+'/health').then(r=>r.json());if(h.contentVersion==='1.0.2')break;await new Promise(r=>setTimeout(r,10));}
+  let rpc;
+  const gotRpc=new Promise(resolve=>socket.addEventListener('message',ev=>{const m=JSON.parse(ev.data);if(m.action==='DIAGNOSE_GENERATED_IMAGE'){rpc=m;resolve(m)}}));
+  const pendingRen=request();await gotRpc;
+  assert.match(rpc.payload.nonce,/^[a-f0-9]{32}$/);assert.deepEqual(Object.keys(rpc.payload),['nonce']);
+  assert.equal((await request()).status,409);
+  socket.send(JSON.stringify({type:'RPC_RESPONSE',reqId:rpc.reqId,ok:true,data:{code:'FETCH_REDIRECT',stage:'fetch',anonymousStatus:0,source:'https://signed.invalid',base64:PNG,cookie:'secret'}}));
+  const completed=await pendingRen;assert.equal(completed.status,200);assert.deepEqual(await completed.json(),{ok:true,diagnostic:{code:'FETCH_REDIRECT',stage:'fetch',anonymousStatus:0}});
+});
+
+
+test('diagnostic worker is bound to exact current tab/frame and refuses stale nonce, wrong origin or busy', async () => {
+  const source=await readFile(new URL('../src/gemini-agent-bridge/extension/background.js', import.meta.url),'utf8');
+  const from=source.indexOf('async function diagnoseBoundGeneratedImage('),to=source.indexOf('async function handleDaemonMessage(',from);
+  const page='https://gemini.google.com/agent';
+  const selectedSource='https://lh3.google.com/gg/private';
+  let version='1.0.2',tab={id:7,url:page,status:'complete'},calls=[],fetches=0;
+  const context={usedImageDiagnosisNonces:new Set(),imageDiagnosisBusy:false,reloadScheduled:false,activeTurnTickers:new Map(),cachedApprovals:[],activeTabInfo:{tabId:7,url:page,authState:'READY'},contentVersion:version,extensionVersion:version,socket:{},connected:true,isAgentUrl:u=>u===page,isAppUrl:()=>false,MAX_TURN_IMAGE_BYTES,validateImageRequest,
+    diagnoseGeneratedImage:async request=>{assert.equal(request.url,selectedSource);fetches++;return {code:'OK',stage:'fetch',bytes:123};},
+    chrome:{permissions:{contains:async()=>true},tabs:{get:async id=>{assert.equal(id,7);return tab;},sendMessage:async(id,msg,scope)=>{assert.equal(id,7);assert.equal(scope.frameId,0);calls.push(msg.type);return {ok:true,nonce:msg.nonce,instance:'fixture-instance',source:selectedSource,contentVersion:version};}}}};
+  const diagnose=vm.runInNewContext(source.slice(from,to)+'\ndiagnoseBoundGeneratedImage',context);
+  const nonce='a'.repeat(32);assert.equal((await diagnose({nonce})).code,'OK');
+  assert.deepEqual(calls,['DIAGNOSE_GENERATED_IMAGE_SOURCE','DIAGNOSE_GENERATED_IMAGE_VERIFY']);
+  assert.equal(fetches,1);assert.equal((await diagnose({nonce})).code,'DIAG_STALE');
+  tab={id:7,url:'https://external.invalid',status:'complete'};assert.equal((await diagnose({nonce:'b'.repeat(32)})).code,'DIAG_STALE');
+  assert.equal(fetches,1);assert.equal(calls.length,2);
+  context.activeTurnTickers.set('fixture',{});assert.equal((await diagnose({nonce:'c'.repeat(32)})).code,'DIAG_BUSY');assert.equal(fetches,1);
 });

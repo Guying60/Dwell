@@ -107,6 +107,34 @@ export class OpenAIBridgeClient {
     }
   }
 
+  /** Local one-shot diagnosis of the latest existing generated Gemini image. No model turn. */
+  diagnoseExistingImage(managedPort) {
+    if (this.agentKey !== 'gemini' || this.isBusy) throw new Error('仅可在 Gemini 空闲时诊断已有生成图');
+    const base = new URL(this._baseUrl());
+    if (base.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(base.hostname) || base.username || base.password || base.pathname !== '/v1' || base.search || base.hash || Number(base.port || 80) !== managedPort || !this.config.api_key) {
+      throw new Error('仅支持已认证的本机受管 Gemini 桥接');
+    }
+    this._pendingCount += 1;
+    const task = this._queue.then(async () => {
+      const res = await fetch(`http://127.0.0.1:${managedPort}/v1/bridge/diagnose-image`, {
+        method: 'POST', headers: { ...this._authHeaders(), 'Content-Type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(35000),
+      });
+      if (!res.ok) throw new Error(res.status === 404 ? '当前桥接版本不支持已有图片诊断，请更新并重载' : `图片诊断未执行（HTTP ${res.status}）；请确认原 Gemini 标签页及扩展均就绪且没有等待中的任务`);
+      const data = await res.json();
+      if (!data?.ok || !data.diagnostic || typeof data.diagnostic !== 'object') throw new Error('图片诊断未返回有效结果');
+      const raw=data.diagnostic;
+      const codes=new Set(['OK','PERMISSION','SCOPE','SOURCE','LIMIT','CANCELLED','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE','FETCH','FETCH_REDIRECT','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER']);
+      const safe={ code:codes.has(raw.code)?raw.code:'FETCH_UNCLASSIFIED' };
+      if (['selection','permission','fetch'].includes(raw.stage)) safe.stage=raw.stage;
+      for (const key of ['statusCode','anonymousStatus','credentialedStatus']) if (Number.isInteger(raw[key]) && (raw[key]===0 || raw[key]>=100 && raw[key]<=599)) safe[key]=raw[key];
+      if (Number.isInteger(raw.bytes) && raw.bytes>=0 && raw.bytes<=10*1024*1024) safe.bytes=raw.bytes;
+      logger.info('bridge',diagnostic('IMAGE_READ_DIAG',{agent:'gemini',reasonCode:safe.code,stage:safe.stage,statusCode:safe.statusCode,anonymousStatus:safe.anonymousStatus,credentialedStatus:safe.credentialedStatus,bytes:safe.bytes}));
+      return {ok:true,diagnostic:safe};
+    });
+    this._queue = task.catch(() => {});
+    return task.finally(() => { this._pendingCount=Math.max(0,this._pendingCount-1); });
+  }
+
   _resolveImages(images) {
     if (!Array.isArray(images) || images.length === 0) return [];
     const out = [];

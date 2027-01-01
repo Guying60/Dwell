@@ -8,7 +8,7 @@ const KEEP_DAYS = 7;
 // Diagnostics are metadata only. Keep an explicit schema rather than serializing
 // arbitrary request, error, DOM, config or message objects into the log.
 const diagnosticIds = new Set(['messageId','turnId','requestId','taskId','attemptId','clientMessageId','connectionId','httpRequestId']);
-const diagnosticNumbers = new Set(['attempt','count','elapsedMs','statusCode','rows','bytes','pageSize','imageCount','textLength','queueDepth','historySeq','chunkIndex','chunkCount','pendingCount','replying','targetCount','timeoutMs','port','shortId','optionIndex','retryCount','clientCount',
+const diagnosticNumbers = new Set(['attempt','count','elapsedMs','statusCode','anonymousStatus','credentialedStatus','rows','bytes','pageSize','imageCount','textLength','queueDepth','historySeq','chunkIndex','chunkCount','pendingCount','replying','targetCount','timeoutMs','port','shortId','optionIndex','retryCount','clientCount',
   'at','workerStartedAt','tabId','stableMs','pendingImages','candidates','captured','unready','fetch','limit','unanchored','observedImages','observedPlaceholders','lazyFetched','imageExpected','lateMediaWait','stored','sourceFailures','queueWaitMs','queuedTurns','inputChars','replyChars','attachmentCount','approvalCount','pendingApprovals','pendingRpc']);
 const diagnosticCodes = new Set(['stage','reasonCode','mode','status','result','source','operation','kind','action','method','route','decision','errorCode','authState','reason']);
 const diagnosticFlags = new Set(['hasMore','compact','connected','online','busy','reloading','available','accepted','success','delivered','hasImage','scopeChanged','retryable','enabled',

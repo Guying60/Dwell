@@ -29,6 +29,7 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let activeAbortController = null;
   let activeTaskId = null;
+  let diagnosticSelection = null;
   const approvalDomRegistry = new Map(); // approvalId -> { container, buttons: [{ index, label, role, el }] }
   let lastApprovalSignature = '';
   const turnWakeResolvers = new Set();
@@ -692,6 +693,14 @@
   };
   const imageReady = img => Boolean(imageSource(img) && img.complete && img.naturalWidth >= 64 && img.naturalHeight >= 64);
 
+  function latestDiagnosticImage(bubbles) {
+    const latest = [...bubbles].reverse().find(b => b.role === 'assistant' && b.imageCard && isVisible(b.el));
+    if (!latest) return {code:'DIAG_NO_IMAGE'};
+    const sources = [...new Set(collectImageCandidates([latest]).images.filter(img => isVisible(img) && imageReady(img)).map(imageSource).filter(approvedGeneratedSource))];
+    if (sources.length !== 1) return {code:sources.length ? 'DIAG_AMBIGUOUS' : 'DIAG_NO_IMAGE'};
+    return {source:sources[0]};
+  }
+
   function snapshotReply(bubbles, expectedPrompt) {
     const assistants = bubbles.filter(b => b.role === 'assistant');
     const users = bubbles.filter(b => b.role === 'user');
@@ -746,6 +755,7 @@
   }
 
   async function readImageResponse(res, limit) {
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) throw new Error('redirect');
     if (!res.ok) throw new Error('fetch');
     const mimeType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (!RASTER_MIME.test(mimeType)) throw new Error('source');
@@ -790,7 +800,7 @@
     if ((!local && !generated) || u.username || u.password) throw new Error('source');
     // Never fetch arbitrary URLs found in model-generated HTML or send its link back to the Hub.
     const read = async credentials => readImageResponse(await fetch(u.href, {
-      credentials, redirect: 'error', signal: AbortSignal.timeout(12000),
+      credentials, redirect: 'manual', signal: AbortSignal.timeout(12000),
     }), limit);
     if (generated) {
       // The SW has the user-approved permission for the exact Google CDN. A bound turn can
@@ -802,11 +812,12 @@
           if (reply?.ok && RASTER_MIME.test(reply.mimeType) && Number.isSafeInteger(reply.bytes) && reply.bytes >= 64 && reply.bytes <= limit && typeof reply.base64 === 'string' && reply.base64.length === Math.ceil(reply.bytes / 3) * 4) return reply;
           if (reply?.code === 'limit' || reply?.code === 'source') throw new Error(reply.code);
           if (reply?.code === 'cancelled') throw new Error('cancelled');
+          if (reply?.reason === 'FETCH_REDIRECT') throw new Error('redirect');
         }
-      } catch (err) { if (['limit', 'source', 'cancelled'].includes(err?.message)) throw err; diagnoseImageFetch('FETCH_TRANSPORT'); }
+      } catch (err) { if (['limit', 'source', 'cancelled', 'redirect'].includes(err?.message)) throw err; diagnoseImageFetch('FETCH_TRANSPORT'); }
       // A signed image URL may permit credential-free CORS; do not send cookies unnecessarily.
       try { return await read('omit'); }
-      catch (err) { if (err?.message === 'limit' || err?.message === 'source') throw err; }
+      catch (err) { if (err?.message === 'limit' || err?.message === 'source' || err?.message === 'redirect') { if (err.message === 'redirect') diagnoseImageFetch('FETCH_REDIRECT'); throw err; } }
     }
     return read('include');
   }
@@ -1191,7 +1202,7 @@
       if (diagCount++ >= 80 && !['reply_finished','reply_timeout','reply_deadline','content_done','content_error'].includes(stage)) return;
       try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, hidden: document.hidden, focused: document.hasFocus(), ...fields }).catch(() => {}); } catch {}
     };
-    trace('content_received', { version: '1.0.1' });
+    trace('content_received', { version: '1.0.2' });
     let submitAttempted = false;
     let deliveryAnchored = false;
     const releaseLock = acquireActiveTurnLock();
@@ -1415,6 +1426,25 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
 
+    if (msg.type === 'DIAGNOSE_GENERATED_IMAGE_SOURCE' || msg.type === 'DIAGNOSE_GENERATED_IMAGE_VERIFY') {
+      const nonce = msg.nonce;
+      const code = value => sendResponse({ok:false,code:value});
+      if (typeof nonce !== 'string' || !/^[a-f0-9]{32}$/.test(nonce) || msg.expectedUrl !== location.href || window.top !== window) { code('DIAG_STALE'); return false; }
+      if (activeTaskId || isAgentGenerating() || scanApprovals().length) { code('DIAG_BUSY'); return false; }
+      if (detectAuthState() !== 'READY') { code('DIAG_NOT_READY'); return false; }
+      const selection = latestDiagnosticImage(collectConversationBubbles());
+      if (msg.type === 'DIAGNOSE_GENERATED_IMAGE_VERIFY') {
+        const old = diagnosticSelection; diagnosticSelection = null;
+        if (!old || old.nonce !== nonce || old.expires < Date.now() || old.page !== location.href || old.source !== selection.source || msg.instance !== reloadInstance) { code('DIAG_STALE'); return false; }
+        sendResponse({ok:true,nonce,instance:reloadInstance}); return false;
+      }
+      if (!selection.source) { code(selection.code); return false; }
+      if (diagnosticSelection?.nonce === nonce) { code('DIAG_STALE'); return false; }
+      diagnosticSelection = {nonce,source:selection.source,page:location.href,expires:Date.now()+5000};
+      sendResponse({ok:true,nonce,instance:reloadInstance,source:selection.source,contentVersion:'1.0.2'});
+      return false;
+    }
+
     if (msg.type === 'CHECK_RELOAD') {
       try {
         const input = findComposerInput();
@@ -1425,7 +1455,7 @@
           Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
         const busy = Boolean(activeTaskId || isAgentGenerating() || scanApprovals().length);
         const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: '1.0.1' });
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: '1.0.2' });
       } catch { sendResponse({ ok: false }); }
       return false;
     }
@@ -1440,7 +1470,7 @@
     if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
       sendResponse({
         ok: true,
-        contentVersion: '1.0.1',
+        contentVersion: '1.0.2',
         tabUrl: location.href,
         pageMode: getPageMode(),
         authState: detectAuthState(),

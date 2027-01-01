@@ -9,6 +9,7 @@ import { createMuseAgentDaemon } from '../src/muse-agent-bridge/daemon.mjs';
 import { createGeminiAgentDaemon } from '../src/gemini-agent-bridge/daemon.mjs';
 
 for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', createGeminiAgentDaemon]]) {
+  const version = name === 'gemini' ? '1.0.2' : '1.0.1';
   test(`${name}: worker reload refuses drafts and acknowledges before own runtime reload`, async () => {
     const source = await fs.readFile(new URL(`../src/${name}-agent-bridge/extension/background.js`, import.meta.url), 'utf8');
     const start = source.indexOf('async function reloadBoundExtension(');
@@ -18,12 +19,12 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     const sequence = [];
     let draft = true;
     const ctx = vm.createContext({
-      Date, reloadScheduled: false, reloadAcked: false, activeTurnTickers: new Map(), cachedApprovals: [], EXTENSION_VERSION: '1.0.1',
+      Date, reloadScheduled: false, reloadAcked: false, activeTurnTickers: new Map(), cachedApprovals: [], EXTENSION_VERSION: version, imageDiagnosisBusy: false,
       activeTabInfo: { tabId: tab.id, url }, RELOAD_BINDING_KEY: 'fixture-binding',
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       sendWs: msg => { sequence.push(msg.data); return true; },
       setTimeout: fn => { sequence.push('scheduled'); fn(); },
-      chrome: { tabs: { get: async () => tab, sendMessage: async () => ({ ok: true, protocol: 1, instance: 'old', ready: true, draft, busy: false, url, contentVersion: '1.0.1' }) },
+      chrome: { tabs: { get: async () => tab, sendMessage: async () => ({ ok: true, protocol: 1, instance: 'old', ready: true, draft, busy: false, url, contentVersion: version }) },
         storage: { local: { set: async () => {}, remove: async () => {} } }, runtime: { reload: () => sequence.push('reload') } },
     });
     vm.runInContext(source.slice(start, end), ctx);
@@ -47,11 +48,11 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     let draft = false;
     let cleared = 0;
     const ctx = vm.createContext({
-      Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null, EXTENSION_VERSION: '1.0.1', extensionVersion: '1.0.1', contentVersion: null, observeContentVersion() {},
+      Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null, EXTENSION_VERSION: version, extensionVersion: version, contentVersion: null, observeContentVersion() {},
       activeTabInfo: {}, lastError: '', RELOAD_BINDING_KEY: 'fixture-binding',
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       chrome: { tabs: { get: async id => { assert.equal(id, 12); return { ...tab }; }, sendMessage: async id => {
-        assert.equal(id, 12); return { ok: true, protocol: 1, instance, ready: true, draft, busy: false, url, contentVersion: '1.0.1' };
+        assert.equal(id, 12); return { ok: true, protocol: 1, instance, ready: true, draft, busy: false, url, contentVersion: version };
       } }, storage: { local: { remove: async () => { cleared++; } } } },
     });
     vm.runInContext(source.slice(start, end), ctx);
@@ -92,7 +93,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
       ws.addEventListener('open', () => resolve(ws), { once: true });
       ws.addEventListener('error', reject, { once: true });
     });
-    const hello = (ws, ready = false) => ws.send(JSON.stringify({ type: 'HELLO', version: '1.0.1', extensionVersion: '1.0.1', contentVersion: '1.0.1', authState: 'READY', reloadReady: ready }));
+    const hello = (ws, ready = false) => ws.send(JSON.stringify({ type: 'HELLO', version, extensionVersion: version, contentVersion: version, authState: 'READY', reloadReady: ready }));
     const poll = async (fn) => {
       for (let i = 0; i < 30; i++) { if (await fn()) return; await delay(15); }
       assert.fail('condition was not reached');

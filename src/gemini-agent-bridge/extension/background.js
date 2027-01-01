@@ -1,5 +1,5 @@
 import { DEFAULT_BRIDGE_CONFIG } from './config.js';
-import { MAX_TURN_IMAGE_BYTES, validateImageRequest, downloadGeneratedImage } from './generated-image.js';
+import { MAX_TURN_IMAGE_BYTES, validateImageRequest, downloadGeneratedImage, diagnoseGeneratedImage } from './generated-image.js';
 
 const STORAGE_KEY = 'qq_hub_gemini_agent_bridge_cfg';
 const ALARM_NAME = 'gemini-agent-bridge-keepalive';
@@ -19,6 +19,8 @@ let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
 let cachedApprovals = [];
 let contentVersion = null;
+let imageDiagnosisBusy = false;
+const usedImageDiagnosisNonces = new Set();
 const extensionVersion = chrome.runtime.getManifest().version;
 // Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
 chrome.tabs.onUpdated?.addListener((id, change) => {
@@ -450,6 +452,37 @@ async function probeActiveTabStatus() {
   } catch { contentVersion = null; }
 }
 
+async function diagnoseBoundGeneratedImage(payload) {
+  const fail = (code,stage='selection') => ({code,stage});
+  const nonce = payload?.nonce;
+  if (typeof nonce !== 'string' || !/^[a-f0-9]{32}$/.test(nonce) || usedImageDiagnosisNonces.has(nonce) || usedImageDiagnosisNonces.size >= 64) return fail('DIAG_STALE');
+  if (imageDiagnosisBusy || reloadScheduled || activeTurnTickers.size || cachedApprovals.length) return fail('DIAG_BUSY');
+  usedImageDiagnosisNonces.add(nonce);
+  const tabId = activeTabInfo.tabId, page = activeTabInfo.url, boundSocket = socket;
+  if (tabId == null || !page || !(isAgentUrl(page) || isAppUrl(page)) || activeTabInfo.authState !== 'READY' || contentVersion !== extensionVersion) return fail('DIAG_NOT_READY');
+  imageDiagnosisBusy = true;
+  const current = async () => {
+    const tab = await chrome.tabs.get(tabId);
+    return socket === boundSocket && connected && !reloadScheduled && !activeTurnTickers.size && !cachedApprovals.length && activeTabInfo.tabId === tabId && activeTabInfo.url === page && tab.url === page && tab.status === 'complete' && !tab.frozen && !tab.discarded;
+  };
+  try {
+    if (!await current()) return fail('DIAG_STALE');
+    const selected = await chrome.tabs.sendMessage(tabId,{type:'DIAGNOSE_GENERATED_IMAGE_SOURCE',nonce,expectedUrl:page},{frameId:0});
+    if (!selected?.ok) return fail(['DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE'].includes(selected?.code) ? selected.code : 'DIAG_STALE');
+    if (selected.nonce !== nonce || typeof selected.instance !== 'string' || selected.contentVersion !== extensionVersion) return fail('DIAG_STALE');
+    const request = validateImageRequest({source:selected.source,limit:MAX_TURN_IMAGE_BYTES},{tab:{id:tabId},frameId:0,url:page},{tabId});
+    if (!request) return fail('SCOPE');
+    if (!await current()) return fail('DIAG_STALE');
+    const verified = await chrome.tabs.sendMessage(tabId,{type:'DIAGNOSE_GENERATED_IMAGE_VERIFY',nonce,expectedUrl:page,instance:selected.instance},{frameId:0});
+    if (!verified?.ok || verified.nonce !== nonce || verified.instance !== selected.instance || !await current()) return fail('DIAG_STALE');
+    if (!await chrome.permissions.contains({origins:['https://lh3.google.com/*']})) return fail('PERMISSION','permission');
+    if (!await current()) return fail('DIAG_STALE');
+    const result = await diagnoseGeneratedImage(request);
+    return await current() ? result : fail('DIAG_STALE');
+  } catch { return fail('FETCH_TRANSPORT'); }
+  finally { imageDiagnosisBusy = false; }
+}
+
 async function handleDaemonMessage(raw) {
   let msg;
   try {
@@ -540,6 +573,11 @@ async function handleDaemonMessage(raw) {
 
   if (msg.type === 'RPC_REQUEST') {
     const { reqId, action, payload } = msg;
+    if (action === 'DIAGNOSE_GENERATED_IMAGE') {
+      const data = await diagnoseBoundGeneratedImage(payload);
+      sendWs({type:'RPC_RESPONSE',reqId,ok:true,data});
+      return;
+    }
     if (action === 'RELOAD_EXTENSION') {
       await reloadBoundExtension(reqId);
       return;

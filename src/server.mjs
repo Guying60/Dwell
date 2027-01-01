@@ -21,6 +21,7 @@ const tracedRoutes = new Map([
   ['/api/control/confirm','control_confirm'], ['/api/action','control_action'],
   ['/api/setup/action','setup_action'], ['/api/shutdown','shutdown'],
   ['/api/bridge/reload-extension','extension_reload'], ['/api/config','save_config'],
+  ['/api/bridge/diagnose-image','generated_image_diagnostic'],
   ['/api/events','events'],
 ]);
 
@@ -780,6 +781,22 @@ export function createHubServer({
       } finally {
         broadcastState();
       }
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/bridge/diagnose-image') {
+      if (!isLocalActionRequest(req, 'diagnose-generated-image')) throw new HttpError(403, '仅允许本机同源控制台诊断已有生成图');
+      const body = await readActionBody(req);
+      if (!exactKeys(body, [])) throw new HttpError(400, '诊断不接受网址、文件或图片参数');
+      const bridge = bridges.gemini, proc=bridgeManager?.getStatus()?.gemini;
+      if (!bridge?.diagnoseExistingImage || !proc?.managed || proc.state !== 'running' || !Number.isInteger(proc.pid) || proc.pid <= 0) throw new HttpError(409,'请先启动本机受管 Gemini 桥接');
+      const blocker = actionBlocker('diagnose-image');
+      if (blocker) throw new HttpError(409, blocker);
+      const pending = bridge.diagnoseExistingImage(proc.port);
+      broadcastState();
+      try { sendJson(res,200,await pending); }
+      catch{ throw new HttpError(409,'图片诊断未完成，请检查 Gemini 扩展与原网页版本和空闲状态'); }
+      finally { broadcastState(); }
       return;
     }
 

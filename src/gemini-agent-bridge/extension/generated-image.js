@@ -30,12 +30,12 @@ function rasterMime(buf) {
   return null;
 }
 
-export async function downloadGeneratedImage(request, fetchImage = fetch) {
+export async function downloadGeneratedImage(request, fetchImage = fetch, { metadataOnly = false } = {}) {
   // Revalidate before fetching; never follow redirects or log the signed URL.
   try {
     if (!allowedImageUrl(request?.url) || !Number.isSafeInteger(request.limit) || request.limit < 64 || request.limit > MAX_TURN_IMAGE_BYTES) return { ok: false, code: 'source' };
   } catch { return { ok: false, code: 'source' }; }
-  const read = credentials => fetchImage(request.url, { credentials, redirect: 'error', referrerPolicy: 'no-referrer',
+  const read = credentials => fetchImage(request.url, { credentials, redirect: 'manual', referrerPolicy: 'no-referrer',
     headers: { Accept: IMAGE_TYPES.join(', ') }, signal: AbortSignal.timeout(12000) });
   try {
     let lastCredentials = 'omit';
@@ -48,10 +48,14 @@ export async function downloadGeneratedImage(request, fetchImage = fetch) {
     }
     // One bounded retry only for a transient upstream response. 401/403,
     // missing files, rate limits, malformed bodies and policy failures are not retried.
-    if ([502, 503, 504].includes(res.status)) {
+    if (!metadataOnly && [502, 503, 504].includes(res.status)) {
       await res.body?.cancel();
       await new Promise(resolve => setTimeout(resolve, 300));
       res = await read(lastCredentials);
+    }
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel();
+      return { ok: false, code: 'fetch', reason: 'FETCH_REDIRECT' };
     }
     if (!res.ok) {
       await res.body?.cancel();
@@ -79,8 +83,21 @@ export async function downloadGeneratedImage(request, fetchImage = fetch) {
     for (const chunk of chunks) { buf.set(chunk, offset); offset += chunk.byteLength; }
     const mimeType = rasterMime(buf);
     if (!mimeType || (mime !== 'application/octet-stream' && mime !== mimeType)) return { ok: false, code: 'source' };
+    if (metadataOnly) return { ok: true, bytes, mimeType };
     let binary = '';
     for (let i = 0; i < buf.length; i += 0x8000) binary += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
     return { ok: true, bytes, mimeType, base64: btoa(binary) };
   } catch (err) { return { ok: false, code: 'fetch', reason: ['AbortError','TimeoutError'].includes(err?.name) ? 'FETCH_TIMEOUT' : 'FETCH_NETWORK' }; }
+}
+
+// One diagnostic request; no URLs, cookies, body, Location or encoded media are returned.
+export async function diagnoseGeneratedImage(request, fetchImage = fetch) {
+  const statuses = {};
+  const deadline = AbortSignal.timeout(15000);
+  const result = await downloadGeneratedImage(request, async (url, options) => {
+    const response = await fetchImage(url, {...options, signal: AbortSignal.any([options.signal, deadline])});
+    if (Number.isSafeInteger(response.status) && response.status >= 0 && response.status <= 599) statuses[options.credentials === 'include' ? 'credentialedStatus' : 'anonymousStatus'] = response.status;
+    return response;
+  }, { metadataOnly: true });
+  return {code: result.ok ? 'OK' : result.reason || String(result.code || 'fetch').toUpperCase(), stage:'fetch', ...statuses, ...(result.ok ? {bytes:result.bytes} : {})};
 }
