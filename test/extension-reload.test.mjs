@@ -19,7 +19,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     const sequence = [];
     let draft = true;
     const ctx = vm.createContext({
-      Date, reloadScheduled: false, reloadAcked: false, activeTurnTickers: new Map(), cachedApprovals: [], EXTENSION_VERSION: version, imageDiagnosisBusy: false,
+      Date, reloadScheduled: false, reloadAcked: false, reloadBinding: null, activeTurnTickers: new Map(), cachedApprovals: [], EXTENSION_VERSION: version, imageDiagnosisBusy: false,
       activeTabInfo: { tabId: tab.id, url }, RELOAD_BINDING_KEY: 'fixture-binding',
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       sendWs: msg => { sequence.push(msg.data); return true; },
@@ -49,7 +49,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     let cleared = 0;
     const ctx = vm.createContext({
       Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null, EXTENSION_VERSION: version, extensionVersion: version, contentVersion: null, observeContentVersion() {},
-      activeTabInfo: {}, lastError: '', RELOAD_BINDING_KEY: 'fixture-binding',
+      activeTabInfo: {}, lastError: '', RELOAD_BINDING_KEY: 'fixture-binding', ensurePageKeepalive: async id => assert.equal(id, 12),
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       chrome: { tabs: { get: async id => { assert.equal(id, 12); return { ...tab }; }, sendMessage: async id => {
         assert.equal(id, 12); return { ok: true, protocol: 1, instance, ready: true, draft, busy: false, url, contentVersion: version };

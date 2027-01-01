@@ -21,9 +21,12 @@ test('Hub reports stale worker/content versions separately from bridge connectiv
     const client = new OpenAIBridgeClient(agent, { openai_base_url });
     let h = await client.checkHealth();
     assert.equal(h.ok, true); assert.equal(h.extensionConnected, true); assert.equal(h.extensionOutdated, true);
-    assert.match(h.detail, /重载扩展并刷新原网页/);
+    assert.match(h.detail, /重载扩展/);
+    assert.doesNotMatch(h.detail, /刷新原网页/);
     version = '1.0.1';
     h = await client.checkHealth(); assert.equal(h.extensionOutdated, true); assert.equal(h.contentVersion, '1.0.0');
+    assert.match(h.detail, /刷新原网页/);
+    assert.doesNotMatch(h.detail, /重载扩展/);
     content = '1.0.1';
     h = await client.checkHealth(); assert.equal(h.extensionOutdated, false); assert.doesNotMatch(h.detail, /版本过旧/);
   }

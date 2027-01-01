@@ -30,7 +30,7 @@ import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
 const BRIDGE_VERSION = '1.0.0';
-const EXPECTED_EXTENSION_VERSION = '1.0.2';
+const EXPECTED_EXTENSION_VERSION = '1.0.3';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -724,7 +724,10 @@ export function createMuseAgentDaemon({
             reloadUntil = 0;
             reloadPending = false;
             reloadConnection = null;
-            sendJson(res, data?.code === 'RELOAD_BUSY' ? 409 : 503, { error: { code: data?.code || 'RELOAD_UNAVAILABLE', message: '页面不满足安全重载条件' } });
+            const message = data?.code === 'RELOAD_BUSY' ? '请先处理 Muse 页面的草稿、任务或待审批操作，再重载扩展'
+              : data?.code === 'RELOAD_MANUAL_REFRESH' ? '原 Muse 网页尚未就绪，请先保存草稿并刷新原网页'
+              : '原 Muse 标签页不可用，请确认页面已打开并加载完成';
+            sendJson(res, data?.code === 'RELOAD_BUSY' ? 409 : 503, { error: { code: data?.code || 'RELOAD_UNAVAILABLE', message } });
             return;
           }
           reloadAccepted = true;

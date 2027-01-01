@@ -5,6 +5,8 @@ import vm from 'node:vm';
 import { formatTurnDiagnostic } from '../src/muse-agent-bridge/daemon.mjs';
 
 const source = await readFile(new URL('../src/muse-agent-bridge/extension/background.js', import.meta.url), 'utf8');
+const pageScript = await readFile(new URL('../src/muse-agent-bridge/extension/page-keepalive.js', import.meta.url), 'utf8');
+const { version } = JSON.parse(await readFile(new URL('../src/muse-agent-bridge/extension/manifest.json', import.meta.url)));
 const worker = source.slice(source.indexOf('const STORAGE_KEY'), source.indexOf('chrome.runtime.onMessage.addListener'));
 const taskId = 'turn_test_01234567';
 
@@ -63,20 +65,91 @@ test('frozen or incompatible existing tab fails before submission', async () => 
   assert.ok(stale.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'CONTENT_NOT_READY'));
 });
 
-test('an older MAIN script left after extension reload requires a page refresh before sending', async () => {
-  const f = fixture();
-  const page = vm.createContext({
-    __QQ_HUB_PAGE_KEEPALIVE_LOADED__: true,
-    window: { requestAnimationFrame: function qqHubRaf() {} },
-  });
-  f.context.chrome.scripting.executeScript = async ({ func, args }) => {
-    if (!func) return [];
-    return [{ result: vm.runInContext(`(${func})`, page)(...args) }];
-  };
-  await f.run();
-  assert.ok(!f.calls.includes('RUN_TURN'));
-  assert.ok(f.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'KEEPALIVE_NOT_READY' && m.deliveryState === 'not_sent'));
+test('a partial or unrecognized MAIN script cannot authorize a send', async () => {
+  for (const installed of [true, 'unknown']) {
+    const f = fixture();
+    const page = vm.createContext({
+      __QQ_HUB_PAGE_KEEPALIVE_LOADED__: installed, document: {},
+      window: { requestAnimationFrame: function qqHubRaf() {}, cancelAnimationFrame: function qqHubCaf() {} },
+    });
+    f.context.chrome.scripting.executeScript = async ({ func }) => {
+      const result = func ? vm.runInContext(`(${func})()`, page) : vm.runInContext(pageScript, page);
+      return [{ result }];
+    };
+    await f.run();
+    assert.ok(!f.calls.includes('RUN_TURN'));
+    assert.ok(f.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'KEEPALIVE_NOT_READY' && m.deliveryState === 'not_sent'));
+  }
 });
+
+test('a repeated reload cannot discard the original page binding or interrupt a turn', async () => {
+  const { context, messages, calls } = fixture();
+  vm.runInContext("reloadBinding = { tabId: 7 }; activeTurnTickers.set('task', { tabId: 7 });", context);
+  await context.reloadBoundExtension('busy');
+  assert.equal(messages.at(-1).data.code, 'RELOAD_BUSY');
+  vm.runInContext('activeTurnTickers.clear()', context);
+  await context.reloadBoundExtension('waiting');
+  assert.equal(messages.at(-1).data.code, 'RELOAD_MANUAL_REFRESH');
+  assert.equal(vm.runInContext('reloadBinding.tabId', context), 7);
+  assert.deepEqual(calls, []);
+});
+
+// An extension reload replaces the isolated content script but keeps the page
+// and its existing MAIN-world animation hooks alive.
+for (const installed of [true, '1.0.2']) {
+  test(`Muse reload recovers the same hidden page with keepalive ${installed} without navigation`, async () => {
+    const { context, calls } = fixture();
+    const tab = { id: 7, url: 'https://muse.ai/thread/fixture', status: 'complete', active: false };
+    const window = new EventTarget();
+    const raf = window.requestAnimationFrame = function qqHubRaf() {};
+    window.cancelAnimationFrame = function qqHubCaf() {};
+    class Document extends EventTarget {
+      get hidden() { return true; }
+      get visibilityState() { return 'hidden'; }
+      hasFocus() { return false; }
+    }
+    const document = new Document();
+    let active = false, focuses = 0, injected = 0;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => !active });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => active ? 'visible' : 'hidden' });
+    window.addEventListener('__qq_hub_turn_start__', () => { active = true; });
+    window.addEventListener('__qq_hub_turn_end__', () => { active = false; });
+    if (installed === '1.0.2') window.addEventListener('__qq_hub_pending_wake__', () => { focuses++; });
+    window.addEventListener('focus', () => { if (document.hasFocus()) focuses++; });
+    const page = vm.createContext({ __QQ_HUB_PAGE_KEEPALIVE_LOADED__: installed,
+      window, document, Document, Event, FocusEvent: Event, performance, setTimeout, clearTimeout });
+    context.chrome.tabs = {
+      get: async id => { assert.equal(id, tab.id); return tab; },
+      sendMessage: async (id, msg) => {
+        assert.equal(id, tab.id);
+        calls.push(msg.type);
+        if (!injected) throw new Error('Receiving end does not exist');
+        return { ok: true, protocol: 1, instance: 'fresh', ready: true, busy: false, draft: false,
+          url: tab.url, tabUrl: tab.url, contentVersion: version, authState: 'READY' };
+      },
+    };
+    context.chrome.storage = { local: { remove: async () => {} } };
+    context.chrome.scripting.executeScript = async ({ target, files, func, args = [] }) => {
+      assert.equal(target.tabId, tab.id);
+      if (files?.[0] === 'content-muse.js') { injected++; return []; }
+      const result = func ? vm.runInContext(`(${func})`, page)(...args) : vm.runInContext(pageScript, page);
+      return [{ result }];
+    };
+    context.binding = { tabId: tab.id, url: tab.url, instance: 'old' };
+    vm.runInContext('reloadBinding = binding;', context);
+    await context.probeActiveTabStatus();
+    assert.equal(await context.recoverReloadBinding(), true);
+    assert.equal(injected, 1);
+    assert.equal(context.versionInfo().contentVersion, version);
+    assert.equal(vm.runInContext('reloadReady && !reloadBinding', context), true);
+    assert.ok(!calls.includes('RUN_TURN'));
+    await context.ensurePageKeepalive(tab.id);
+    assert.equal(window.requestAnimationFrame, raf);
+    for (const event of ['turn_start', 'pending_wake', 'turn_end']) window.dispatchEvent(new Event(`__qq_hub_${event}__`));
+    assert.equal(focuses, 1);
+    assert.equal(document.hasFocus(), false);
+  });
+}
 
 test('blocked TURN_TICK does not accumulate pending IPC requests', async () => {
   const f = fixture();

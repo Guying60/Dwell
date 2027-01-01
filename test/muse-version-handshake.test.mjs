@@ -57,9 +57,7 @@ test('Muse version handshake distinguishes stale worker/content, missing version
 
 test('Muse manifest and content build use the expected version; diagnostic output is bounded', async () => {
   const content = await fs.readFile(new URL('../src/muse-agent-bridge/extension/content-muse.js', import.meta.url), 'utf8');
-  const page = await fs.readFile(new URL('../src/muse-agent-bridge/extension/page-keepalive.js', import.meta.url), 'utf8');
   assert.ok(content.includes(`const CONTENT_VERSION = '${version}'`));
-  assert.ok(page.includes(`__QQ_HUB_PAGE_KEEPALIVE_LOADED__ = '${version}'`));
   const diag = formatTurnDiagnostic({ taskId: 'turn_abc_12345678', stage: 'pending_wake', extensionVersion: version, contentVersion: version, tabUrl: 'https://private.invalid' });
   assert.ok(diag.includes(`"extensionVersion":"${version}","contentVersion":"${version}"`));
   assert.ok(!diag.includes('private.invalid'));

@@ -6,15 +6,21 @@
 
 1. **消息是否进入中枢**：`WEB_INGRESS` 的 validated/reserved/accepted/deduplicated，`LEDGER_RESERVE`、`LEDGER_ACCEPT`，以及 QQ 接收/过滤诊断。`accepted` 仅表示持久接收，不代表 AI 网站已经发送。
 2. **排队和实际投递**：根据内部 `messageId`、`requestId`、`turnId`、`taskId` 和 `attempt` 查找路由、队列状态、`REPLY_STATE`、桥接 `TURN_DIAG`、投递回执。不同内部编号通过前后事件关联。`unknown` 不是已送达或确认失败，不要盲目重发。
-3. **网站与扩展**：`EXTENSION_VERSION`、`BRIDGE_STATE`、`RPC_DIAG`、`TURN_DIAG`，先确认守护进程要求的版本、扩展后台与 Agent 网页脚本版本一致，再关注请求接收、标签页状态、提交、原生发送等待、回复捕获、超时或断线。仅重启中枢不等于更新扩展；旧版提示出现时，重载对应扩展并刷新原网页，然后重新检测。只有确认网站实际接收才算送达；连接成功不等于发送成功。
+3. **网站与扩展**：`EXTENSION_VERSION`、`BRIDGE_STATE`、`RPC_DIAG`、`TURN_DIAG`，先确认守护进程要求的版本、扩展后台与 Agent 网页脚本版本一致，再关注请求接收、标签页状态、提交、原生发送等待、回复捕获、超时或断线。出现旧版提示时，在控制台重载对应扩展。只有确认网站实际接收才算送达。
 4. **图片和 QQ**：`IMAGE_CAPTURE`、`TURN_DIAG` 的 `image_fetch`、图片收取/存储/转发诊断，`QQ_NETWORK`、账号健康、`QQ_RECOVERY`、`QQ_QUICK_LOGIN`。有候选图片但 `fetch` 失败时，查 HTTP、权限、作用域、网络或超时错误分类；仅临时 502/503/504 自动重试一次，不重复生成或重发聊天。WebSocket 连通不等于 QQ 账号在线；图片捕获不等于 QQ 已收到。
 5. **页面与其他操作**：`SSE_CONNECTION`、`DRAFT_RECONCILE`、`SQLITE_STARTUP`、`SQLITE_MIGRATION`、`SQLITE_QUERY`、`HISTORY_PAGE`、`HISTORY_EXPORT`、`APPROVAL_STATE`、`EXTENSION_RELOAD`、`CONTROL_ACTION`、`HTTP_REQUEST_FAILED`。查失败原因与实际完成阶段，不要以点击按钮或确认挑战代替操作结果。
 
 Gemini 图片下载失败时，可在 Gemini 扩展及网页脚本均为当前版本、群聊空闲且已有生成图的情况下，手动诊断一次当前已绑定网页的最后一张已加载生成图。1.0.3 起须接受 `lh3.googleusercontent.com` 主机与非阻断 `webRequest` 权限：原 `lh3.google.com/gg/` 的单次 302 等重定向仅在当前扩展自身发起的精确生成图请求中观察 Location；严格验证目标为 `https://lh3.googleusercontent.com/rd-gg/` 后独立匿名读取一次，不跟随下一跳。无其他主机、浏览器下载或网络拦截权限。诊断不生成新图、不下载到文件、不发送 QQ、不返回图片数据/签名 URL。`IMAGE_READ_DIAG` 的 `FETCH_REDIRECT_OK` 和 `redirectStatus`、`targetStatus` 表明获准的一跳是否成功；无法观察或目标不合规、重复跳转、权限不足分别有固定失败分类。`anonymousStatus` 和 `credentialedStatus` 是原图匿名/必要时登录态的 HTTP 状态；`FETCH_NETWORK` 表示没有可见 HTTP 响应。可通过本机同源 `POST /api/bridge/diagnose-image`，JSON `{}`、请求头 `X-Qunxi-Action: diagnose-generated-image` 及控制台 `Origin` 发起，不接受任何 URL 或文件参数。
 
+## Muse 一键重载
+
+更新代码并重启中枢后，保持原 Muse 会话打开。确认没有未发送的草稿、附件、进行中的任务或待审批操作，再点一次「重载」。从 1.0.1 或 1.0.2 升到 1.0.3 时，扩展会在原标签页接管网页脚本，无需切换或刷新页面。
+
+`RPC_DIAG` 中的 `accepted=true` 仅表示请求已接收。等到原网页就绪，确认 `extensionVersion`、`contentVersion` 与 `expectedExtensionVersion` 一致。若扩展已更新但网页脚本仍未就绪，请保存草稿、确认任务已结束后刷新原标签页，再点健康检查。若扩展未连接，请在浏览器扩展管理页检查是否已启用。
+
 ## Muse 后台显示“仍在发送中”
 
-Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送。更新后重启中枢、重载 Muse 扩展并刷新原 Muse 标签页一次。无需另开窗口。
+Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送，无需另开窗口。
 
 按同一 `taskId` 查看 `TURN_DIAG`。如果本轮消息在后台持续显示发送中（`nativePending=true`）至少 1.5 秒，扩展会向 Muse 网页发送可见性和焦点事件，日志记为 `pending_wake`。每轮最多两次，间隔至少 10 秒。扩展不会切换标签页或再次点击发送。
 

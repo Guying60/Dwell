@@ -141,7 +141,7 @@ export class SetupService {
         extensionConnected: museExtConn,
         summary: museLoginDone
           ? '内置 Meta Muse 扩展已连通。'
-          : museOutdated ? '扩展版本过旧，请重载 Meta Muse 扩展并刷新原网页'
+          : museOutdated ? this.bridges.muse.lastHealth.detail || '请重载 Meta Muse 扩展'
           : museExtConn === true && museAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://muse.ai/ 并完成 Meta 登录'
             : museExtConn === true && museAuthState === 'BLOCKED'
@@ -162,7 +162,7 @@ export class SetupService {
         extensionConnected: geminiExtConn,
         summary: geminiExtDone
           ? '内置 Gemini Agent 扩展已连通。'
-          : geminiOutdated ? '扩展版本过旧，请重载 Gemini Agent 扩展并刷新原网页'
+          : geminiOutdated ? this.bridges.gemini.lastHealth.detail || '请重载 Gemini Agent 扩展'
           : geminiExtConn === true && geminiAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://gemini.google.com/agent 并完成 Google 登录'
             : geminiExtConn === true && geminiAuthState === 'BLOCKED'

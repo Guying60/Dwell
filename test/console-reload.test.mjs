@@ -76,7 +76,8 @@ test('client locks new turns during reload and waits for confirmed new connectio
       req.resume(); res.end(JSON.stringify({ ok: true, accepted: true }));
     } else if (req.url === '/health') {
       healthReads++;
-      res.end(JSON.stringify({ extensionConnected: true, extensionHealthy: true, reloadPending: healthReads === 1, reloadCompleted: healthReads > 1 }));
+      res.end(JSON.stringify({ extensionConnected: true, extensionHealthy: true, reloadPending: healthReads === 1, reloadCompleted: healthReads > 1,
+        extensionVersion: '1.0.3', expectedExtensionVersion: '1.0.3', contentVersion: healthReads === 1 ? null : '1.0.3', authState: 'READY' }));
     } else { chats++; res.statusCode = 404; res.end('{}'); }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -88,7 +89,7 @@ test('client locks new turns during reload and waits for confirmed new connectio
   await assert.rejects(bridge.sendTurn('must not send'), /重载/);
   const result = await pending;
   assert.equal(result.reconnected, true);
-  assert.equal(result.refreshRequired, true);
+  assert.equal(result.refreshRequired, false);
   assert.equal(healthReads, 2);
   assert.equal(reloads, 1); assert.equal(chats, 0);
   assert.equal(bridge.isBusy, false);

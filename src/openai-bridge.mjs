@@ -91,17 +91,21 @@ export class OpenAIBridgeClient {
         throw new Error(typeof reason === 'string' ? reason.slice(0, 200) : '扩展未确认重载请求');
       }
       const deadline = Date.now() + 15000;
+      let workerReady = false;
       while (Date.now() < deadline) {
         try {
           const status = await fetch(`${origin}/health`, { redirect: 'error', signal: AbortSignal.timeout(2000) });
           const h = status.ok ? await status.json().catch(() => ({})) : {};
-          if (h.reloadPending === false && h.extensionConnected === true && h.extensionHealthy !== false && h.reloadCompleted === true) {
-            return { ok: true, accepted: true, reconnected: true, refreshRequired: true };
+          workerReady = h.extensionConnected === true && h.extensionHealthy !== false &&
+            Boolean(h.expectedExtensionVersion) && h.extensionVersion === h.expectedExtensionVersion;
+          if (h.reloadPending === false && h.reloadCompleted === true && workerReady &&
+              h.contentVersion === h.expectedExtensionVersion && h.authState === 'READY') {
+            return { ok: true, accepted: true, reconnected: true, refreshRequired: false };
           }
-        } catch {}
+        } catch { workerReady = false; }
         await new Promise(resolve => setTimeout(resolve, 400));
       }
-      return { ok: true, accepted: true, reconnected: false, refreshRequired: true };
+      return { ok: true, accepted: true, reconnected: false, refreshRequired: workerReady };
     } finally {
       this._reloadingExtension = false;
     }
@@ -356,7 +360,7 @@ export class OpenAIBridgeClient {
         ...this._lastHealth,
         ok: true,
         checkedAt: Date.now(),
-        detail: this._lastHealth?.extensionOutdated ? '扩展版本过旧，请重载扩展并刷新原网页' : '正常响应',
+        detail: this._lastHealth?.extensionOutdated ? this._lastHealth.detail : '正常响应',
         ...(probe === 'muse'
           ? {
               museLoggedIn: true,
@@ -485,7 +489,11 @@ export class OpenAIBridgeClient {
         } catch {}
       }
 
-      if (extensionConnected && extensionOutdated) detail = '扩展版本过旧，请重载扩展并刷新原网页';
+      if (extensionConnected && extensionOutdated) {
+        detail = expectedExtensionVersion && extensionVersion === expectedExtensionVersion
+          ? '扩展已更新，网页脚本未就绪。请先保存草稿并刷新原网页'
+          : '扩展版本过旧，请重载扩展';
+      }
       if (expectedExtensionVersion && (this._lastHealth.expectedExtensionVersion !== expectedExtensionVersion || this._lastHealth.extensionVersion !== extensionVersion || this._lastHealth.contentVersion !== contentVersion || this._lastHealth.extensionOutdated !== extensionOutdated)) {
         logger[extensionOutdated ? 'warn' : 'debug']('bridge', diagnostic('EXTENSION_VERSION', { agent: this.agentKey, extensionVersion, contentVersion, expectedExtensionVersion, extensionOutdated }));
       }

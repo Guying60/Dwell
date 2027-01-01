@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.2';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.3';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -47,6 +47,8 @@ const RELOAD_BINDING_KEY = STORAGE_KEY + '_reload_binding';
 async function reloadBoundExtension(reqId) {
   const respond = (code) => sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: false, code } });
   if (reloadScheduled || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
+  // Never overwrite or remove the previous binding while its page is recovering.
+  if (reloadBinding) return respond('RELOAD_MANUAL_REFRESH');
   reloadScheduled = true;
   reloadReady = false;
   const deadline = Date.now() + 5000;
@@ -85,6 +87,7 @@ async function recoverReloadBinding() {
       new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
     ]).finally(() => clearTimeout(timer));
     if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url || result.contentVersion !== EXTENSION_VERSION) return false;
+    await ensurePageKeepalive(tab.id);
     const current = await chrome.tabs.get(binding.tabId);
     if (reloadBinding !== binding || current.url !== binding.url || current.discarded || current.frozen || current.status !== 'complete') return false;
     await chrome.storage.local.remove(RELOAD_BINDING_KEY);
@@ -131,8 +134,9 @@ async function ensurePageKeepalive(tabId) {
   }), 7000, 'KEEPALIVE_INJECTION_TIMEOUT');
   const results = await bounded(chrome.scripting.executeScript({
     target: { tabId }, world: 'MAIN', injectImmediately: true,
-    args: [EXTENSION_VERSION],
-    func: version => globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ === version && window.requestAnimationFrame.name === 'qqHubRaf',
+    // 1.0.2 shipped the same keepalive protocol under its build number.
+    func: () => [2, '1.0.2'].includes(globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) &&
+      window.requestAnimationFrame.name === 'qqHubRaf' && window.cancelAnimationFrame.name === 'qqHubCaf',
   }), 3000, 'KEEPALIVE_INJECTION_TIMEOUT');
   if (!results?.some(r => r.result === true)) {
     throw Object.assign(new Error('Muse 页面保活脚本未更新或未加载，请刷新原 Muse 标签页'), { code: 'KEEPALIVE_NOT_READY' });

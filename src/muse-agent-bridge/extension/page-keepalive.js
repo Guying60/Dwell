@@ -13,9 +13,16 @@
  * Foreground and idle pages use the real visibility and focus state.
  */
 (() => {
-  // Existing tabs may already have the document_start shim; don't wrap rAF twice.
-  if (globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) return true;
-  globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ = '1.0.2';
+  // MAIN survives runtime.reload(). Protocol 2 means frame, visibility and
+  // pending-wake support. It does not change with the extension build.
+  const installed = globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__;
+  if (installed === 2 || installed === '1.0.2') return true;
+  const legacy = installed === true;
+  if (installed !== undefined && !legacy) return false;
+  if (legacy && (window.requestAnimationFrame?.name !== 'qqHubRaf' ||
+      window.cancelAnimationFrame?.name !== 'qqHubCaf' ||
+      !Object.getOwnPropertyDescriptor(document, 'hidden')?.get ||
+      !Object.getOwnPropertyDescriptor(document, 'visibilityState')?.get)) return false;
 
   const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeCaf = window.cancelAnimationFrame.bind(window);
@@ -53,58 +60,65 @@
     }
   }
 
-  window.requestAnimationFrame = function qqHubRaf(cb) {
-    if (typeof cb !== 'function') return nativeRaf(cb);
-    const id = nextId++;
-    const item = { cb, nativeId: null };
-    pending.set(id, item);
+  function installFrameHooks() {
+    window.requestAnimationFrame = function qqHubRaf(cb) {
+      if (typeof cb !== 'function') return nativeRaf(cb);
+      const id = nextId++;
+      const item = { cb, nativeId: null };
+      pending.set(id, item);
 
-    if (!isReallyHidden() || !turnActive) {
-      item.nativeId = nativeRaf((ts) => {
-        if (!pending.delete(id)) return;
-        cb(ts);
-      });
-    } else if (turnActive && !fallbackTimer) {
-      fallbackTimer = setTimeout(flushPendingRaf, 250);
-    }
-    return id;
-  };
+      if (!isReallyHidden() || !turnActive) {
+        item.nativeId = nativeRaf((ts) => {
+          if (!pending.delete(id)) return;
+          cb(ts);
+        });
+      } else if (turnActive && !fallbackTimer) {
+        fallbackTimer = setTimeout(flushPendingRaf, 250);
+      }
+      return id;
+    };
 
-  window.cancelAnimationFrame = function qqHubCaf(id) {
-    const item = pending.get(id);
-    if (!item) return;
-    pending.delete(id);
-    if (item.nativeId != null) {
-      try { nativeCaf(item.nativeId); } catch {}
-    }
-  };
+    window.cancelAnimationFrame = function qqHubCaf(id) {
+      const item = pending.get(id);
+      if (!item) return;
+      pending.delete(id);
+      if (item.nativeId != null) {
+        try { nativeCaf(item.nativeId); } catch {}
+      }
+    };
 
-  try {
-    if (hiddenDesc?.configurable && hiddenDesc.get) {
-      Object.defineProperty(document, 'hidden', {
-        configurable: true,
-        get() {
-          return turnActive ? false : hiddenDesc.get.call(document);
-        },
-      });
-    }
-    if (visDesc?.configurable && visDesc.get) {
-      Object.defineProperty(document, 'visibilityState', {
-        configurable: true,
-        get() {
-          return turnActive ? 'visible' : visDesc.get.call(document);
-        },
-      });
-    }
-  } catch {}
+    try {
+      if (hiddenDesc?.configurable && hiddenDesc.get) {
+        Object.defineProperty(document, 'hidden', {
+          configurable: true,
+          get() {
+            return turnActive ? false : hiddenDesc.get.call(document);
+          },
+        });
+      }
+      if (visDesc?.configurable && visDesc.get) {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          get() {
+            return turnActive ? 'visible' : visDesc.get.call(document);
+          },
+        });
+      }
+    } catch {}
 
-  window.addEventListener('__qq_hub_flush_raf__', () => {
-    if (isReallyHidden()) flushPendingRaf();
-  });
+    window.addEventListener('__qq_hub_flush_raf__', () => {
+      if (isReallyHidden()) flushPendingRaf();
+    });
+  }
+
+  // 1.0.1 owns the live rAF queue and already listens for start/end. Keep
+  // that queue and add only the missing focus and window notifications.
+  if (!legacy) installFrameHooks();
 
   // Like a native visibilitychange, reach listeners on both document and window.
-  function notifyVisibility() {
-    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  function notifyVisibility(documentAlreadyNotified = false) {
+    if (documentAlreadyNotified) window.dispatchEvent(new Event('visibilitychange'));
+    else document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
   }
 
   window.addEventListener('__qq_hub_pending_wake__', () => {
@@ -112,7 +126,7 @@
     if (!restoreFocus) {
       const previous = Object.getOwnPropertyDescriptor(document, 'hasFocus');
       const nativeHasFocus = document.hasFocus.bind(document);
-      const hasFocus = () => (turnActive && isReallyHidden()) || nativeHasFocus();
+      const hasFocus = () => (turnActive && isReallyHidden() && !document.hidden) || nativeHasFocus();
       try {
         Object.defineProperty(document, 'hasFocus', { configurable: true, value: hasFocus });
         restoreFocus = () => {
@@ -124,15 +138,15 @@
     }
     notifyVisibility();
     window.dispatchEvent(new FocusEvent('focus'));
-    flushPendingRaf();
+    window.dispatchEvent(new Event('__qq_hub_flush_raf__'));
   });
 
   window.addEventListener('__qq_hub_turn_start__', () => {
     const wasActive = turnActive;
     turnActive = true;
     if (isReallyHidden()) {
-      if (!wasActive) notifyVisibility();
-      flushPendingRaf();
+      if (!wasActive) notifyVisibility(legacy);
+      if (!legacy) flushPendingRaf();
     }
   });
 
@@ -148,15 +162,16 @@
       clearTimeout(fallbackTimer);
       fallbackTimer = null;
     }
-    if (wasActive && isReallyHidden()) notifyVisibility();
+    if (wasActive && isReallyHidden()) notifyVisibility(legacy);
   });
 
   document.addEventListener('visibilitychange', () => {
     if (!isReallyHidden()) {
       restoreFocus?.();
       restoreFocus = null;
-      flushPendingRaf();
+      if (!legacy) flushPendingRaf();
     }
   });
+  globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ = 2;
   return true;
 })();

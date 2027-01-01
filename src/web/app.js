@@ -247,9 +247,10 @@ async function reloadBrowserExtension(key) {
   renderLinks();
   try {
     const result = await post('/api/bridge/reload-extension', { agent: key }, { 'X-Qunxi-Action': 'reload-extension' });
-    toast(result.reconnected
-      ? '扩展已重载并重新连接。更新页面脚本后请刷新对应 Agent 网页。'
-      : '已请求重载，尚未确认扩展重新连接。请检查浏览器扩展页。', result.reconnected ? 'ok' : 'warn', 6500);
+    const ready = result.reconnected && !result.refreshRequired;
+    toast(ready ? '扩展已重载，原网页已就绪。'
+      : result.refreshRequired ? '扩展已连接，原网页尚未就绪。请确认任务已结束，保存草稿并刷新原网页。'
+      : '尚未确认扩展重新连接，请检查浏览器扩展页。', ready ? 'ok' : 'warn', 6500);
   } catch (err) {
     toast(`重载失败：${err.message}`, 'err', 6500);
   } finally {
@@ -1150,7 +1151,7 @@ function renderMembers() {
             ? proc.detail
             : a.health?.detail || '尚未检测';
       const status = a.busy || booting || proc?.state === 'port_conflict' ? sub
-        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接' : outdated ? '扩展版本过旧'
+        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接' : outdated ? '版本不匹配'
         : a.health.museLoggedIn === false ? '等待登录' : '桥接在线';
       return `
       <div class="member" style="${toneStyle(k)}">
@@ -1218,8 +1219,9 @@ function renderLinks() {
     items.push({
       ic: 'plug',
       label: `${a.display_name} 桥接`,
-      det: reloading ? '重载中' : a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突' : outdated ? '需重载及刷新' : hostOf(a.openai_base_url),
-      title: `${a.openai_base_url} · ${outdated ? '扩展版本过旧，请重载扩展并刷新原网页' : proc?.detail || a.health?.detail || ''}（点击复制地址）`,
+      det: reloading ? '重载中' : a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突'
+        : outdated ? (a.health.expectedExtensionVersion && a.health.extensionVersion === a.health.expectedExtensionVersion ? '需刷新网页' : '需重载扩展') : hostOf(a.openai_base_url),
+      title: `${a.openai_base_url} · ${outdated ? a.health.detail : proc?.detail || a.health?.detail || ''}（点击复制地址）`,
       copy: a.openai_base_url || '',
       copyLabel: `已复制 ${a.display_name} 桥接地址`,
       st: a.busy || booting ? 'busy' : bridgeOk ? outdated ? 'warn' : 'ok' : 'err',
