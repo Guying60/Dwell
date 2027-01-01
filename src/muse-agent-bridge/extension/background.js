@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.10';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.11';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -136,6 +136,10 @@ function sendReloadReadyHello() {
 }
 const deliveredTaskIds = new Set();
 const activeTurnTickers = new Map();
+const lateMediaTasks = new Map();
+const LATE_MEDIA_MAX = 6;
+const LATE_MEDIA_TTL = 180000;
+
 
 function diagnose(taskId, stage, fields = {}) {
   sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, workerStartedAt, at: Date.now(), ...versionInfo(), ...fields });
@@ -219,7 +223,7 @@ function startTurnTicker(taskId, tabId, timeoutMs = 240000) {
     }).catch(() => {}).finally(() => { awaiting = false; });
   }, 350);
   const safety = setTimeout(() => stopTurnTicker(taskId), (Number(timeoutMs) || 240000) + 15000);
-  activeTurnTickers.set(taskId, { interval, safety, tabId });
+  activeTurnTickers.set(taskId, { interval, safety, tabId, connection: socket });
 }
 
 function isLoopbackWsUrl(rawUrl) {
@@ -347,6 +351,7 @@ function disconnectSocket() {
     keepaliveTimer = null;
   }
   stopAllTurnTickers();
+  lateMediaTasks.clear();
   const prev = socket;
   socket = null;
   connected = false;
@@ -358,6 +363,7 @@ function disconnectSocket() {
 function startKeepalive() {
   if (keepaliveTimer) clearInterval(keepaliveTimer);
   keepaliveTimer = setInterval(() => {
+    pruneLateMedia();
     if (!connected || !socket || socket.readyState !== WebSocket.OPEN) return;
     sendWs({
       type: 'STATUS',
@@ -369,15 +375,67 @@ function startKeepalive() {
   }, 15000);
 }
 
-function emitTaskDoneOnce(taskId, payload) {
-  stopTurnTicker(taskId);
+function pruneLateMedia() {
+  const now = Date.now();
+  for (const [id, entry] of lateMediaTasks) if (entry.expires <= now || entry.connection !== socket) lateMediaTasks.delete(id);
+}
+
+function registerLateMedia(taskId, payload, tab) {
+  pruneLateMedia();
+  const ticker = activeTurnTickers.get(taskId);
+  if (payload.lateMediaPending !== true || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(taskId) || !ticker || ticker.connection !== socket || !socket || socket.readyState !== WebSocket.OPEN || ticker.tabId !== tab?.id || tab.url !== payload.tabUrl || !isMuseUrl(tab.url || '') || tab.discarded || lateMediaTasks.size >= LATE_MEDIA_MAX) return false;
+  lateMediaTasks.set(taskId, { tabId: tab.id, url: tab.url, connection: socket, expires: Date.now() + LATE_MEDIA_TTL, polling: null, result: null });
+  return true;
+}
+
+async function pollLateMedia(payload) {
+  pruneLateMedia();
+  const cancelled = {ok:true,state:'cancelled',attachments:[]};
+  const pending = {ok:true,state:'pending',attachments:[]};
+  if (!payload || Object.keys(payload).length !== 1 || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(payload.taskId || '')) return cancelled;
+  const entry = lateMediaTasks.get(payload.taskId);
+  if (!entry || entry.connection !== socket || reloadScheduled || reloadBinding) return cancelled;
+  if (entry.result) return entry.result;
+  if (!entry.polling) entry.polling = (async () => {
+    try {
+      const tab = await chrome.tabs.get(entry.tabId);
+      if (tab.url !== entry.url || !isMuseUrl(tab.url || '') || tab.discarded) return cancelled;
+      if (tab.frozen || tab.status !== 'complete') return pending;
+      if (lateMediaTasks.get(payload.taskId) !== entry || socket !== entry.connection) return cancelled;
+      const result = await chrome.tabs.sendMessage(entry.tabId, {type:'POLL_LATE_MEDIA',taskId:payload.taskId});
+      const current = await chrome.tabs.get(entry.tabId);
+      if (lateMediaTasks.get(payload.taskId) !== entry || socket !== entry.connection || Date.now() >= entry.expires || current.url !== entry.url || current.discarded) return cancelled;
+      if (!result?.ok || !['pending','ready','expired','cancelled'].includes(result.state)) return cancelled;
+      if (result.state !== 'ready') return {ok:true,state:result.state,attachments:[]};
+      let total = 0;
+      const attachments = [];
+      for (const att of Array.isArray(result.attachments) ? result.attachments.slice(0,4) : []) {
+        if (typeof att?.base64 !== 'string' || !att.base64.length || !['image/png','image/jpeg','image/webp','image/gif'].includes(att.mimeType)) continue;
+        const bytes = Math.ceil(att.base64.length * 3 / 4);
+        if (bytes > 10*1024*1024-total) continue;
+        total += bytes;attachments.push({base64:att.base64,mimeType:att.mimeType,kind:'image',filename:'late-image.'+(att.mimeType === 'image/jpeg' ? 'jpg' : att.mimeType.split('/')[1])});
+      }
+      return {ok:true,state:'ready',attachments};
+    } catch { return cancelled; }
+  })().then(result => {
+    if (result.state !== 'pending') entry.result = result;
+    return result;
+  }).finally(() => { entry.polling = null; });
+  let timer;
+  return Promise.race([entry.polling,new Promise(resolve=>{timer=setTimeout(()=>resolve(pending),5000);})]).finally(()=>clearTimeout(timer));
+}
+
+function emitTaskDoneOnce(taskId, payload, tab = null) {
   if (!taskId || deliveredTaskIds.has(taskId)) return;
+  const lateMediaPending = registerLateMedia(taskId, payload, tab);
+  if(payload.lateMediaPending===true)diagnose(taskId,'late_media_registration',{lateMediaPending:true,lateMediaRegistered:lateMediaPending,...(!lateMediaPending?{code:'LATE_MEDIA_REGISTRATION_REJECTED'}:{})});
+  stopTurnTicker(taskId);
   deliveredTaskIds.add(taskId);
   if (deliveredTaskIds.size > 30) {
     const first = deliveredTaskIds.values().next().value;
     if (first) deliveredTaskIds.delete(first);
   }
-  sendWs({ type: 'TASK_DONE', taskId, ...payload });
+  if (!sendWs({ type: 'TASK_DONE', taskId, ...payload, lateMediaPending })) lateMediaTasks.delete(taskId);
 }
 
 function emitTaskErrorOnce(taskId, code, error, deliveryState) {
@@ -575,6 +633,7 @@ async function handleDaemonMessage(raw) {
   if (msg.type === 'CANCEL_TASK') {
     const tabId = activeTurnTickers.get(msg.taskId)?.tabId;
     stopTurnTicker(msg.taskId);
+    lateMediaTasks.delete(msg.taskId);
     deliveredTaskIds.add(msg.taskId);
     if (deliveredTaskIds.size > 30) deliveredTaskIds.delete(deliveredTaskIds.values().next().value);
     if (tabId != null) {
@@ -627,15 +686,17 @@ async function handleDaemonMessage(raw) {
         authState: res.authState || 'READY',
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
+      const completedTab = res.lateMediaPending === true ? await chrome.tabs.get(tab.id).catch(() => null) : null;
       emitTaskDoneOnce(taskId, {
         deliveryState: res.deliveryState,
+        lateMediaPending: res.lateMediaPending === true,
         text: res.text || '',
         attachments: Array.isArray(res.attachments) ? res.attachments : [],
         needsApproval: Boolean(res.needsApproval),
         approvals: cachedApprovals,
         tabUrl: activeTabInfo.url,
         authState: activeTabInfo.authState,
-      });
+      }, completedTab);
     } catch (err) {
       diagnose(taskId, 'worker_error', { code: err?.code || 'EXTENSION_EXEC_ERROR' });
       emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err), contentDispatched ? 'unknown' : 'not_sent');
@@ -647,6 +708,12 @@ async function handleDaemonMessage(raw) {
 
   if (msg.type === 'RPC_REQUEST') {
     const { reqId, action, payload } = msg;
+    if (action === 'POLL_LATE_MEDIA') {
+      const connection = socket;
+      const data = await pollLateMedia(payload);
+      if (socket === connection) sendWs({type:'RPC_RESPONSE',reqId,ok:true,data});
+      return;
+    }
     if (action === 'RELOAD_EXTENSION') {
       await reloadBoundExtension(reqId);
       return;
@@ -765,6 +832,7 @@ function connectSocket() {
         clearInterval(keepaliveTimer);
         keepaliveTimer = null;
       }
+      lateMediaTasks.clear();
       socket = null;
       connected = false;
       scheduleReconnect();
@@ -796,6 +864,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'CONTENT_TASK_DONE' && msg.taskId) {
     const tab = sender?.tab;
     const deliveryState = activeTurnTickers.get(msg.taskId)?.tabId === tab?.id && tab?.id != null ? msg.deliveryState : undefined;
+    if (msg.lateMediaPending === true && (activeTurnTickers.get(msg.taskId)?.tabId !== tab?.id || tab?.id == null || sender.frameId !== 0)) {sendResponse({ok:false});return false;}
     if (tab?.id != null) {
       activeTabInfo = {
         tabId: tab.id,
@@ -809,13 +878,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } else {
       emitTaskDoneOnce(msg.taskId, {
         deliveryState,
+        lateMediaPending: msg.lateMediaPending === true,
         text: msg.text || '',
         attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
         needsApproval: Boolean(msg.needsApproval),
         approvals: cachedApprovals,
         tabUrl: activeTabInfo.url,
         authState: activeTabInfo.authState,
-      });
+      }, sender.frameId === 0 ? tab : null);
     }
     sendResponse({ ok: true });
     return false;

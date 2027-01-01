@@ -49,6 +49,8 @@ export class TranscriptStore {
       this._hasMore = this.db.prepare('SELECT 1 FROM history WHERE owner = ? AND group_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?');
       this._before = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?');
       this._find = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND delivery_id = ?');
+      this._findBySeq = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq = ?');
+      this._updateInScope = this.db.prepare('UPDATE history SET entry = ?, pending = ? WHERE seq = ? AND owner = ? AND group_id = ?');
       this._pending = this.db.prepare('SELECT seq, entry FROM history WHERE pending = 1 AND seq > ? ORDER BY seq ASC LIMIT 100');
       this._sendingInScope = this.db.prepare("SELECT 1 FROM history h WHERE owner = ? AND group_id = ? AND pending = 1 AND EXISTS (SELECT 1 FROM json_each(h.entry, '$.deliveries') d WHERE CASE WHEN d.type = 'object' THEN json_extract(d.value, '$.state') END = 'sending') LIMIT 1");
       this._version = this.db.prepare('SELECT version FROM history_versions WHERE owner = ? AND group_id = ?');
@@ -207,6 +209,13 @@ export class TranscriptStore {
     return row ? this._decode(row) : undefined;
   }
 
+  findBySeq(seq) {
+    if (!Number.isSafeInteger(seq) || seq < 1) return undefined;
+    const { ownerQq, groupId } = this._scope();
+    const row = this._findBySeq.get(ownerQq, groupId, seq);
+    return row ? this._decode(row) : undefined;
+  }
+
   hasSendingInScope() {
     const { ownerQq, groupId } = this._scope();
     return Boolean(this._sendingInScope.get(ownerQq, groupId));
@@ -221,13 +230,19 @@ export class TranscriptStore {
     }
   }
 
-  update(entries, { strict = false } = {}) {
+  update(entries, { strict = false, scope = null } = {}) {
     if (!entries.length) return;
     try {
       this._tx(() => {
+        const current = scope && this._scope();
+        if (scope && (current.ownerQq !== scope.ownerQq || current.groupId !== scope.groupId)) throw new Error('History scope changed');
         for (const entry of entries) {
           if (!validNum(entry.historySeq) || entry.historySeq < 1) throw new Error('Invalid history sequence');
-          this._update.run(JSON.stringify(entry), pending(entry), entry.historySeq);
+          if (scope) {
+            if (entry.historyScope?.ownerQq !== scope.ownerQq || entry.historyScope?.groupId !== scope.groupId) throw new Error('History entry scope mismatch');
+            const out = this._updateInScope.run(JSON.stringify(entry), pending(entry), entry.historySeq, scope.ownerQq, scope.groupId);
+            if (out.changes !== 1) throw new Error('History entry missing');
+          } else this._update.run(JSON.stringify(entry), pending(entry), entry.historySeq);
         }
       });
       this.flushSync({ strict });

@@ -11,7 +11,7 @@ const CHILD_STAGES = new Set([
   'tab_selected','keepalive_ready','content_dispatched','worker_tick_gap','tick_stalled','tick_resumed',
   'content_received','chat_selected','composer_checked','composer_ready','input_prepared','submit_attempt',
   'submit_observed','submit_unconfirmed','generation_observed','generation_state','anchor_observed',
-  'native_send_state','pending_wake','pending_wake_result','assistant_observed','delivery_confirmed','approval_wait','approval_resumed','media_captured',
+  'native_send_state','pending_wake','pending_wake_result','late_media_registration','assistant_observed','delivery_confirmed','approval_wait','approval_resumed','media_captured',
   'reply_deadline','reply_timeout','reply_finished','first_fresh_reply','pass_candidate','pass_quiet_wait',
   'image_wait','image_settle_wait','image_fetch','image_source_state','image_source_wake','image_source_wake_blocked','image_source_wake_result','image_source_wait_finished','content_done','content_error','hello','socket_closed','approval_count_changed',
   'status_changed','tab_lifecycle','requested','precheck_refused','dispatch_failed','timeout','ack','store_rejected','expired','closing'
@@ -23,7 +23,7 @@ const CHILD_CODES = new Set([
   'EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE',
   'FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','INVALID_ID','DUPLICATE','CAPACITY','SOCKET_ERROR',
   'PAYLOAD_LIMIT','PROTOCOL_ERROR','CLOSED','INVALID_HANDSHAKE','INVALID_TOKEN','STARTUP_ERROR','EADDRINUSE','EACCES','ENOENT',
-  'FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY','FETCH_REDIRECT','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE','FETCH_REDIRECT_OK','FETCH_REDIRECT_UNOBSERVED','FETCH_REDIRECT_AMBIGUOUS','FETCH_REDIRECT_REJECTED','FETCH_REDIRECT_PERMISSION','FETCH_REDIRECT_STALE','FETCH_REDIRECT_CHAIN','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED'
+  'FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY','FETCH_REDIRECT','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE','FETCH_REDIRECT_OK','FETCH_REDIRECT_UNOBSERVED','FETCH_REDIRECT_AMBIGUOUS','FETCH_REDIRECT_REJECTED','FETCH_REDIRECT_PERMISSION','FETCH_REDIRECT_STALE','FETCH_REDIRECT_CHAIN','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED','LATE_MEDIA_REGISTRATION_REJECTED'
 ]);
 const CHILD_STATUS = new Set(['dispatching','anchored','not_sent','unknown','connected','closed']);
 const CHILD_RESULT = new Set(['accepted','rejected','error','success','closed']);

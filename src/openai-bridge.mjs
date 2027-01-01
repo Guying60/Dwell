@@ -2,6 +2,14 @@ import { logger, diagnostic } from './logger.mjs';
 import { randomUUID } from 'node:crypto';
 
 const MAX_REPLY_IMAGE_BYTES = 10 * 1024 * 1024;
+const LATE_MEDIA_TASK_ID = /^turn_[a-z0-9]{1,12}_[a-f0-9]{8}$/;
+const LATE_MEDIA_MIMES = new Set(['image/png','image/jpeg','image/gif','image/webp']);
+function localMuseBase(raw) {
+  try {
+    const base = new URL(raw);
+    return base.protocol === 'http:' && ['127.0.0.1','localhost','[::1]'].includes(base.hostname) && base.pathname === '/v1' && !base.username && !base.password && !base.search && !base.hash ? base : null;
+  } catch { return null; }
+}
 const MUSE_RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED']);
 
 function isSameOrigin(targetUrl, origin) {
@@ -69,6 +77,39 @@ export class OpenAIBridgeClient {
 
   _authHeaders() {
     return this.config.api_key ? { Authorization: `Bearer ${this.config.api_key}` } : {};
+  }
+
+  // Read only an already-completed native task's bounded attachment receipt.
+  // Not queued with sendTurn: a slow image must not block other conversation.
+  async pollLateMedia(taskId, { signal, turnId } = {}) {
+    const base = localMuseBase(this._baseUrl());
+    if (this.agentKey !== 'muse' || !base || !this.config.api_key || !LATE_MEDIA_TASK_ID.test(taskId) || this._reloadingExtension || signal?.aborted) return { state:'cancelled', images:[] };
+    try {
+      const res = await fetch(`${base.origin}/v1/late-media`, {
+        method:'POST', headers:{...this._authHeaders(),'Content-Type':'application/json'},
+        body:JSON.stringify({task_id:taskId}), redirect:'error',
+        signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000),
+      });
+      if (!res.ok) return {state:[400,401,403,404,410].includes(res.status)?'cancelled':'pending',images:[]};
+      const data=await res.json();
+      if (data?.ok!==true || !['pending','ready','expired','cancelled'].includes(data.state)) return {state:'cancelled',images:[]};
+      if (data.state!=='ready') return {state:data.state,images:[]};
+      if (!Array.isArray(data.attachments)||!data.attachments.length||data.attachments.length>4) return {state:'cancelled',images:[]};
+      const ids=new Set(), images=new Map(); let size=0;
+      for(const att of data.attachments){
+        if (!/^att_[a-f0-9]{16}$/.test(att?.id||'')||ids.has(att.id)||att.kind!=='image'||!LATE_MEDIA_MIMES.has(att.mimeType)||!Number.isSafeInteger(att.size)||att.size<1||size+att.size>MAX_REPLY_IMAGE_BYTES||typeof att.downloadPath!=='string'||!att.downloadPath.startsWith(`/attachments/${att.id}/`)) return {state:'cancelled',images:[]};
+        const path=new URL(att.downloadPath,base.origin);
+        if (path.origin!==base.origin||path.search||path.hash||path.pathname.split('/').length!==4||!path.pathname.startsWith(`/attachments/${att.id}/`)) return {state:'cancelled',images:[]};
+        ids.add(att.id);size+=att.size;
+      }
+      for(const att of data.attachments){
+        if (signal?.aborted) return {state:'cancelled',images:[]};
+        const stored=await this._extractReplyImages({attachments:[{...att,downloadUrl:undefined}]},'',base.href,{agent:'muse',turnId,taskId});
+        if (!stored.length) return {state:'pending',images:[]};
+        for(const image of stored) images.set(image.id,image);
+      }
+      return signal?.aborted?{state:'cancelled',images:[]}:{state:'ready',images:[...images.values()]};
+    } catch { return {state:signal?.aborted?'cancelled':'pending',images:[]}; }
   }
 
   async reloadExtension(managedPort) {
@@ -374,7 +415,8 @@ export class OpenAIBridgeClient {
         ...(probe === 'gemini_bridge' ? { extensionConnected: true } : {}),
       };
       logger.info('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'terminal',result:needsApproval?'approval':'completed',elapsedMs:Date.now()-t0,textLength:content.length,imageCount:replyImages.length}));
-      return { text: content, images: replyImages, needsApproval, ...(requestId ? { deliveryStatus: receipt || { request_id: requestId, state: 'unknown', code: 'NO_NATIVE_RECEIPT' } } : {}) };
+      const lateMediaTaskId = this.agentKey==='muse' && this.config.api_key && localMuseBase(baseUrl) && LATE_MEDIA_TASK_ID.test(data?.late_media_task_id||'') ? data.late_media_task_id : null;
+      return { text: content, images: replyImages, needsApproval, ...(lateMediaTaskId?{lateMediaTaskId}:{}), ...(requestId ? { deliveryStatus: receipt || { request_id: requestId, state: 'unknown', code: 'NO_NATIVE_RECEIPT' } } : {}) };
     } catch (err) {
       if (requestId) {
         if (dispatched) { await readReceipt(); if (!receipt || receipt.state === 'dispatching') report({ request_id: requestId, state: 'unknown', code: 'SEND_UNCONFIRMED' }); }

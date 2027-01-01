@@ -4,6 +4,9 @@ import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL
 import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
 import { animateLiveBatch, contentRevealClass, replyingAgents } from './message-motion.js';
 import { runConfirmedControl } from './control-actions.js';
+import { HistoryMediaUpdates } from './history-media.js';
+
+const historyMedia = new HistoryMediaUpdates();
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -318,6 +321,8 @@ function connect() {
       const historyScope = scopeKey(evt.payload.qq);
       const changedScope = S.historyScope !== historyScope;
       const changedVersion = S.historyVersion != null && evt.payload.historyVersion != null && S.historyVersion !== evt.payload.historyVersion;
+      if (changedScope || changedVersion) historyMedia.clear();
+      else if (Array.isArray(evt.payload.transcript)) historyMedia.apply(evt.payload.transcript, composerScope(evt.payload.qq), evt.payload.historyVersion);
       S.historyEnabled = typeof evt.payload.historyHasMore === 'boolean';
       if (!S.ready) {
         S.ready = true;
@@ -347,6 +352,8 @@ function connect() {
       onLiveMessage(evt.payload);
     } else if (evt.type === 'delivery' && S.ready) {
       onDeliveryUpdate(evt.payload);
+    } else if (evt.type === 'message_media' && S.ready) {
+      onMessageMedia(evt.payload);
     } else if (evt.type === 'log') {
       onLiveLog(evt.payload);
     }
@@ -424,6 +431,7 @@ function renderTranscript(list, { keepIncoming = false, keepPosition = false } =
 function scopeKey(qq) { const s = composerScope(qq); return s ? `${s.ownerQq}:${s.groupId}` : null; }
 
 function resetHistory(entries, hasMore) {
+  historyMedia.clear();
   ++S.historyGeneration;
   S.historyLoading = false;
   S.historyFetchingLatest = false;
@@ -479,6 +487,7 @@ async function loadOlderHistory() {
   try {
     const page = await requestHistory(S.state.qq, before);
     if (generation !== S.historyGeneration || scope !== S.historyScope) return;
+    historyMedia.apply(page.entries, composerScope(S.state.qq), S.historyVersion);
     const merged = prependHistory(S.transcript, page.entries.filter(e => e.historySeq < before));
     S.historyHasMore = Boolean(page.hasMore);
     S.historyDetached ||= merged.detached;
@@ -493,6 +502,7 @@ async function loadLatestHistory(qq = S.state?.qq) {
   try {
     const page = await requestHistory(qq);
     if (generation !== S.historyGeneration || scope !== S.historyScope) return;
+    historyMedia.apply(page.entries, composerScope(qq), S.historyVersion);
     // Include live messages received after the database page snapshot, without replaying overlaps.
     const newest = page.entries.at(-1)?.historySeq ?? 0;
     const later = S.historyLiveBuffer.filter(e => e.historySeq > newest);
@@ -536,6 +546,40 @@ function onDeliveryUpdate(update) {
     const status = bubble.querySelector('.delivery-status');
     if (status) status.innerHTML = deliveryMarkup(m);
   }
+}
+
+function onMessageMedia(update) {
+  const scope = composerScope(S.state?.qq);
+  if (!historyMedia.accept(update, scope, S.historyVersion, [S.transcript, S.incoming, S.historyLiveBuffer])) return;
+  const m = S.transcript.find(entry => entry.historySeq === update.historySeq &&
+    entry.historyScope?.ownerQq === scope.ownerQq && entry.historyScope?.groupId === scope.groupId);
+  const bubble = m && el.list.querySelector(`.bubble[data-history-seq="${update.historySeq}"]`);
+  if (!bubble) return;
+  const follow = nearBottom() && !S.historyDetached && !S.historyLoading && !S.matches.length;
+  const anchor = follow ? null : visibleHistoryAnchor();
+  let media = bubble.querySelector('.msg-imgs');
+  if (!media) {
+    media = document.createElement('div');
+    media.className = 'msg-imgs';
+    bubble.insertBefore(media, bubble.querySelector('.delivery-status, .act'));
+  }
+  const present = new Set([...media.querySelectorAll('img[data-zoom]')].map(img => img.dataset.zoom));
+  for (const image of m.images || []) {
+    if (present.has(image.url)) continue;
+    const img = document.createElement('img');
+    img.src = image.url;
+    img.alt = image.filename || '图片';
+    img.dataset.zoom = image.url;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.style.animation = 'none'; // no second bubble/image arrival animation
+    media.append(img);
+    present.add(image.url);
+  }
+  if (m.text?.trim() === '[图片]' && media.childElementCount) bubble.querySelector('.txt')?.remove();
+  const anchored = anchor && el.list.querySelector(`[data-history-seq="${CSS.escape(anchor.seq)}"]`);
+  if (anchored) el.feed.scrollTop += anchored.getBoundingClientRect().top - el.feed.getBoundingClientRect().top - anchor.offset;
+  else if (follow) scrollBottom(false);
 }
 
 function appendEntry(m, live, target = el.list) {
@@ -643,6 +687,7 @@ function retireEntry() {
 
 let messageFrame = 0;
 function onLiveMessage(m) {
+  historyMedia.apply([m], composerScope(S.state?.qq), S.historyVersion);
   if (S.historyEnabled && Number.isSafeInteger(m.historySeq)) {
     if (m.historySeq <= S.historyHighWater) return;
     S.historyHighWater = m.historySeq;

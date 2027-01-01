@@ -18,6 +18,9 @@ const LEADING_BRACKET_PASS_RE =
 const DEDUP_MSG_ID_TTL_MS = 5 * 60 * 1000;
 const DEDUP_FP_TTL_MS = 5000;
 const SELF_SENT_TTL_MS = 30000;
+const LATE_MEDIA_TTL_MS = 180_000;
+const LATE_MEDIA_POLL_MS = 2000;
+const MAX_LATE_MEDIA_JOBS = 6;
 
 export function isPassReply(text) {
   if (!text || typeof text !== 'string') return true;
@@ -127,6 +130,7 @@ export class GroupOrchestrator extends EventEmitter {
     this._activeIncoming = 0;
     this._controlShutdownPending = false;
     this._resetConfirmation = null;
+    this._lateMediaJobs = new Map();
     for (const k of this.agentKeys) {
       this.unread[k] = [];
       this.lastSeenPolledText[k] = null;
@@ -391,10 +395,12 @@ export class GroupOrchestrator extends EventEmitter {
 
   beginControlledShutdown() {
     this._controlShutdownPending = true;
+    this._cancelLateMedia('HUB_SHUTDOWN');
   }
 
   stop() {
     this._stopped = true;
+    this._cancelLateMedia('HUB_SHUTDOWN');
     this._pollGeneration += 1;
     this.approvals.stop();
     if (this._debounceTimer) {
@@ -408,11 +414,13 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   clearTranscript() {
+    this._cancelLateMedia('HISTORY_CLEARED');
     this.transcriptStore.clear();
     this._emitEvent('state', this.getState());
   }
 
   historyScopeChanged(previousScope) {
+    this._cancelLateMedia('ROUTING_CHANGED');
     this._resetConfirmation = null;
     // The HTTP scope change is rejected while turns are active. Persist abandoned old
     // queued rows as not-sent without modifying any unrelated historical scope.
@@ -505,6 +513,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     if (!wasPaused && r.paused) {
+      this._cancelLateMedia('PAUSED');
       this._cancelPendingDispatch();
       this.conversationEpoch += 1;
     }
@@ -520,6 +529,7 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   resetConversation() {
+    this._cancelLateMedia('QUEUE_RESET');
     this.conversationEpoch += 1;
     this.botHops = 0;
     this._cancelPendingDispatch();
@@ -910,7 +920,7 @@ export class GroupOrchestrator extends EventEmitter {
       // Keep the typing indicator smoothly alive across send_delay/QQ forwarding for real
       // replies so it never vanishes seconds before the bubble arrives; PASS/errors clear immediately.
       const cleanedCheck = cleanAgentReply(turnResult?.text, agentCfg.display_name);
-      const hasReplyImgs = Array.isArray(turnResult?.images) && turnResult.images.length > 0;
+      const hasReplyImgs = Array.isArray(turnResult?.images) && turnResult.images.length > 0 || Boolean(turnResult?.lateMediaTaskId);
       if (!this._stopped && !this.config.routing.paused && epoch === this.conversationEpoch && (!isPassReply(cleanedCheck) || hasReplyImgs)) {
         this._deliveringCounts[agentKey] += 1;
         holdingDeliver = true;
@@ -921,7 +931,7 @@ export class GroupOrchestrator extends EventEmitter {
       // Always clear the model-reply indicator after the bridge settles, even if a
       // receipt/store operation or an approval poll fails. QQ forwarding is separate.
       this._thinkingCounts[agentKey] = Math.max(0, this._thinkingCounts[agentKey] - 1);
-      const pass = !failure && isPassReply(cleanAgentReply(turnResult?.text, agentCfg.display_name)) && !turnResult?.images?.length;
+      const pass = !failure && isPassReply(cleanAgentReply(turnResult?.text, agentCfg.display_name)) && !turnResult?.images?.length && !turnResult?.lateMediaTaskId;
       routeDiag('REPLY_STATE',{agent:agentKey,turnId,requestId,stage:'terminal',result:failure?(bridgeCalled?'error':'not_started'):turnResult?.needsApproval?'approval':pass?'pass':'reply',elapsedMs:Date.now()-startedAt,replying:this._thinkingCounts[agentKey],imageCount:turnResult?.images?.length||0});
       if (!this._stopped) this._emitEvent('state', this.getState());
     }
@@ -968,7 +978,8 @@ export class GroupOrchestrator extends EventEmitter {
 
       const cleaned = cleanAgentReply(turnResult?.text, agentCfg.display_name);
       const replyImages = Array.isArray(turnResult?.images) ? turnResult.images : [];
-      if (isPassReply(cleaned) && replyImages.length === 0) {
+      const lateMediaTaskId = agentKey==='muse' && (!cleaned || !isPassReply(cleaned)) && typeof bridge.pollLateMedia==='function' && /^turn_[a-z0-9]{1,12}_[a-f0-9]{8}$/.test(turnResult?.lateMediaTaskId||'') ? turnResult.lateMediaTaskId : null;
+      if (isPassReply(cleaned) && replyImages.length === 0 && !lateMediaTaskId) {
         releaseDelivering();
         if (lastSeq != null) this._consumeUnread(agentKey, lastSeq);
         this._updateDeliveries(tracked, agentKey, { reply: turnResult?.needsApproval ? 'approval' : 'silent' }, { requestId });
@@ -987,6 +998,7 @@ export class GroupOrchestrator extends EventEmitter {
         images: replyImages,
         consumeUpToSeq: lastSeq,
         turnId,
+        lateMediaTaskId,
         onBeforeStateEmit: releaseDelivering,
       });
     } finally {
@@ -1000,12 +1012,12 @@ export class GroupOrchestrator extends EventEmitter {
   async _deliverAgentReply(
     agentKey,
     replyText,
-    { source, allowFollowUp, isBotToBotTurn, epoch, images = [], consumeUpToSeq = null, turnId = randomUUID(), onBeforeStateEmit = null },
+    { source, allowFollowUp, isBotToBotTurn, epoch, images = [], consumeUpToSeq = null, turnId = randomUUID(), lateMediaTaskId = null, onBeforeStateEmit = null },
   ) {
     const deliveryStartedAt = Date.now();
     const agentCfg = this.config.agents[agentKey];
     const chunks = splitMessage(replyText, this.config.routing.max_chunk_chars);
-    if (chunks.length === 0 && images.length === 0) {
+    if (chunks.length === 0 && images.length === 0 && !lateMediaTaskId) {
       if (consumeUpToSeq != null) this._consumeUnread(agentKey, consumeUpToSeq);
       return { published: false, followUpKey: null };
     }
@@ -1043,7 +1055,8 @@ export class GroupOrchestrator extends EventEmitter {
       text: displayBody,
       images,
       timestamp: now,
-      source: willTryQq ? `qq+${source}` : `web_only+${source}`,
+      source: willTryQq && (chunks.length || sendableImages.length) ? `qq+${source}` : `web_only+${source}`,
+      ...(lateMediaTaskId ? {lateMediaTaskId} : {}),
     });
 
     this._pushUnreadToOthers(agentKey, {
@@ -1052,6 +1065,7 @@ export class GroupOrchestrator extends EventEmitter {
       text: displayBody,
       images,
       timestamp: now,
+      ...(lateMediaTaskId ? {replyHistorySeq:entry.historySeq} : {}),
     });
 
     onBeforeStateEmit?.();
@@ -1067,7 +1081,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     let deliveredToQq = false;
     routeDiag('QQ_FORWARD',{agent:agentKey,turnId,stage:'prepared',imageCount:sendableImages.length,count:images.length,chunkCount:chunks.length});
-    if (willTryQq) {
+    if (willTryQq && (chunks.length || sendableImages.length)) {
       const sendList = chunks.length > 0 ? chunks : [''];
       for (let i = 0; i < sendList.length; i += 1) {
         const chunkText = sendList[i];
@@ -1120,8 +1134,10 @@ export class GroupOrchestrator extends EventEmitter {
       imageCount: images.length,
     });
 
+    if (lateMediaTaskId) this._startLateMedia(agentKey, lateMediaTaskId, entry, turnId, willTryQq && (deliveredToQq || !chunks.length && !sendableImages.length));
+
     let followUpKey = null;
-    if (allowFollowUp && this.config.routing.proactive_bot_to_bot && !this.config.routing.paused) {
+    if (allowFollowUp && (chunks.length || images.length) && this.config.routing.proactive_bot_to_bot && !this.config.routing.paused) {
       const otherKey = this._getOtherAgentKey(agentKey);
       const maxHops = this.config.routing.max_bot_hops;
       if (otherKey && this.botHops < maxHops) {
@@ -1135,6 +1151,88 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     return { published: true, followUpKey };
+  }
+
+  _lateMediaCurrent(job) {
+    return this._lateMediaJobs.get(job.taskId)===job && !job.controller.signal.aborted && !this._stopped && !this._controlShutdownPending && !this.config.routing.paused &&
+      this.config.qq.owner_qq===job.scope.ownerQq && this.config.qq.group_id===job.scope.groupId && this.transcriptStore.historyVersion===job.historyVersion &&
+      this.bridges[job.agentKey]===job.bridge && this.config.agents[job.agentKey].openai_base_url===job.bridgeUrl;
+  }
+
+  _finishLateMedia(job, result, reasonCode) {
+    if(this._lateMediaJobs.get(job.taskId)!==job)return;
+    this._lateMediaJobs.delete(job.taskId);
+    clearTimeout(job.timer);
+    job.controller.abort();
+    routeDiag('LATE_MEDIA',{agent:job.agentKey,taskId:job.taskId,turnId:job.turnId,historySeq:job.historySeq,stage:'terminal',result,reasonCode});
+  }
+
+  _cancelLateMedia(reasonCode) {
+    for(const job of this._lateMediaJobs.values())this._finishLateMedia(job,'cancelled',reasonCode);
+  }
+
+  _startLateMedia(agentKey, taskId, entry, turnId, forwardToQq) {
+    const bridge=this.bridges[agentKey];
+    if(this._lateMediaJobs.has(taskId)||this._stopped||this._controlShutdownPending||this.config.routing.paused||typeof bridge?.pollLateMedia!=='function')return;
+    if(this._lateMediaJobs.size>=MAX_LATE_MEDIA_JOBS){routeDiag('LATE_MEDIA',{agent:agentKey,taskId,turnId,historySeq:entry.historySeq,stage:'terminal',result:'cancelled',reasonCode:'CAPACITY'});return;}
+    const job={agentKey,taskId,turnId,historySeq:entry.historySeq,scope:{...entry.historyScope},historyVersion:this.transcriptStore.historyVersion,bridge,bridgeUrl:this.config.agents[agentKey].openai_base_url,forwardToQq,deadline:Date.now()+LATE_MEDIA_TTL_MS,controller:new AbortController(),timer:null,polling:false};
+    this._lateMediaJobs.set(taskId,job);
+    routeDiag('LATE_MEDIA',{agent:agentKey,taskId,turnId,historySeq:job.historySeq,stage:'registered',timeoutMs:LATE_MEDIA_TTL_MS});
+    this._scheduleLateMedia(job);
+  }
+
+  _scheduleLateMedia(job) {
+    if(!this._lateMediaCurrent(job)){this._finishLateMedia(job,'cancelled','SCOPE_OR_STATE_CHANGED');return;}
+    if(Date.now()>=job.deadline){this._finishLateMedia(job,'expired','TIMEOUT');return;}
+    job.timer=setTimeout(()=>{void this._pollLateMedia(job);},Math.min(LATE_MEDIA_POLL_MS,job.deadline-Date.now()));
+    job.timer.unref?.();
+  }
+
+  async _pollLateMedia(job) {
+    if(job.polling)return;
+    if(!this._lateMediaCurrent(job)){this._finishLateMedia(job,'cancelled','SCOPE_OR_STATE_CHANGED');return;}
+    if(Date.now()>=job.deadline){this._finishLateMedia(job,'expired','TIMEOUT');return;}
+    clearTimeout(job.timer);job.polling=true;
+    try {
+      const result=await job.bridge.pollLateMedia(job.taskId,{signal:job.controller.signal,turnId:job.turnId});
+      if(!this._lateMediaCurrent(job)){this._finishLateMedia(job,'cancelled','SCOPE_OR_STATE_CHANGED');return;}
+      if(Date.now()>=job.deadline){this._finishLateMedia(job,'expired','TIMEOUT');return;}
+      if(result?.state==='pending'){this._scheduleLateMedia(job);return;}
+      if(result?.state!=='ready'){this._finishLateMedia(job,result?.state==='expired'?'expired':'cancelled','NATIVE_MEDIA_UNAVAILABLE');return;}
+      await this._withTurnWork(async()=>{
+        if(!this._lateMediaCurrent(job))return;
+        const entry=this.transcriptStore.findBySeq(job.historySeq);
+        if(!entry||entry.role!==job.agentKey||entry.lateMediaTaskId!==job.taskId||entry.lateMediaCompleted){this._finishLateMedia(job,'cancelled','ORIGINAL_REPLY_UNAVAILABLE');return;}
+        const all=[...(entry.images||[])], seen=new Set(all.map(i=>i.id));
+        let bytes=all.reduce((n,i)=>n+(i.size||0),0);const added=[];
+        for(const img of Array.isArray(result.images)?result.images:[]){
+          if(all.length>=4||!img?.id||seen.has(img.id)||!Number.isSafeInteger(img.size)||img.size<1||bytes+img.size>10*1024*1024)continue;
+          seen.add(img.id);bytes+=img.size;all.push(img);added.push(img);
+        }
+        if(!added.length){this._finishLateMedia(job,'cancelled','NO_NEW_MEDIA');return;}
+        const files=added.map(img=>this.mediaStore?.resolveFile(img.id)).filter(Boolean);
+        const willSend=job.forwardToQq&&files.length>0&&this._canTryQq(job.agentKey);
+        // Commit the media and one-shot QQ intent before attempting any send. A
+        // lost or ambiguous QQ response is never retried; startup never replays it.
+        entry.images=all;entry.lateMediaCompleted=true;entry.lateMediaQqAttempted=willSend;
+        this.transcriptStore.update([entry],{strict:true,scope:job.scope});
+        for(const other of this.agentKeys)if(other!==job.agentKey){
+          for(const item of this.unread[other])if(item.replyHistorySeq===job.historySeq)item.images=all;
+        }
+        this._emitEvent('message_media',{historySeq:entry.historySeq,historyScope:entry.historyScope,historyVersion:job.historyVersion,images:all});
+        routeDiag('LATE_MEDIA',{agent:job.agentKey,taskId:job.taskId,turnId:job.turnId,historySeq:entry.historySeq,stage:'web_published',imageCount:added.length});
+        if(willSend&&this._lateMediaCurrent(job)){
+          this._recordSelfSent(job.agentKey,'[图片]'.repeat(files.length));
+          try{
+            const res=await this.onebot.sendGroupMessage(job.agentKey,job.scope.groupId,'',null,files,{turnId:job.turnId,chunkIndex:0});
+            if(res?.message_id!=null)this._recordSelfSentMessageId(String(res.message_id));
+            this._finishLateMedia(job,'qq_sent');
+          }catch{this._finishLateMedia(job,'web_only','QQ_SEND_UNCONFIRMED');}
+        }else this._finishLateMedia(job,'web_only',willSend?'SCOPE_OR_STATE_CHANGED':'QQ_UNAVAILABLE');
+      });
+      if(this._lateMediaJobs.get(job.taskId)===job)this._finishLateMedia(job,'cancelled','SCOPE_OR_STATE_CHANGED');
+    } catch {this._finishLateMedia(job,'cancelled','LATE_MEDIA_ERROR');}
+    finally{job.polling=false;}
   }
 
   /**

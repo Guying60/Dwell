@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.10';
+  const CONTENT_VERSION = '1.0.11';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -693,7 +693,7 @@
     if(!src.startsWith('blob:'))return false;
     try{const url=new URL(src);return url.protocol==='blob:'&&url.origin==='https://muse.ai'&&src.startsWith('blob:https://muse.ai/')&&src.length>'blob:https://muse.ai/'.length&&!url.hash&&!url.search;}catch{return false;}
   }
-  function inspectMuseMedia(elements,{allowUndecodedLocal=false}={}) {
+  function inspectMuseMedia(elements,{allowUndecodedLocal=false,explicitCardsOnly=false}={}) {
     const images=new Set(),cardImages=new Set(),generatedCards=new Set(),missingCardRoots=new Map();
     let placeholders=0,cardMissingSource=0,cardInViewport=0,cardZeroLayout=0;
     for(const root of elements){
@@ -708,7 +708,7 @@
         if(!imgs.length||imgs.some(img=>!museImageSource(img))){cardMissingSource++;missingCardRoots.set(card,root);}
         for(const img of imgs){images.add(img);cardImages.add(img);}
       }
-      for(const img of root.querySelectorAll('img')){
+      if(!explicitCardsOnly)for(const img of root.querySelectorAll('img')){
         if(!isVisible(img))continue;
         const rect=img.getBoundingClientRect();
         if(Math.max(img.naturalWidth||0,rect.width||0)>=64&&Math.max(img.naturalHeight||0,rect.height||0)>=64)images.add(img);
@@ -820,16 +820,18 @@
     let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
     return {mimeType:actual,base64:btoa(binary),bytes:bytes.length,statusCode};
   }
-  async function extractImagesFromElements(elements,{stats={},signal,deadline=Date.now()+12000,trace=()=>{},allowUndecodedLocal=false}={}) {
-    const out=[],seen=new Set();let remaining=MUSE_IMAGE_BYTES,attempts=0;
-    const media=inspectMuseMedia(elements,{allowUndecodedLocal});
+  async function extractImagesFromElements(elements,{stats={},signal,deadline=Date.now()+12000,trace=()=>{},allowUndecodedLocal=false,explicitCardsOnly=false,seenSources=new Set(),excludeBase64=new Set(),remainingBytes=MUSE_IMAGE_BYTES,remainingCount=4}={}) {
+    const out=[],seen=seenSources;let remaining=remainingBytes,attempts=0;
+    const media=inspectMuseMedia(elements,{allowUndecodedLocal,explicitCardsOnly});
     Object.assign(stats,{...museMediaCounters(media),captured:0,fetch:0,limit:0,sourceFailures:0});
     for(const img of media.images){
       if(!media.readableImages.has(img))continue;
-      const src=museImageSource(img);if(!src||seen.has(src))continue;seen.add(src);
-      if(out.length>=4||remaining<64||attempts>=8){stats.limit++;continue;}
-      attempts++;
-      try{const res=await readMuseImage(src,remaining,{signal,deadline});remaining-=res.bytes;
+      const src=museImageSource(img);if(!src||seen.has(src))continue;
+      if(out.length>=remainingCount||remaining<64||attempts>=8||seen.size>=8){stats.limit++;continue;}
+      seen.add(src);attempts++;
+      try{const res=await readMuseImage(src,remaining,{signal,deadline});
+        if(excludeBase64.has(res.base64))continue;
+        excludeBase64.add(res.base64);remaining-=res.bytes;
         out.push({filename:'muse_'+(out.length+1)+'.'+res.mimeType.split('/')[1].replace('jpeg','jpg'),mimeType:res.mimeType,base64:res.base64,kind:'image'});
         trace('image_fetch',{code:'OK',bytes:res.bytes,...(Number.isInteger(res.statusCode)?{statusCode:res.statusCode}:{})});
       }catch(err){
@@ -839,6 +841,84 @@
       }
     }
     stats.captured=out.length;return out;
+  }
+
+  const MUSE_LATE_MEDIA_TTL=180000;
+  const MUSE_LATE_MEDIA_LIMIT=6;
+  const lateMediaTasks=new Map();
+  const validLateTaskId=taskId=>typeof taskId==='string'&&/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(taskId);
+  const mediaByteLength=attachment=>Math.floor(attachment.base64.length*3/4)-(attachment.base64.match(/=+$/)?.[0].length||0);
+  function lateMediaCandidate(messages,snapshot,resolved,media,text) {
+    if(PURE_PASS_BUBBLE_RE.test(text||'')||!resolved.anchored||resolved.nextUser||!media.cardMissingSource)return null;
+    const identity=museImageWakeIdentity(messages,snapshot,resolved,media);
+    if(!identity.wakeUserFresh||!identity.wakeUserUnique||identity.nativePending||!identity.nativeStateValid||!identity.assistantGroupKnown||!identity.wakeCardFresh)return null;
+    const rows=resolved.mediaMessages.filter(m=>m.id&&!snapshot.knownAssistantIds.has(m.id)&&m.turnId===snapshot.assistantTurnId&&media.missingCardOwners.has(m.el)&&messages.filter(row=>row.id===m.id).length===1);
+    if(!rows.length||rows.length>4)return null;
+    return {userId:snapshot.anchorUserId,assistantTurnId:snapshot.assistantTurnId,cardIds:rows.map(m=>m.id)};
+  }
+  function pruneLateMedia(now=Date.now()) {
+    for(const [id,task] of lateMediaTasks)if(task.expires<=now)cancelLateMedia(id);
+  }
+  function registerLateMedia(taskId,candidate,initial,seenSources,excludeBase64) {
+    if(!validLateTaskId(taskId)||!candidate||lateMediaTasks.has(taskId)||initial.length>=4)return false;
+    const remainingBytes=MUSE_IMAGE_BYTES-initial.reduce((sum,a)=>sum+mediaByteLength(a),0);
+    if(remainingBytes<64||seenSources.size>=8)return false;
+    pruneLateMedia();
+    while(lateMediaTasks.size>=MUSE_LATE_MEDIA_LIMIT)cancelLateMedia(lateMediaTasks.keys().next().value);
+    const record={...candidate,documentRef:document,instance:reloadInstance,url:location.href,expires:Date.now()+MUSE_LATE_MEDIA_TTL,controller:new AbortController(),busy:false,state:'pending',attachments:[],seenSources:new Set(seenSources),excludeBase64:new Set(excludeBase64),remainingBytes,remainingCount:4-initial.length};
+    lateMediaTasks.set(taskId,record);
+    record.expiryTimer=globalThis.setTimeout?.(()=>{if(lateMediaTasks.get(taskId)===record)cancelLateMedia(taskId);},MUSE_LATE_MEDIA_TTL);
+    return true;
+  }
+  function exactLateMediaRows(record) {
+    if(record.documentRef!==document||record.instance!==reloadInstance||record.url!==location.href)return null;
+    // Only read message identity metadata on the surrounding thread. Image DOM is
+    // inspected exclusively within the exact stored card rows of the original turn.
+    const rows=Array.from(document.querySelectorAll(SELECTORS.message)).map(el=>({el,id:(el.getAttribute('data-message-id')||'').trim(),role:(el.getAttribute('data-message-role')||'').toLowerCase(),turnId:(el.getAttribute('data-message-turn-id')||'').trim()}));
+    const users=rows.filter(r=>r.id===record.userId);
+    if(users.length!==1||users[0].role!=='user')return null;
+    const anchorIndex=rows.indexOf(users[0]);
+    const nextUser=rows.findIndex((r,index)=>index>anchorIndex&&r.role==='user');
+    const roots=[];
+    for(const id of record.cardIds){
+      const matches=rows.filter(r=>r.id===id);if(matches.length!==1)return null;
+      const row=matches[0],idx=rows.indexOf(row);
+      if(row.role!=='assistant'||row.turnId!==record.assistantTurnId||idx<=anchorIndex||(nextUser!==-1&&idx>=nextUser)||!row.el.querySelectorAll(MUSE_IMAGE_CARD).length)return null;
+      roots.push(row.el);
+    }
+    return roots;
+  }
+  function cancelLateMedia(taskId){const task=lateMediaTasks.get(taskId);if(task){task.controller.abort();if(task.expiryTimer!==undefined)globalThis.clearTimeout?.(task.expiryTimer);lateMediaTasks.delete(taskId);}return {ok:true,state:'cancelled',attachments:[]};}
+  async function pollLateMedia(taskId){
+    if(!validLateTaskId(taskId))return {ok:true,state:'cancelled',attachments:[]};
+    const record=lateMediaTasks.get(taskId);
+    if(!record){pruneLateMedia();return {ok:true,state:'expired',attachments:[]};}
+    if(record.expires<=Date.now()){cancelLateMedia(taskId);return {ok:true,state:'expired',attachments:[]};}
+    if(record.documentRef!==document||record.instance!==reloadInstance||record.url!==location.href)return cancelLateMedia(taskId);
+    if(record.state==='ready')return {ok:true,state:'ready',attachments:record.attachments};
+    if(record.busy)return {ok:true,state:'pending',attachments:[]};
+    const finish=()=>{
+      record.state='ready';record.seenSources.clear();record.excludeBase64.clear();
+      return {ok:true,state:'ready',attachments:record.attachments};
+    };
+    const terminal=()=>record.attachments.length?finish():cancelLateMedia(taskId);
+    const roots=exactLateMediaRows(record);if(!roots)return terminal();
+    const media=inspectMuseMedia(roots,{allowUndecodedLocal:true,explicitCardsOnly:true});
+    if(!media.generatedCards)return terminal();
+    record.busy=true;
+    try{
+      if(media.ready&&record.remainingCount>0&&record.remainingBytes>=64&&record.seenSources.size<8){
+        const attachments=await extractImagesFromElements(roots,{allowUndecodedLocal:true,explicitCardsOnly:true,signal:record.controller.signal,deadline:Math.min(record.expires,Date.now()+12000),remainingBytes:record.remainingBytes,remainingCount:record.remainingCount,seenSources:record.seenSources,excludeBase64:record.excludeBase64});
+        if(lateMediaTasks.get(taskId)!==record||record.controller.signal.aborted||record.documentRef!==document||record.instance!==reloadInstance||record.url!==location.href||record.expires<=Date.now())return cancelLateMedia(taskId);
+        if(!exactLateMediaRows(record))return terminal();
+        record.attachments.push(...attachments);record.remainingCount-=attachments.length;record.remainingBytes-=attachments.reduce((sum,a)=>sum+mediaByteLength(a),0);
+      }
+      const finalRoots=exactLateMediaRows(record);if(!finalRoots)return terminal();
+      const remaining=inspectMuseMedia(finalRoots,{allowUndecodedLocal:true,explicitCardsOnly:true});
+      if(record.attachments.length&&(!remaining.pendingImages||record.remainingCount<=0||record.remainingBytes<64||record.seenSources.size>=8||record.expires-Date.now()<=4000))return finish();
+      if(!remaining.pendingImages&&!record.attachments.length)return cancelLateMedia(taskId);
+      return {ok:true,state:'pending',attachments:[]};
+    }finally{record.busy=false;}
   }
 
   function classifyApprovalButtonRole(label) {
@@ -1386,6 +1466,7 @@
             const result=notifyWakeWithProbe();
             trace('image_source_wake_result',{...result,attempt:wakeCount});
           }
+          if(!turnError&&!approvalWaiting&&lateMediaCandidate(msgs,snapshot,resolved,media,lastCombinedText)){trace('reply_finished',{stableMs:idleMs,generating:false,anchored:resolved.anchored});break;}
         }
 
         await waitNextTick(!generating && sawNewContent && fastTextSettle ? 150 : 300, ctrl.signal);
@@ -1410,20 +1491,25 @@
         trace('image_source_wait_finished',{code,...museMediaCounters(finalMedia),anchored:finalResolved.anchored,nativeConfirmed:deliveryAnchored,nextUser:finalResolved.nextUser,pageVisible:typeof document.visibilityState==='string'?document.visibilityState==='visible':!document.hidden,sourceWaitActive:false,wakeCount});
         if(finalMedia.cardMissingSource)traceWakeBlocked(code,{...lastWakeGate,sourceWaitActive:false,wakeCount},museMediaCounters(finalMedia),true);
       }
-      const attachments=await extractImagesFromElements(latestAssistantEls,{stats,signal:ctrl.signal,deadline,trace,allowUndecodedLocal:finalResolved.anchored});
+      const preCaptureMedia=inspectMuseMedia(latestAssistantEls,{allowUndecodedLocal:finalResolved.anchored});
+      const lateCandidate=!turnError?lateMediaCandidate(finalMessages,snapshot,finalResolved,preCaptureMedia,lastCombinedText):null;
+      const seenSources=new Set(),excludeBase64=new Set();
+      const attachments=await extractImagesFromElements(latestAssistantEls,{stats,signal:ctrl.signal,deadline,trace,allowUndecodedLocal:finalResolved.anchored,seenSources,excludeBase64});
       const approvals = pushApprovalsIfChanged(false);
       trace('media_captured',{attachmentCount:attachments.length,...stats,observedImages,imageExpected:Number(imageExpected),lateMediaWait:Number(lateMediaLogged)});
 
       if (turnError && !lastCombinedText && attachments.length === 0) {
         throw Object.assign(new Error(turnError), { code: 'MUSE_ERROR' });
       }
-      if (!lastCombinedText && attachments.length === 0 && approvals.length === 0) {
+      const lateMediaPending=!approvals.length&&!ctrl.signal.aborted&&registerLateMedia(taskId,lateCandidate,attachments,seenSources,excludeBase64);
+      if (!lastCombinedText && attachments.length === 0 && approvals.length === 0 && !lateMediaPending) {
         trace('reply_deadline', { anchored: finalResolved.anchored, nativeConfirmed: deliveryAnchored });
         throw Object.assign(new Error(`Meta Muse 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'TIMEOUT' });
       }
 
       const donePayload = {
         ok: true,
+        lateMediaPending,
         deliveryState: deliveryAnchored ? 'anchored' : 'unknown',
         text: lastCombinedText,
         attachments,
@@ -1432,7 +1518,7 @@
         tabUrl: location.href,
         authState: detectAuthStateSync(),
       };
-      trace('content_done', { anchored: finalResolved.anchored, nativeConfirmed: deliveryAnchored, replyChars: lastCombinedText.length, attachmentCount: attachments.length, approvalCount: approvals.length });
+      trace('content_done', { lateMediaPending, anchored: finalResolved.anchored, nativeConfirmed: deliveryAnchored, replyChars: lastCombinedText.length, attachmentCount: attachments.length, approvalCount: approvals.length });
       try {
         chrome.runtime.sendMessage({ type: 'CONTENT_TASK_DONE', taskId, ...donePayload });
       } catch {}
@@ -1525,6 +1611,8 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
 
+    if(msg.type==='POLL_LATE_MEDIA'){pollLateMedia(msg.taskId).then(sendResponse).catch(()=>sendResponse(cancelLateMedia(msg.taskId)));return true;}
+    if(msg.type==='CANCEL_LATE_MEDIA'){sendResponse(cancelLateMedia(msg.taskId));return false;}
     if (msg.type === 'CHECK_RELOAD') {
       try {
         const input = findComposerInput({ allowFallback: false });

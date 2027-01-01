@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.10';
-const EXPECTED_EXTENSION_VERSION = '1.0.10';
+const BRIDGE_VERSION = '1.0.11';
+const EXPECTED_EXTENSION_VERSION = '1.0.11';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -43,11 +43,11 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'generation_state', 'anchor_observed', 'native_send_state', 'pending_wake', 'pending_wake_result', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'reply_finished', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
+  'generation_observed', 'generation_state', 'anchor_observed', 'native_send_state', 'pending_wake', 'pending_wake_result', 'late_media_registration', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'reply_finished', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
-const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED']);
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED','LATE_MEDIA_REGISTRATION_REJECTED']);
 const RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED']);
 export function formatTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
@@ -63,7 +63,7 @@ export function formatTurnDiagnostic(msg) {
       if (msg[key] === 0 || msg[key] === 1) result[key] = msg[key];
     }
   }
-  for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed']) {
+  for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed','lateMediaPending','lateMediaRegistered']) {
     if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
   }
   if (['pending_wake_result','image_source_state','image_source_wake','image_source_wake_blocked','image_source_wake_result','image_source_wait_finished'].includes(msg.stage)) {
@@ -321,6 +321,10 @@ export function createMuseAgentDaemon({
   let reloadAccepted = false;
   let reloadConnection = null;
   const pendingRpc = new Map();
+  const lateMediaTasks = new Map();
+  const LATE_MEDIA_MAX = 6;
+  const LATE_MEDIA_TTL = 180000;
+
 
   function isExtensionHealthy() {
     if (!extConn || extConn.readyState !== 'OPEN') return false;
@@ -521,13 +525,17 @@ export function createMuseAgentDaemon({
 
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
-      logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt, replyChars: typeof msg.text === 'string' ? msg.text.length : 0, attachmentCount: Array.isArray(msg.attachments) ? msg.attachments.length : 0, approvalCount: Array.isArray(msg.approvals) ? msg.approvals.length : 0, anchored: msg.deliveryState === 'anchored' }));
+      logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt, replyChars: typeof msg.text === 'string' ? msg.text.length : 0, attachmentCount: Array.isArray(msg.attachments) ? msg.attachments.length : 0, lateMediaPending: msg.lateMediaPending===true, approvalCount: Array.isArray(msg.approvals) ? msg.approvals.length : 0, anchored: msg.deliveryState === 'anchored' }));
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
       if (Array.isArray(msg.approvals)) cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
-      turn.resolve(msg);
+      pruneLateMedia();
+      const lateMediaTaskId = msg.lateMediaPending === true && !msg.needsApproval && turn.connection === extConn && isExtensionHealthy() && lateMediaTasks.size < LATE_MEDIA_MAX ? turn.taskId : null;
+      if (lateMediaTaskId) lateMediaTasks.set(lateMediaTaskId, {connection: extConn, expires: Date.now() + LATE_MEDIA_TTL, polling: null, result: null});
+      if(msg.lateMediaPending===true)logger(formatTurnDiagnostic({taskId:turn.taskId,stage:'late_media_registration',lateMediaPending:true,lateMediaRegistered:Boolean(lateMediaTaskId),...(!lateMediaTaskId?{code:'LATE_MEDIA_REGISTRATION_REJECTED'}:{})}));
+      turn.resolve({...msg, lateMediaTaskId});
       return;
     }
 
@@ -552,6 +560,7 @@ export function createMuseAgentDaemon({
     if (activeTurn) logger(formatTurnDiagnostic({ taskId: activeTurn.taskId, stage: 'socket_lost', elapsedMs: Date.now() - activeTurn.startedAt }));
     const prev = extConn;
     extConn = null;
+    lateMediaTasks.clear();
     if (prev && prev.readyState !== 'CLOSED') {
       try { prev.close(1001, reason); } catch {}
     }
@@ -613,7 +622,7 @@ export function createMuseAgentDaemon({
       }, timeoutMs + 5000);
       timer.unref?.();
 
-      activeTurn = { taskId, resolve, reject, timer, startedAt };
+      activeTurn = { taskId, resolve, reject, timer, startedAt, connection: extConn };
       logger(formatTurnDiagnostic({ taskId, stage: 'daemon_dispatched', elapsedMs: Date.now() - startedAt, queueWaitMs: startedAt - queuedAt, queuedTurns, inputChars: typeof prompt === 'string' ? prompt.length : 0, attachmentCount: Array.isArray(files) ? files.length : 0, timeoutMs }));
     });
   }
@@ -641,9 +650,48 @@ export function createMuseAgentDaemon({
     return saved;
   }
 
+  function pruneLateMedia() {
+    for (const [id, entry] of lateMediaTasks) if (entry.expires <= Date.now() || entry.connection !== extConn) lateMediaTasks.delete(id);
+  }
+
+  async function pollLateMedia(taskId) {
+    const cancelled = {ok:true,state:'cancelled',attachments:[]};
+    const pending = {ok:true,state:'pending',attachments:[]};
+    const entry = lateMediaTasks.get(taskId);
+    if (entry?.expires <= Date.now()) { lateMediaTasks.delete(taskId); return {ok:true,state:'expired',attachments:[]}; }
+    pruneLateMedia();
+    if (!entry || lateMediaTasks.get(taskId) !== entry || entry.connection !== extConn || !isExtensionHealthy()) return cancelled;
+    if (entry.result) return entry.result;
+    if (Date.now() < reloadUntil) return pending;
+    if (!entry.polling) entry.polling = (async () => {
+      try {
+        const result = await callExtensionRpc('POLL_LATE_MEDIA', {taskId}, 8000);
+        if (entry.connection !== extConn || lateMediaTasks.get(taskId) !== entry) return cancelled;
+        if (Date.now() >= entry.expires) return {ok:true,state:'expired',attachments:[]};
+        if (!result?.ok || !['pending','ready','expired','cancelled'].includes(result.state)) return cancelled;
+        if (result.state !== 'ready') return {ok:true,state:result.state,attachments:[]};
+        let total = 0;
+        const bounded = [];
+        for (const att of Array.isArray(result.attachments) ? result.attachments.slice(0,4) : []) {
+          if (typeof att?.base64 !== 'string' || !['image/png','image/jpeg','image/webp','image/gif'].includes(att.mimeType)) continue;
+          const bytes = Buffer.byteLength(att.base64, 'base64');
+          if (bytes <= 0 || bytes > 10*1024*1024-total) continue;
+          total += bytes;
+          bounded.push({base64:att.base64,mimeType:att.mimeType,kind:'image',filename:'late-image.'+(att.mimeType === 'image/jpeg' ? 'jpg' : att.mimeType.split('/')[1])});
+        }
+        return {ok:true,state:'ready',attachments:persistReplyAttachments(bounded).map(({id,filename,mimeType,size,kind,downloadPath})=>({id,filename,mimeType,size,kind,downloadPath}))};
+      } catch { return entry.connection === extConn && lateMediaTasks.get(taskId) === entry ? pending : cancelled; }
+    })().then(result => {
+      if (result.state !== 'pending') entry.result = result;
+      return result;
+    }).finally(() => { entry.polling = null; });
+    return entry.polling;
+  }
+
   const hbTimer =
     heartbeatIntervalMs > 0
       ? setInterval(() => {
+          pruneLateMedia();
           if (!extConn || extConn.readyState !== 'OPEN') return;
           if (extMeta.lastSeenAt && Date.now() - extMeta.lastSeenAt > heartbeatTimeoutMs) {
             logger('extension heartbeat stale, closing socket');
@@ -713,6 +761,16 @@ export function createMuseAgentDaemon({
       }
 
       if (!requireAuth(req, res)) return;
+
+      if (method === 'POST' && pathname === '/v1/late-media') {
+        if (!token) {sendJson(res,503,{error:{code:'AUTH_REQUIRED'}});return;}
+        if (url.search || !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {sendJson(res,400,{error:{code:'INVALID_REQUEST'}});return;}
+        let body;
+        try {body=JSON.parse((await readBufferBody(req,1024)).toString('utf8'));} catch {sendJson(res,400,{error:{code:'INVALID_REQUEST'}});return;}
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body.task_id !== 'string' || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(body.task_id)) {sendJson(res,400,{error:{code:'INVALID_REQUEST'}});return;}
+        sendJson(res,200,await pollLateMedia(body.task_id));
+        return;
+      }
 
       if (method === 'GET' && pathname === '/v1/turn-status') {
         const id = url.searchParams.get('request_id');
@@ -882,6 +940,7 @@ export function createMuseAgentDaemon({
           ],
           ...(attachments.length ? { attachments } : {}),
           ...(result.needsApproval ? { needs_approval: true } : {}),
+          ...(result.lateMediaTaskId && lateMediaTasks.has(result.lateMediaTaskId) ? {late_media_task_id:result.lateMediaTaskId} : {}),
           ...(result.tabUrl ? { tab_url: result.tabUrl } : {}),
         });
         return;
@@ -1033,7 +1092,7 @@ export function createMuseAgentDaemon({
       extMeta.lastPongAt = Date.now();
     });
     conn.on('message', (raw) => {
-      if (typeof raw === 'string') handleExtensionMessage(raw);
+      if (extConn === conn && typeof raw === 'string') handleExtensionMessage(raw);
     });
     conn.on('error', () => {
       if (extConn === conn) detachExtension('socket_error', { preserveActiveTurn: true });
