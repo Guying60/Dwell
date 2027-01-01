@@ -55,6 +55,13 @@ test('extension static CSP/Trusted-Types safety gate: zero innerHTML/outerHTML/e
   assert.equal(manifest.minimum_chrome_version, undefined);
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
   assert.equal(manifest.permissions.includes('cookies'), false);
+
+  // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock
+  const bg = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  const cs = fs.readFileSync(path.join(extDir, 'content-agent.js'), 'utf8');
+  assert.match(bg, /type:\s*'TURN_TICK'/);
+  assert.match(cs, /msg\.type\s*===\s*'TURN_TICK'/);
+  assert.match(cs, /navigator\.locks/);
 });
 
 test('GeminiAgentDaemon: subprotocol auth, uploads security, non-blocking mid-turn approval, attachments & dom-dump', async (t) => {
@@ -560,6 +567,13 @@ test('Muse extension static CSP/Trusted-Types safety gate: zero innerHTML/outerH
   assert.equal(manifest.minimum_chrome_version, undefined);
   assert.deepEqual(manifest.host_permissions, ['https://muse.ai/*']);
   assert.equal(manifest.permissions.includes('cookies'), false);
+
+  // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock
+  const bg = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  const cs = fs.readFileSync(path.join(extDir, 'content-muse.js'), 'utf8');
+  assert.match(bg, /type:\s*'TURN_TICK'/);
+  assert.match(cs, /msg\.type\s*===\s*'TURN_TICK'/);
+  assert.match(cs, /navigator\.locks/);
 });
 
 test('Muse anchored turn capture regression: ignores late-hydrated stale history & isolates reply after new user message', () => {

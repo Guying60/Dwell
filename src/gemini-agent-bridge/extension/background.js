@@ -18,6 +18,33 @@ let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
 let cachedApprovals = [];
 const deliveredTaskIds = new Set();
+const activeTurnTickers = new Map(); // taskId -> { interval, safety }
+
+function stopTurnTicker(taskId) {
+  const entry = activeTurnTickers.get(taskId);
+  if (!entry) return;
+  clearInterval(entry.interval);
+  clearTimeout(entry.safety);
+  activeTurnTickers.delete(taskId);
+}
+
+function stopAllTurnTickers() {
+  for (const taskId of Array.from(activeTurnTickers.keys())) {
+    stopTurnTicker(taskId);
+  }
+}
+
+function startTurnTicker(taskId, tabId, timeoutMs = 240000) {
+  if (!taskId || typeof tabId !== 'number') return;
+  stopTurnTicker(taskId);
+  // MV3 Service Worker timers are exempt from Chromium's 1s/60s background-tab timer clamping;
+  // periodic TURN_TICK IPC messages keep in-flight waits responsive even when the tab is hidden >5m.
+  const interval = setInterval(() => {
+    chrome.tabs.sendMessage(tabId, { type: 'TURN_TICK', taskId }).catch(() => {});
+  }, 350);
+  const safety = setTimeout(() => stopTurnTicker(taskId), (Number(timeoutMs) || 240000) + 15000);
+  activeTurnTickers.set(taskId, { interval, safety });
+}
 
 function isLoopbackWsUrl(rawUrl) {
   try {
@@ -136,6 +163,7 @@ function disconnectSocket() {
     clearInterval(keepaliveTimer);
     keepaliveTimer = null;
   }
+  stopAllTurnTickers();
   const prev = socket;
   socket = null;
   connected = false;
@@ -160,6 +188,7 @@ function startKeepalive() {
 }
 
 function emitTaskDoneOnce(taskId, payload) {
+  stopTurnTicker(taskId);
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   deliveredTaskIds.add(taskId);
   if (deliveredTaskIds.size > 30) {
@@ -170,6 +199,7 @@ function emitTaskDoneOnce(taskId, payload) {
 }
 
 function emitTaskErrorOnce(taskId, code, error) {
+  stopTurnTicker(taskId);
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   deliveredTaskIds.add(taskId);
   sendWs({ type: 'TASK_ERROR', taskId, code, error });
@@ -209,6 +239,11 @@ async function findGeminiTab({ openIfMissing = false } = {}) {
 
   if (chosen) {
     await chrome.tabs.update(chosen.id, { autoDiscardable: false }).catch(() => {});
+    if (chosen.discarded) {
+      await chrome.tabs.reload(chosen.id).catch(() => {});
+      await waitTabComplete(chosen.id, 20000);
+      chosen = await chrome.tabs.get(chosen.id).catch(() => chosen);
+    }
     activeTabInfo = {
       ...activeTabInfo,
       tabId: chosen.id,
@@ -330,6 +365,7 @@ async function handleDaemonMessage(raw) {
   }
 
   if (msg.type === 'CANCEL_TASK') {
+    stopTurnTicker(msg.taskId);
     if (activeTabInfo.tabId != null) {
       sendToTabContent(activeTabInfo.tabId, { type: 'CANCEL_TASK', taskId: msg.taskId }).catch(() => {});
     }
@@ -340,6 +376,7 @@ async function handleDaemonMessage(raw) {
     const { taskId, prompt, files, timeoutMs } = msg;
     try {
       const tab = await findGeminiTab({ openIfMissing: true });
+      startTurnTicker(taskId, tab.id, timeoutMs);
       const res = await sendToTabContent(tab.id, {
         type: 'RUN_TURN',
         taskId,
@@ -368,6 +405,8 @@ async function handleDaemonMessage(raw) {
       });
     } catch (err) {
       emitTaskErrorOnce(taskId, 'EXTENSION_EXEC_ERROR', String(err?.message || err));
+    } finally {
+      stopTurnTicker(taskId);
     }
     return;
   }

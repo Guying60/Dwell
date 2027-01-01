@@ -42,6 +42,58 @@
   const approvalDomRegistry = new Map();
   let lastApprovalSignature = '';
   let cachedAuthProbe = { ts: 0, state: null };
+  const turnWakeResolvers = new Set();
+
+  function wakeTurnWaiter() {
+    if (turnWakeResolvers.size === 0) return;
+    const list = Array.from(turnWakeResolvers);
+    turnWakeResolvers.clear();
+    for (const fn of list) {
+      try { fn(); } catch {}
+    }
+  }
+
+  function waitNextTick(ms = 300, signal = null) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        turnWakeResolvers.delete(finish);
+        signal?.removeEventListener?.('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      turnWakeResolvers.add(finish);
+      signal?.addEventListener?.('abort', finish, { once: true });
+    });
+  }
+
+  async function sleepUnthrottled(ms, signal = null) {
+    const target = Date.now() + ms;
+    while (Date.now() < target) {
+      if (signal?.aborted) return;
+      await waitNextTick(Math.min(target - Date.now(), 350), signal);
+    }
+  }
+
+  function acquireActiveTurnLock() {
+    let release = () => {};
+    try {
+      if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+        const hold = new Promise((r) => { release = r; });
+        navigator.locks.request('qq-hub-muse-active-turn', { mode: 'shared' }, () => hold).catch(() => {});
+      }
+    } catch {}
+    return () => {
+      try { release(); } catch {}
+    };
+  }
 
   function isVisible(el) {
     if (!el || !(el instanceof HTMLElement)) return false;
@@ -196,7 +248,7 @@
         clipboardData: dt,
       });
       input.dispatchEvent(pasteEvt);
-      await sleep(80);
+      await sleepUnthrottled(80);
       if (readInputValue(input).trim().length > 0) return;
     } catch {}
 
@@ -204,7 +256,7 @@
     try {
       input.focus();
       const inserted = document.execCommand('insertText', false, text);
-      await sleep(80);
+      await sleepUnthrottled(80);
       if (inserted && readInputValue(input).trim().length > 0) return;
     } catch {}
 
@@ -221,7 +273,7 @@
           dataTransfer: dt,
         }),
       );
-      await sleep(60);
+      await sleepUnthrottled(60);
       if (readInputValue(input).trim().length > 0) return;
     } catch {}
 
@@ -334,13 +386,13 @@
       fileInput.files = dt.files;
       fileInput.dispatchEvent(new Event('input', { bubbles: true }));
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      await sleep(900);
+      await sleepUnthrottled(900);
       return;
     }
 
     input.focus();
     input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
-    await sleep(900);
+    await sleepUnthrottled(900);
   }
 
   /**
@@ -680,7 +732,7 @@
           if (motion && motion !== 'complete') {
             prevCount = curCount;
             stableTicks = 0;
-            await sleep(250);
+            await waitNextTick(250);
             continue;
           }
           if (curCount === prevCount) {
@@ -690,11 +742,11 @@
             prevCount = curCount;
             stableTicks = 0;
           }
-          await sleep(250);
+          await waitNextTick(250);
         }
         return { input, authState: 'READY' };
       }
-      await sleep(250);
+      await waitNextTick(250);
     }
     const fallback = findComposerInput({ allowFallback: true });
     return { input: fallback, authState: await detectAuthStateAsync({ force: true }) };
@@ -829,6 +881,25 @@
     activeAbortController = ctrl;
     activeTaskId = taskId;
 
+    const releaseLock = acquireActiveTurnLock();
+    let lastMutWake = 0;
+    const turnObserver = new MutationObserver(() => {
+      const now = Date.now();
+      if (now - lastMutWake >= 120) {
+        lastMutWake = now;
+        wakeTurnWaiter();
+      }
+    });
+    if (document.body) {
+      turnObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['aria-busy', 'data-initial-history-motion', 'disabled', 'hidden'],
+      });
+    }
+
     try {
       await openSidebarChatIfRequested(chat, newThread);
       const { input, authState } = await waitForPageHydrated(20_000);
@@ -853,7 +924,7 @@
       }
       if (prompt) {
         await setInputValue(input, prompt);
-        await sleep(180);
+        await sleepUnthrottled(180, ctrl.signal);
       }
 
       // Send: prefer explicit Send button in actionSlot, else Enter key, with verification + retry.
@@ -866,7 +937,7 @@
 
       let sentConfirmed = false;
       for (let i = 0; i < 8; i += 1) {
-        await sleep(250);
+        await sleepUnthrottled(250, ctrl.signal);
         const curInput = readInputValue(input).trim();
         const anchoredNow = resolveAnchoredTurn(collectMuseMessages(), snapshot, { prompt, hasFiles }).anchored;
         if (!curInput || isMuseGenerating() || anchoredNow) {
@@ -911,7 +982,7 @@
           if (approvals.length > 0) {
             lastChangeAt = now;
             deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
-            await sleep(400);
+            await waitNextTick(400, ctrl.signal);
             continue;
           }
         }
@@ -946,7 +1017,7 @@
           break;
         }
 
-        await sleep(300);
+        await waitNextTick(300, ctrl.signal);
       }
 
       // Final read from anchored assistant bubbles
@@ -990,6 +1061,8 @@
       } catch {}
       return errPayload;
     } finally {
+      turnObserver.disconnect();
+      releaseLock();
       if (activeTaskId === taskId) {
         activeAbortController = null;
         activeTaskId = null;
@@ -1061,6 +1134,12 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
+
+    if (msg.type === 'TURN_TICK') {
+      wakeTurnWaiter();
+      sendResponse({ ok: true });
+      return false;
+    }
 
     if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
       detectAuthStateAsync({ force: false })

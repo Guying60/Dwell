@@ -22,6 +22,58 @@
   let activeTaskId = null;
   const approvalDomRegistry = new Map(); // approvalId -> { container, buttons: [{ index, label, role, el }] }
   let lastApprovalSignature = '';
+  const turnWakeResolvers = new Set();
+
+  function wakeTurnWaiter() {
+    if (turnWakeResolvers.size === 0) return;
+    const list = Array.from(turnWakeResolvers);
+    turnWakeResolvers.clear();
+    for (const fn of list) {
+      try { fn(); } catch {}
+    }
+  }
+
+  function waitNextTick(ms = 300, signal = null) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        turnWakeResolvers.delete(finish);
+        signal?.removeEventListener?.('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      turnWakeResolvers.add(finish);
+      signal?.addEventListener?.('abort', finish, { once: true });
+    });
+  }
+
+  async function sleepUnthrottled(ms, signal = null) {
+    const target = Date.now() + ms;
+    while (Date.now() < target) {
+      if (signal?.aborted) return;
+      await waitNextTick(Math.min(target - Date.now(), 350), signal);
+    }
+  }
+
+  function acquireActiveTurnLock() {
+    let release = () => {};
+    try {
+      if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+        const hold = new Promise((r) => { release = r; });
+        navigator.locks.request('qq-hub-gemini-active-turn', { mode: 'shared' }, () => hold).catch(() => {});
+      }
+    } catch {}
+    return () => {
+      try { release(); } catch {}
+    };
+  }
 
   function getPageMode() {
     const p = location.pathname || '';
@@ -257,7 +309,7 @@
       fileInput.files = dt.files;
       fileInput.dispatchEvent(new Event('input', { bubbles: true }));
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      await sleep(900);
+      await sleepUnthrottled(900);
       return;
     }
 
@@ -269,7 +321,7 @@
       clipboardData: dt,
     });
     input.dispatchEvent(pasteEvent);
-    await sleep(900);
+    await sleepUnthrottled(900);
   }
 
   /**
@@ -736,7 +788,7 @@
           // Keep extending stability while waiting for the owner to approve remotely
           lastChangeAt = now;
           deadline = Math.max(deadline, Math.min(startAt + timeoutMs + 180_000, now + 60_000));
-          await sleep(400);
+          await waitNextTick(400, signal);
           continue;
         }
       }
@@ -773,7 +825,7 @@
         return { text: '', attachments: [], needsApproval: false };
       }
 
-      await sleep(300);
+      await waitNextTick(300, signal);
     }
 
     const finalApprovals = pushApprovalsIfChanged(true);
@@ -796,31 +848,50 @@
       }
       const input = findComposerInput();
       if (input) return { input, authState: 'READY' };
-      await sleep(300);
+      await waitNextTick(300);
     }
     return { input: findComposerInput(), authState: detectAuthState() };
   }
 
   async function runTurn({ taskId, prompt, files = [], timeoutMs = 240_000 }) {
-    const { input, authState } = await waitForComposerReady(15_000);
-    if (authState === 'UNAUTHENTICATED') {
-      return { ok: false, code: 'AUTH_REQUIRED', error: 'Gemini 尚未登录，请先在浏览器完成 Google 登录' };
+    const releaseLock = acquireActiveTurnLock();
+    let lastMutWake = 0;
+    const turnObserver = new MutationObserver(() => {
+      const now = Date.now();
+      if (now - lastMutWake >= 120) {
+        lastMutWake = now;
+        wakeTurnWaiter();
+      }
+    });
+    if (document.body) {
+      turnObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['aria-busy', 'disabled', 'hidden'],
+      });
     }
-    if (authState === 'BLOCKED') {
-      return { ok: false, code: 'GEMINI_BLOCKED', error: 'Gemini 页面触发人机验证，请在浏览器处理后重试' };
-    }
-    if (!input) {
-      return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Gemini 页面找到输入框（请确认已打开 https://gemini.google.com/agent）' };
-    }
-
-    if (activeAbortController) {
-      try { activeAbortController.abort(); } catch {}
-    }
-    const ctrl = new AbortController();
-    activeAbortController = ctrl;
-    activeTaskId = taskId;
 
     try {
+      const { input, authState } = await waitForComposerReady(15_000);
+      if (authState === 'UNAUTHENTICATED') {
+        return { ok: false, code: 'AUTH_REQUIRED', error: 'Gemini 尚未登录，请先在浏览器完成 Google 登录' };
+      }
+      if (authState === 'BLOCKED') {
+        return { ok: false, code: 'GEMINI_BLOCKED', error: 'Gemini 页面触发人机验证，请在浏览器处理后重试' };
+      }
+      if (!input) {
+        return { ok: false, code: 'INPUT_NOT_READY', error: '未在当前 Gemini 页面找到输入框（请确认已打开 https://gemini.google.com/agent）' };
+      }
+
+      if (activeAbortController) {
+        try { activeAbortController.abort(); } catch {}
+      }
+      const ctrl = new AbortController();
+      activeAbortController = ctrl;
+      activeTaskId = taskId;
+
       const composerRoot = findComposerContainer(input);
       const beforeBubbles = collectConversationBubbles();
       const beforeAssistantCount = beforeBubbles.filter((b) => b.role === 'assistant').length;
@@ -832,7 +903,7 @@
 
       if (prompt) {
         setInputValue(input, prompt);
-        await sleep(200);
+        await sleepUnthrottled(200, ctrl.signal);
       }
 
       // Submit via Enter first, or click Send button if input did not clear
@@ -846,7 +917,7 @@
       }
 
       // Verify submission left the composer; fallback to alternate send action
-      await sleep(500);
+      await sleepUnthrottled(500, ctrl.signal);
       if (prompt && readInputValue(input).trim() === prompt.trim()) {
         const retryBtn = findSendButton(composerRoot);
         if (retryBtn) reliableClick(retryBtn);
@@ -889,6 +960,8 @@
       } catch {}
       return errPayload;
     } finally {
+      turnObserver.disconnect();
+      releaseLock();
       if (activeTaskId === taskId) {
         activeAbortController = null;
         activeTaskId = null;
@@ -972,6 +1045,12 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
+
+    if (msg.type === 'TURN_TICK') {
+      wakeTurnWaiter();
+      sendResponse({ ok: true });
+      return false;
+    }
 
     if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
       sendResponse({
