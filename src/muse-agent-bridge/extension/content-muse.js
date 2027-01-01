@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.1';
+  const CONTENT_VERSION = '1.0.2';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -980,6 +980,9 @@
     let lastNativeVisibility = null;
     let lastNativeTraceAt = 0;
     let sawAssistant = false;
+    let pendingSince = null;
+    let wakeCount = 0;
+    let lastWakeAt = 0;
     const observeDelivery = (messages, snapshot) => {
       if (submitAttempted) {
         const visual = resolveAnchoredTurn(messages, snapshot, { prompt, hasFiles });
@@ -995,6 +998,20 @@
         if (!sawAssistant && visual.assistantMessages.some(m => isMeaningfulNativeAssistant(m, snapshot))) {
           sawAssistant = true;
           trace('assistant_observed', { nativePending: state === 'pending' });
+        }
+        // Only wake a stalled native send. An optimistic bubble or a slow
+        // generation alone is not enough. Never click again or infer delivery.
+        if (state !== 'pending' || !document.hidden || sawAssistant || deliveryAnchored) {
+          pendingSince = null;
+        } else if (wakeCount < 2 && activeTaskId === taskId && !ctrl.signal.aborted) {
+          const now = Date.now();
+          pendingSince ??= now;
+          if (now - pendingSince >= 1500 && (!wakeCount || now - lastWakeAt >= 10000)) {
+            wakeCount++;
+            lastWakeAt = now;
+            trace('pending_wake', { nativePending: true });
+            notifyPageKeepalive('__qq_hub_pending_wake__');
+          }
         }
       }
       if (deliveryAnchored || !submitAttempted || !hasDeliveryAnchor(messages, snapshot, prompt, hasFiles)) return;

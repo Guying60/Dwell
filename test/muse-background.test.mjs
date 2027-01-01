@@ -63,6 +63,21 @@ test('frozen or incompatible existing tab fails before submission', async () => 
   assert.ok(stale.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'CONTENT_NOT_READY'));
 });
 
+test('an older MAIN script left after extension reload requires a page refresh before sending', async () => {
+  const f = fixture();
+  const page = vm.createContext({
+    __QQ_HUB_PAGE_KEEPALIVE_LOADED__: true,
+    window: { requestAnimationFrame: function qqHubRaf() {} },
+  });
+  f.context.chrome.scripting.executeScript = async ({ func, args }) => {
+    if (!func) return [];
+    return [{ result: vm.runInContext(`(${func})`, page)(...args) }];
+  };
+  await f.run();
+  assert.ok(!f.calls.includes('RUN_TURN'));
+  assert.ok(f.messages.some(m => m.type === 'TASK_ERROR' && m.code === 'KEEPALIVE_NOT_READY' && m.deliveryState === 'not_sent'));
+});
+
 test('blocked TURN_TICK does not accumulate pending IPC requests', async () => {
   const f = fixture();
   vm.runInContext(`startTurnTicker('${taskId}', 7, 30000)`, f.context);

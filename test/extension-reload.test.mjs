@@ -9,7 +9,7 @@ import { createMuseAgentDaemon } from '../src/muse-agent-bridge/daemon.mjs';
 import { createGeminiAgentDaemon } from '../src/gemini-agent-bridge/daemon.mjs';
 
 for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', createGeminiAgentDaemon]]) {
-  const version = name === 'gemini' ? '1.0.2' : '1.0.1';
+  const { version } = JSON.parse(await fs.readFile(new URL(`../src/${name}-agent-bridge/extension/manifest.json`, import.meta.url), 'utf8'));
   test(`${name}: worker reload refuses drafts and acknowledges before own runtime reload`, async () => {
     const source = await fs.readFile(new URL(`../src/${name}-agent-bridge/extension/background.js`, import.meta.url), 'utf8');
     const start = source.indexOf('async function reloadBoundExtension(');

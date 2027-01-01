@@ -30,7 +30,7 @@ import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
 const BRIDGE_VERSION = '1.0.0';
-const EXPECTED_EXTENSION_VERSION = '1.0.1';
+const EXPECTED_EXTENSION_VERSION = '1.0.2';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -43,7 +43,7 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'anchor_observed', 'native_send_state', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
+  'generation_observed', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.

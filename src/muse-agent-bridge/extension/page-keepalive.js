@@ -5,16 +5,17 @@
  * in background tabs, causing modern React/Framer-Motion chat apps (Meta Muse) to stop
  * committing received streaming tokens to the DOM until the user clicks the tab.
  *
- * While an active hub turn is in flight (`__qq_hub_turn_state__`), this shim:
+ * While an active hub turn is in flight, this shim:
  *   1. Reports document.hidden=false / document.visibilityState='visible' to the page.
  *   2. Flushes queued requestAnimationFrame callbacks whenever the extension's Service Worker
  *      drives `__qq_hub_flush_raf__` (every 350ms, bypassing background timer clamping).
- * When the tab is foregrounded or idle, native requestAnimationFrame & visibility apply untouched.
+ *   3. On a stalled native send only, notifies page focus listeners without activating the tab.
+ * Foreground and idle pages use the real visibility and focus state.
  */
 (() => {
   // Existing tabs may already have the document_start shim; don't wrap rAF twice.
   if (globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) return true;
-  globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ = true;
+  globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ = '1.0.2';
 
   const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeCaf = window.cancelAnimationFrame.bind(window);
@@ -30,6 +31,7 @@
   };
 
   let turnActive = false;
+  let restoreFocus = null;
   let nextId = 1;
   const pending = new Map(); // id -> { cb, nativeId }
   let fallbackTimer = null;
@@ -100,13 +102,36 @@
     if (isReallyHidden()) flushPendingRaf();
   });
 
+  // Like a native visibilitychange, reach listeners on both document and window.
+  function notifyVisibility() {
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  }
+
+  window.addEventListener('__qq_hub_pending_wake__', () => {
+    if (!turnActive || !isReallyHidden()) return;
+    if (!restoreFocus) {
+      const previous = Object.getOwnPropertyDescriptor(document, 'hasFocus');
+      const nativeHasFocus = document.hasFocus.bind(document);
+      const hasFocus = () => (turnActive && isReallyHidden()) || nativeHasFocus();
+      try {
+        Object.defineProperty(document, 'hasFocus', { configurable: true, value: hasFocus });
+        restoreFocus = () => {
+          if (document.hasFocus !== hasFocus) return;
+          if (previous) Object.defineProperty(document, 'hasFocus', previous);
+          else delete document.hasFocus;
+        };
+      } catch {}
+    }
+    notifyVisibility();
+    window.dispatchEvent(new FocusEvent('focus'));
+    flushPendingRaf();
+  });
+
   window.addEventListener('__qq_hub_turn_start__', () => {
     const wasActive = turnActive;
     turnActive = true;
     if (isReallyHidden()) {
-      if (!wasActive) {
-        try { document.dispatchEvent(new Event('visibilitychange')); } catch {}
-      }
+      if (!wasActive) notifyVisibility();
       flushPendingRaf();
     }
   });
@@ -114,17 +139,24 @@
   window.addEventListener('__qq_hub_turn_end__', () => {
     const wasActive = turnActive;
     turnActive = false;
+    if (restoreFocus) {
+      restoreFocus();
+      restoreFocus = null;
+      if (isReallyHidden()) window.dispatchEvent(new FocusEvent('blur'));
+    }
     if (fallbackTimer) {
       clearTimeout(fallbackTimer);
       fallbackTimer = null;
     }
-    if (wasActive && isReallyHidden()) {
-      try { document.dispatchEvent(new Event('visibilitychange')); } catch {}
-    }
+    if (wasActive && isReallyHidden()) notifyVisibility();
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (!isReallyHidden()) flushPendingRaf();
+    if (!isReallyHidden()) {
+      restoreFocus?.();
+      restoreFocus = null;
+      flushPendingRaf();
+    }
   });
   return true;
 })();

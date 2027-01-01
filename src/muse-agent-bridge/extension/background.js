@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.1';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.2';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -131,10 +131,11 @@ async function ensurePageKeepalive(tabId) {
   }), 7000, 'KEEPALIVE_INJECTION_TIMEOUT');
   const results = await bounded(chrome.scripting.executeScript({
     target: { tabId }, world: 'MAIN', injectImmediately: true,
-    func: () => globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ === true && window.requestAnimationFrame.name === 'qqHubRaf',
+    args: [EXTENSION_VERSION],
+    func: version => globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__ === version && window.requestAnimationFrame.name === 'qqHubRaf',
   }), 3000, 'KEEPALIVE_INJECTION_TIMEOUT');
   if (!results?.some(r => r.result === true)) {
-    throw Object.assign(new Error('Muse 页面保活脚本未确认加载'), { code: 'KEEPALIVE_NOT_READY' });
+    throw Object.assign(new Error('Muse 页面保活脚本未更新或未加载，请刷新原 Muse 标签页'), { code: 'KEEPALIVE_NOT_READY' });
   }
 }
 

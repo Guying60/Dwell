@@ -1059,7 +1059,8 @@ test('BridgeManager + SetupService builtin Muse bridge boots with zero vendor di
   assert.equal(afterHealth.museLoggedIn, true);
   assert.equal(afterHealth.extensionOutdated, true);
   assert.equal(setup.getStatus().steps.find((s) => s.id === 'muse_login').done, false);
-  extWs.send(JSON.stringify({ type: 'HELLO', version: '1.0.1', contentVersion: '1.0.1', tabUrl: 'https://muse.ai/', authState: 'READY' }));
+  const { version } = JSON.parse(fs.readFileSync(path.join(mainRes.extPath, 'manifest.json'), 'utf8'));
+  extWs.send(JSON.stringify({ type: 'HELLO', version, contentVersion: version, tabUrl: 'https://muse.ai/', authState: 'READY' }));
   for (let i = 0; i < 20 && (await bridges.muse.checkHealth()).extensionOutdated; i++) await new Promise(r => setTimeout(r, 20));
   assert.equal(bridges.muse.lastHealth.extensionOutdated, false);
   assert.equal(setup.getStatus().steps.find((s) => s.id === 'muse_login').done, true);
