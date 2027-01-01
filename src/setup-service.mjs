@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { detectMuseChannel, findChromiumExe, prepareGeminiExtension } from './bridge-manager.mjs';
+import { LlbotDockerHelper } from './llbot-docker.mjs';
 import { logger } from './logger.mjs';
-import { NapCatDockerHelper } from './napcat-docker.mjs';
 
 const MUSE_LOGIN_SCRIPT = [
   "import fs from 'node:fs';",
@@ -45,9 +45,9 @@ export class SetupService {
     this.paths = {
       museDir: path.join(rootDir, 'vendor', 'Muse-Chat-MCP'),
       geminiExtDir: path.join(rootDir, 'vendor', 'gemini-web-bridge', 'dist'),
-      napcatDir: path.join(rootDir, 'napcat-configs'),
+      llbotDir: path.join(rootDir, 'llbot-configs'),
     };
-    this.napcatDocker = new NapCatDockerHelper(this.paths.napcatDir);
+    this.llbotDocker = new LlbotDockerHelper(this.paths.llbotDir);
     this._geminiPollTimer = null;
     this._timers = new Set();
     this._museLoginChild = null;
@@ -91,10 +91,10 @@ export class SetupService {
       ? geminiOk
       : geminiExtReady && geminiOk && geminiExtConn !== false;
 
-    const ncMuse = this.onebot.isConnected('muse');
-    const ncGemini = this.onebot.isConnected('gemini');
-    const napcatDone = ncMuse && ncGemini;
-    const dockerStatus = this.napcatDocker.getStatus();
+    const qqMuse = this.onebot.isConnected('muse');
+    const qqGemini = this.onebot.isConnected('gemini');
+    const llbotDone = qqMuse && qqGemini;
+    const dockerStatus = this.llbotDocker.getStatus(this.config);
 
     const steps = [
       {
@@ -154,26 +154,26 @@ export class SetupService {
             : '等待自动拉取并编译 gemini-web-bridge 扩展',
       },
       {
-        id: 'napcat',
-        title: '接入两个 NapCatQQ 小号',
-        status: napcatDone
+        id: 'llbot',
+        title: '接入两个 QQ 小号 (LuckyLilliaBot)',
+        status: llbotDone
           ? 'ok'
-          : ncMuse || ncGemini || dockerStatus.state === 'starting' || dockerStatus.state === 'running'
+          : qqMuse || qqGemini || dockerStatus.state === 'starting' || dockerStatus.state === 'running'
             ? 'warn'
             : 'pending',
-        done: napcatDone,
-        museConnected: ncMuse,
-        geminiConnected: ncGemini,
+        done: llbotDone,
+        museConnected: qqMuse,
+        geminiConnected: qqGemini,
         docker: dockerStatus,
-        summary: napcatDone
+        summary: llbotDone
           ? `${this.config.agents?.muse?.display_name || '八千代'}与 ${this.config.agents?.gemini?.display_name || 'Gemini'} 两个 QQ 小号均已连通`
-          : ncMuse || ncGemini
-            ? `已连入 ${(ncMuse ? 1 : 0) + (ncGemini ? 1 : 0)}/2 个小号`
+          : qqMuse || qqGemini
+            ? `已连入 ${(qqMuse ? 1 : 0) + (qqGemini ? 1 : 0)}/2 个小号`
             : dockerStatus.state === 'starting'
               ? dockerStatus.detail
               : dockerStatus.state === 'running'
-                ? 'Docker 双小号已启动，分别点击下方扫码登录即可自动连通'
-                : '未接 QQ 小号（支持 Windows 桌面版手动连，或 Docker 一键拉起免配置扫码）',
+                ? 'Docker 双小号已启动，复制 WebUI 密码后点下方扫码登录即可自动连通'
+                : '未接 QQ 小号（支持 LuckyLilliaBot 桌面版或 Docker 一键拉起双小号）',
       },
     ];
 
@@ -318,11 +318,11 @@ export class SetupService {
       return { ok: true, channel };
     }
 
-    if (action === 'napcat_docker_up') {
-      if (this.napcatDocker.state === 'starting') {
-        return { ok: true, status: this.napcatDocker.getStatus() };
+    if (action === 'llbot_docker_up') {
+      if (this.llbotDocker.state === 'starting') {
+        return { ok: true, status: this.llbotDocker.getStatus(this.config) };
       }
-      const upPromise = this.napcatDocker.start(this.config, this.onStateChange);
+      const upPromise = this.llbotDocker.start(this.config, this.onStateChange);
       const race = await Promise.race([
         upPromise
           .then(() => ({ settled: true, ok: true }))
@@ -332,13 +332,13 @@ export class SetupService {
       if (race.settled && !race.ok) {
         throw new Error(race.error);
       }
-      upPromise.catch((err) => this.onNotice(`NapCat Docker 启动失败: ${err.message}`, 'error'));
+      upPromise.catch((err) => this.onNotice(`LuckyLilliaBot Docker 启动失败: ${err.message}`, 'error'));
       this.onEnableDockerBind?.();
-      return { ok: true, status: this.napcatDocker.getStatus() };
+      return { ok: true, status: this.llbotDocker.getStatus(this.config) };
     }
 
-    if (action === 'napcat_docker_down') {
-      await this.napcatDocker.stop(this.onStateChange);
+    if (action === 'llbot_docker_down') {
+      await this.llbotDocker.stop(this.onStateChange);
       return { ok: true };
     }
 

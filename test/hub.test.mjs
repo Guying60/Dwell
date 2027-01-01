@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { BridgeManager } from '../src/bridge-manager.mjs';
 import { ConfigStore } from '../src/config-store.mjs';
+import { ensureLlbotDataFiles, extractDockerError } from '../src/llbot-docker.mjs';
 import { MediaStore } from '../src/media-store.mjs';
 import { OneBotManager, parseOneBotMessage } from '../src/onebot.mjs';
 import { OpenAIBridgeClient } from '../src/openai-bridge.mjs';
@@ -310,7 +311,7 @@ test('end-to-end: dual NapCat dedup, 3-way banter, anti-loop circuit breaker, [P
   assert.equal(setupRes.total, 5);
   assert.equal(setupRes.steps.find((s) => s.id === 'config').done, true);
   assert.equal(setupRes.steps.find((s) => s.id === 'bridges').done, true);
-  assert.equal(setupRes.steps.find((s) => s.id === 'napcat').done, true);
+  assert.equal(setupRes.steps.find((s) => s.id === 'llbot').done, true);
 
   // 4. Both NapCats push the SAME owner message (message_id: 5001) -> must deduplicate!
   const ownerEvent = {
@@ -974,4 +975,31 @@ test('regressions: ConfigStore validates atomically & BridgeManager stops manage
   assert.equal(mgr.getStatus().gemini.managed, false);
   assert.equal(mgr.getStatus().gemini.state, 'external');
   assert.equal(mgr.getStatus().gemini.pid, null);
+});
+
+test('LuckyLilliaBot Docker helper: writes webui/auth tokens and surfaces real pull error', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-llbot-test-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const first = ensureLlbotDataFiles(tmpDir, { qq: { llbot_auth_token: 'tok-abc-123' } });
+  assert.equal(first.webUrls.muse, 'http://127.0.0.1:3081');
+  assert.equal(first.webUrls.gemini, 'http://127.0.0.1:3082');
+  assert.match(first.webuiPassword, /^[0-9a-f]{12}$/);
+  assert.equal(first.hasAuthToken, true);
+  assert.equal(fs.readFileSync(path.join(tmpDir, 'data', 'muse', 'webui_token.txt'), 'utf8').trim(), first.webuiPassword);
+  assert.equal(fs.readFileSync(path.join(tmpDir, 'data', 'gemini', 'auth_token.txt'), 'utf8').trim(), 'tok-abc-123');
+
+  // Re-running without llbot_auth_token preserves existing password and stored auth_token.txt
+  const second = ensureLlbotDataFiles(tmpDir, { qq: { llbot_auth_token: '' } });
+  assert.equal(second.webuiPassword, first.webuiPassword);
+  assert.equal(second.hasAuthToken, true);
+  assert.equal(fs.readFileSync(path.join(tmpDir, 'data', 'muse', 'auth_token.txt'), 'utf8').trim(), 'tok-abc-123');
+
+  // Docker error extraction prioritizes specific root cause over trailing generic "No such image"
+  const stderr = [
+    'Image foo:latest Pulling',
+    'Error response from daemon: pull access denied for foo, repository does not exist',
+    'Error response from daemon: No such image: foo:latest',
+  ].join('\n');
+  assert.match(extractDockerError(stderr, 1), /pull access denied/);
 });

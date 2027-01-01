@@ -8,6 +8,7 @@
     "owner_qq": 100000001,
     "owner_name": "玛",
     "onebot_access_token": "",
+    "llbot_auth_token": "",
     "napcat_mode": "reverse_ws",
     "forward_ws_urls": {
       "muse": "ws://127.0.0.1:3001",

@@ -61,6 +61,7 @@ export function normalizeConfig(raw) {
   cfg.qq.owner_qq = toNonNegInt(cfg.qq.owner_qq, 0);
   cfg.qq.owner_name = String(cfg.qq.owner_name || '主人').trim() || '主人';
   cfg.qq.onebot_access_token = String(cfg.qq.onebot_access_token || '').trim();
+  cfg.qq.llbot_auth_token = String(cfg.qq.llbot_auth_token || '').trim();
   cfg.qq.napcat_mode = cfg.qq.napcat_mode === 'forward_ws' ? 'forward_ws' : 'reverse_ws';
   if (!cfg.qq.forward_ws_urls || typeof cfg.qq.forward_ws_urls !== 'object') {
     cfg.qq.forward_ws_urls = {};
@@ -162,6 +163,7 @@ export class ConfigStore {
       if (patch.qq.owner_qq !== undefined) q.owner_qq = toNonNegInt(patch.qq.owner_qq, q.owner_qq);
       if (patch.qq.owner_name !== undefined) q.owner_name = String(patch.qq.owner_name).trim() || q.owner_name;
       if (patch.qq.onebot_access_token !== undefined) q.onebot_access_token = String(patch.qq.onebot_access_token).trim();
+      if (patch.qq.llbot_auth_token !== undefined) q.llbot_auth_token = String(patch.qq.llbot_auth_token).trim();
     }
 
     if (patch.agents && typeof patch.agents === 'object') {
@@ -221,6 +223,7 @@ export class ConfigStore {
         owner_qq: this.config.qq.owner_qq,
         owner_name: this.config.qq.owner_name,
         onebot_access_token: this.config.qq.onebot_access_token,
+        llbot_auth_token: this.config.qq.llbot_auth_token,
       },
       agents: Object.fromEntries(
         Object.entries(this.config.agents).map(([key, a]) => [

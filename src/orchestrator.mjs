@@ -651,7 +651,7 @@ export class GroupOrchestrator extends EventEmitter {
           deliveredToQq = true;
           if (i < sendList.length - 1) await sleep(1200);
         } catch (err) {
-          this.recordSystemNotice(`通过 NapCat(${agentKey}) 发送失败: ${err.message}`, 'error');
+          this.recordSystemNotice(`通过 OneBot(${agentKey}) 发送失败: ${err.message}`, 'error');
         }
       }
     }
@@ -737,7 +737,7 @@ export class GroupOrchestrator extends EventEmitter {
       reply = [
         '[中枢状态]',
         `运行状态：${s.routing.paused ? '已暂停' : '运行中'}`,
-        `NapCat：${connSummary}`,
+        `OneBot：${connSummary}`,
         `互聊熔断：${s.runtime.bot_hops} / ${s.routing.max_bot_hops} 轮`,
         `主动互聊：${s.routing.proactive_bot_to_bot ? '开启' : '关闭'}`,
       ].join('\n');

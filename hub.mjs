@@ -67,7 +67,7 @@ function rebindAllInterfaces() {
   if (config.server.host === '0.0.0.0' || rebinding) return;
   rebinding = true;
   configStore.setServerHost('0.0.0.0');
-  logger.info('hub', `为接入 Docker NapCat，切换监听地址到 0.0.0.0:${port}`);
+  logger.info('hub', `为接入 Docker LuckyLilliaBot，切换监听地址到 0.0.0.0:${port}`);
   setTimeout(() => {
     server.closeAllConnections();
     server.close(() => {
@@ -122,7 +122,7 @@ server.listen(port, host, () => {
   console.log(`  本地控制台:     ${uiUrl}`);
   console.log(`  日志文件:       ${logger.getCurrentLogFile()}`);
   for (const [key, agentCfg] of Object.entries(config.agents)) {
-    console.log(`  NapCat ${agentCfg.display_name} WS: ws://${host}:${port}/onebot/${key}`);
+    console.log(`  OneBot ${agentCfg.display_name} WS: ws://${host}:${port}/onebot/${key}`);
   }
   console.log('======================================================');
 

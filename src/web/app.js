@@ -562,7 +562,7 @@ function setupOption({ glyph, title, badge, description, actions, preferred = fa
 const EXAMPLE_QQ = { group_id: 123456789, owner_qq: 100000001, muse: 200000001, gemini: 200000002 };
 const hasNumber = (key, value) => Number(value) > 0 && Number(value) !== EXAMPLE_QQ[key];
 
-function napcatAccounts(step) {
+function llbotAccounts(step) {
   const docker = step.docker || {};
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const rows = ['muse', 'gemini'].map(key => {
@@ -572,7 +572,7 @@ function napcatAccounts(step) {
     const connected = step[key + 'Connected'];
     const id = hasNumber(key, qq) ? `QQ ${esc(qq)}` : '未填写 QQ 号';
     const wsUrl = `${wsProto}//${location.host}/onebot/${key}`;
-    const webUrl = docker.webUrls?.[key] || `http://127.0.0.1:${key === 'muse' ? 6099 : 6100}/webui`;
+    const webUrl = docker.webUrls?.[key] || `http://127.0.0.1:${key === 'muse' ? 3081 : 3082}`;
     const label = connected ? '打开后台' : '扫码登录';
     const webLink = docker.state === 'running'
       ? `<a class="btn sm${connected ? '' : ' primary'}" href="${esc(webUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${name} ${label}">${icon(connected ? 'ext' : 'scan')}${label}</a>`
@@ -591,33 +591,41 @@ function napcatAccounts(step) {
   return `<div class="setup-accounts">${rows.join('')}</div>`;
 }
 
-function napcatOptions(step) {
+function llbotOptions(step) {
   const docker = step.docker || {};
   const running = docker.state === 'running';
   const starting = docker.state === 'starting';
   const failed = docker.state === 'error';
-  const stop = `<button class="btn sm" data-setup-action="napcat_docker_down">${icon('power')}停止容器</button>`;
-  if (step.done) return { actions: running ? stop : '', details: napcatAccounts(step) };
+  const stop = `<button class="btn sm" data-setup-action="llbot_docker_down">${icon('power')}停止容器</button>`;
+  const copyPw = docker.webuiPassword
+    ? `<button class="btn sm" data-copy-text="${esc(docker.webuiPassword)}" data-copy-label="已复制 WebUI 密码（两个小号通用）">${icon('copy')}复制 WebUI 密码</button>`
+    : '';
+  if (step.done) return { actions: running ? copyPw + stop : '', details: llbotAccounts(step) };
 
   const windows = setupOption({
     glyph: 'windows',
     title: 'Windows 桌面版',
     badge: !docker.hasDocker ? '推荐' : '',
     preferred: !docker.hasDocker,
-    description: '在「网络配置」新建 WebSocket 客户端。<br>粘贴小号对应的 WS 地址，保存并启用。',
-    actions: `<a class="btn sm${docker.hasDocker ? '' : ' primary'}" href="https://github.com/NapNeko/NapCatQQ-Desktop/releases" target="_blank" rel="noopener noreferrer">${icon('download')}下载 NapCat 桌面版</a>`,
+    description: '在 LuckyLilliaBot 启用 OneBot 11 插件并新建反向 WS。<br>粘贴下方小号对应的 WS 地址，保存并启用。',
+    actions: `<a class="btn sm${docker.hasDocker ? '' : ' primary'}" href="https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases" target="_blank" rel="noopener noreferrer">${icon('download')}下载 LLBot 桌面版</a>`,
   });
 
-  let description = '自动为两个小号创建容器并配置反向 WS。<br>启动后，分别点击下方的「扫码登录」。';
-  let actions = `<button class="btn sm primary" data-setup-action="napcat_docker_up">${icon('play')}${failed ? '重试启动' : '一键启动双容器'}</button>`;
+  const authBtn = !docker.hasAuthToken
+    ? `<a class="btn sm" href="https://auth.luckylillia.com" target="_blank" rel="noopener noreferrer">${icon('ext')}领取 Auth Token</a>`
+    : '';
+  let description = docker.hasAuthToken
+    ? '自动拉起双 LuckyLilliaBot 容器并预配反向 WS。<br>启动后复制 WebUI 密码，点下方「扫码登录」。'
+    : '自动拉起双容器并预配反向 WS（支持先在设置填入 Auth Token，也可在 WebUI 内填写）。';
+  let actions = `<button class="btn sm primary" data-setup-action="llbot_docker_up">${icon('play')}${failed ? '重试启动' : '一键启动双容器'}</button>${authBtn}`;
   let badge = '已检测到';
   if (running) {
     badge = '运行中';
-    description = '两个容器已启动，反向 WS 已配置。<br>点击「扫码登录」，用手机 QQ 扫码。';
-    actions = `<button class="btn sm" data-setup-action="napcat_docker_up">${icon('refresh')}重新启动</button>${stop}`;
+    description = '两个容器已启动，反向 WS 已配置。<br>先复制 WebUI 密码，再点下方「扫码登录」。';
+    actions = `${copyPw}<button class="btn sm" data-setup-action="llbot_docker_up">${icon('refresh')}重新启动</button>${stop}`;
   } else if (starting) {
     badge = '启动中';
-    description = '首次启动需要下载镜像，请稍候。<br>两个容器就绪后，下方会显示扫码入口。';
+    description = '首次启动需要下载镜像并安装插件，请稍候。<br>就绪后下方会显示扫码入口与 WebUI 密码。';
     actions = `<button class="btn sm spin" disabled>${icon('refresh')}正在启动…</button>`;
   } else if (!docker.hasDocker) {
     badge = '未检测到';
@@ -627,12 +635,12 @@ function napcatOptions(step) {
     badge = '启动失败';
   }
   const containers = setupOption({
-    glyph: 'containers', title: 'Docker 容器', badge, description, actions, preferred: docker.hasDocker && !failed,
+    glyph: 'containers', title: 'Docker 容器 (LLBot)', badge, description, actions, preferred: docker.hasDocker && !failed,
   });
   const error = failed && docker.detail
     ? `<div class="setup-error" role="alert">${icon('alert')}<span>${esc(docker.detail)}</span></div>` : '';
   return {
-    details: `<div class="setup-options">${windows}${containers}</div>${error}${napcatAccounts(step)}`,
+    details: `<div class="setup-options">${windows}${containers}</div>${error}${llbotAccounts(step)}`,
   };
 }
 
@@ -703,15 +711,15 @@ function setupStep(step) {
         ...(!waiting && geminiOptions(step)),
       };
     }
-    case 'napcat': {
+    case 'llbot': {
       const running = step.docker?.state === 'running';
       const partial = !done && (step.museConnected || step.geminiConnected);
       return {
-        title: 'NapCatQQ 接入', glyph: 'radio',
+        title: 'QQ 协议端接入 (LLBot)', glyph: 'radio',
         status: !done && step.docker?.state === 'error' ? 'error' : step.status,
         summary: done ? '两个 QQ 小号均已连接。' : partial ? '已连接 1 个小号，请登录另一个小号。'
-          : running ? '容器已启动，请在下方分别扫码登录。' : '任选一种方式，分别登录两个 QQ 小号。',
-        ...napcatOptions(step),
+          : running ? '容器已启动，复制 WebUI 密码后在下方分别扫码登录。' : '通过 LuckyLilliaBot（OneBot 11）分别登录两个 QQ 小号。',
+        ...llbotOptions(step),
       };
     }
     default:
@@ -837,11 +845,11 @@ function renderLinks() {
     const wsUrl = `${wsProto}//${location.host}/onebot/${k}`;
     items.push({
       ic: 'message',
-      label: `NapCat · ${a.display_name}`,
+      label: `OneBot · ${a.display_name}`,
       det: qqOk ? '已连接' : '未接入',
       title: qqOk ? `QQ ${nc.selfId ?? ''} (${nc.mode}) · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
       copy: wsUrl,
-      copyLabel: `已复制 NapCat 反向 WS 地址`,
+      copyLabel: `已复制 OneBot 反向 WS 地址`,
       st: qqOk ? 'ok' : 'idle',
     });
   }
@@ -1285,7 +1293,8 @@ async function openSettings({ expandAdvanced = false } = {}) {
           ${qqField('group_id', cfg.qq.group_id, 'QQ 群号', '填写群号')}
           ${qqField('owner_qq', cfg.qq.owner_qq, '你的 QQ 号', '填写主账号 QQ 号')}
           <label class="cfg-field"><span>群内称呼</span><input class="field" name="owner_name" value="${esc(cfg.qq.owner_name)}" required /></label>
-          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 NapCat 保持一致" /></label>
+          <label class="cfg-field"><span>OneBot Token（选填）</span><input class="field" name="token" type="password" autocomplete="off" value="${esc(cfg.qq.onebot_access_token)}" placeholder="与 LLBot / OneBot 保持一致" /></label>
+          <label class="cfg-field full"><span>LuckyLillia Auth Token（Docker / 协议端免费领取）</span><input class="field" name="llbot_auth_token" type="password" autocomplete="off" value="${esc(cfg.qq.llbot_auth_token || '')}" placeholder="从 auth.luckylillia.com 获取，可留空稍后在 WebUI 填写" /></label>
         </div>
       </section>
       <div class="cfg-accounts">
@@ -1430,6 +1439,7 @@ async function submitSettings(e) {
       owner_qq: number('owner_qq'),
       owner_name: String(fd.get('owner_name') || '').trim(),
       onebot_access_token: String(fd.get('token') || '').trim(),
+      llbot_auth_token: String(fd.get('llbot_auth_token') || '').trim(),
     },
     agents: {},
   };
@@ -1695,10 +1705,10 @@ function bind() {
               ? '已弹出独立登录窗口，完成 Meta 登录后会自动验证并关闭'
               : action === 'gemini_launch'
                 ? '已启动预装扩展的 Gemini 浏览器，几秒后自动变绿（首次请登录 Google）'
-                : action === 'napcat_docker_up'
-                  ? '正在用 Docker 拉起双 NapCat 容器（首次需拉取镜像），就绪后直接点扫码登录即可'
-                  : action === 'napcat_docker_down'
-                    ? '已停止 Docker 双 NapCat 容器'
+                : action === 'llbot_docker_up'
+                  ? '正在用 Docker 拉起双 LuckyLilliaBot 容器（首次需拉取镜像），就绪后复制密码并扫码登录即可'
+                  : action === 'llbot_docker_down'
+                    ? '已停止 Docker 双 LuckyLilliaBot 容器'
                     : '操作已触发',
             'ok',
             4200,

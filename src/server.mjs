@@ -479,7 +479,7 @@ export function createHubServer({
     }
 
     if (!verifyOneBotToken(req, cfg.qq.onebot_access_token)) {
-      logger.warn('http', `拒绝未授权的 NapCat WS 连接 (${botKey})`);
+      logger.warn('http', `拒绝未授权的 OneBot WS 连接 (${botKey})`);
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -489,7 +489,7 @@ export function createHubServer({
     if (!conn) return;
 
     onebot.attachReverseSocket(botKey, conn, req.headers['x-self-id']);
-    orchestrator.recordSystemNotice(`NapCat (${cfg.agents[botKey].display_name}) 反向 WS 已接入`, 'info');
+    orchestrator.recordSystemNotice(`OneBot (${cfg.agents[botKey].display_name}) 反向 WS 已接入`, 'info');
   });
 
   // Re-attach on listen so host rebind (close -> listen) never leaves SSE deaf

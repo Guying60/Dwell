@@ -125,7 +125,7 @@ export class OneBotManager extends EventEmitter {
     try {
       ws = new WebSocket(url);
     } catch (err) {
-      logger.error('onebot', `NapCat (${botKey}) 正向 WS 地址无效`, err.message);
+      logger.error('onebot', `OneBot (${botKey}) 正向 WS 地址无效`, err.message);
       return;
     }
 
@@ -183,7 +183,7 @@ export class OneBotManager extends EventEmitter {
       this.heartbeatIntervalMs > 0
         ? setInterval(() => {
             if (!alive) {
-              logger.warn('onebot', `NapCat (${botKey}) 心跳超时，主动断开僵死连接`);
+              logger.warn('onebot', `OneBot (${botKey}) 心跳超时，主动断开僵死连接`);
               conn.close(1001, 'Heartbeat timeout');
               return;
             }
@@ -210,7 +210,7 @@ export class OneBotManager extends EventEmitter {
       if (typeof raw === 'string') this._handleRawMessage(botKey, raw);
     });
     conn.on('error', (err) => {
-      logger.warn('onebot', `NapCat (${botKey}) 连接异常`, err.message);
+      logger.warn('onebot', `OneBot (${botKey}) 连接异常`, err.message);
     });
     conn.on('close', () => {
       clearInterval(heartbeat);
@@ -222,7 +222,7 @@ export class OneBotManager extends EventEmitter {
 
   _registerSocket(botKey, entry) {
     this.sockets.set(botKey, entry);
-    logger.info('onebot', `NapCat (${botKey}) 已连接`, `${entry.mode} selfId=${entry.selfId ?? '-'}`);
+    logger.info('onebot', `OneBot (${botKey}) 已连接`, `${entry.mode} selfId=${entry.selfId ?? '-'}`);
     this.emit('status_change', this.getStatus());
   }
 
@@ -235,9 +235,9 @@ export class OneBotManager extends EventEmitter {
       if (pending.botKey !== botKey) continue;
       clearTimeout(pending.timer);
       this.pendingCalls.delete(echo);
-      pending.reject(new Error(`NapCat (${botKey}) 连接已断开`));
+      pending.reject(new Error(`OneBot (${botKey}) 连接已断开`));
     }
-    logger.warn('onebot', `NapCat (${botKey}) 连接已断开`);
+    logger.warn('onebot', `OneBot (${botKey}) 连接已断开`);
     this.emit('status_change', this.getStatus());
   }
 
@@ -306,7 +306,7 @@ export class OneBotManager extends EventEmitter {
   callApi(botKey, action, params = {}, timeoutMs = 15000) {
     const entry = this.sockets.get(botKey);
     if (!entry) {
-      return Promise.reject(new Error(`NapCat (${botKey}) 未连接`));
+      return Promise.reject(new Error(`OneBot (${botKey}) 未连接`));
     }
     const echo = `${botKey}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     return new Promise((resolve, reject) => {
@@ -320,7 +320,7 @@ export class OneBotManager extends EventEmitter {
         if (sent === false) {
           clearTimeout(timer);
           this.pendingCalls.delete(echo);
-          reject(new Error(`NapCat (${botKey}) 发送失败：连接未就绪`));
+          reject(new Error(`OneBot (${botKey}) 发送失败：连接未就绪`));
         }
       } catch (err) {
         clearTimeout(timer);

@@ -1,0 +1,54 @@
+services:
+  llbot-muse:
+    image: ${LLBOT_IMAGE:-linyuchen/llbot:latest}
+    container_name: llbot-muse
+    restart: unless-stopped
+    command: ["--plugin", "@luckylillia-dev/plugin-nt-protocol", "--plugin", "@luckylillia-dev/plugin-onebot11"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:3081:3080"
+    environment:
+      - TZ=Asia/Shanghai
+      - WEBUI_PORT=3080
+      - NTQQ_MODE=direct
+      - NTQQ_ACCOUNT=${MUSE_QQ:-}
+      - ONEBOT_WS_REVERSE_URL=ws://host.docker.internal:${HUB_PORT:-18765}/onebot/muse
+      - ONEBOT_WS_REVERSE_TOKEN=${ONEBOT_ACCESS_TOKEN:-}
+    volumes:
+      - ./data/muse:/app/llbot/data:rw
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - node -e "fetch('http://127.0.0.1:3080').then(()=>process.exit(0),()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  llbot-gemini:
+    image: ${LLBOT_IMAGE:-linyuchen/llbot:latest}
+    container_name: llbot-gemini
+    restart: unless-stopped
+    command: ["--plugin", "@luckylillia-dev/plugin-nt-protocol", "--plugin", "@luckylillia-dev/plugin-onebot11"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:3082:3080"
+    environment:
+      - TZ=Asia/Shanghai
+      - WEBUI_PORT=3080
+      - NTQQ_MODE=direct
+      - NTQQ_ACCOUNT=${GEMINI_QQ:-}
+      - ONEBOT_WS_REVERSE_URL=ws://host.docker.internal:${HUB_PORT:-18765}/onebot/gemini
+      - ONEBOT_WS_REVERSE_TOKEN=${ONEBOT_ACCESS_TOKEN:-}
+    volumes:
+      - ./data/gemini:/app/llbot/data:rw
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - node -e "fetch('http://127.0.0.1:3080').then(()=>process.exit(0),()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s

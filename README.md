@@ -15,10 +15,10 @@
 
 | 层级 | 直接复用的开源项目 | 作用 |
 | :--- | :--- | :--- |
-| **QQ 协议层** | [NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ)（双开 2 个小号） | 负责 QQ 登录与群消息收发（OneBot v11 反向 WS） |
+| **QQ 协议层** | [LuckyLilliaDev/LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)（双开 2 个小号） | 负责 QQ 登录与群消息收发（OneBot v11 反向 WS） |
 | **Meta Muse 桥接** | [duclm1x1/Muse-Chat-MCP](https://github.com/duclm1x1/Muse-Chat-MCP)（MIT） | 驱动本机 Chrome 连入你的原生 Muse，暴露 `http://127.0.0.1:8787/v1` |
 | **Gemini 网页桥接** | [JefferyWanJian/gemini-web-bridge](https://github.com/JefferyWanJian/gemini-web-bridge) | Chrome MV3 扩展直连已登录 Gemini 网页，支持固定对话、双向图片与附件回传（暴露 `http://127.0.0.1:8765/v1`） |
-| **三人群聊胶水（本仓库）** | `qq-agent-hub`（Node 22 **零第三方依赖**） | 双 NapCat 同群去重 + 未读消息补发 + 发言人标签 + `[PASS]` 静默过滤 + 互聊轮数熔断 + 本地控制台 |
+| **三人群聊胶水（本仓库）** | `qq-agent-hub`（Node 22 **零第三方依赖**） | 双 OneBot 同群去重 + 未读消息补发 + 发言人标签 + `[PASS]` 静默过滤 + 互聊轮数熔断 + 本地控制台 |
 
 > 💡 因为本中枢只通过标准 OpenAI `/v1/chat/completions` 接口调用桥接，未来你可以随时无缝替换底层任意一端（例如把 Muse 换成 [www222fff/muse2api](https://github.com/www222fff/muse2api)，或把 Gemini 换成 [JefferyWanJian/gemini-web-bridge](https://github.com/JefferyWanJian/gemini-web-bridge) / [FarisHijazi/gemini-web-api](https://github.com/FarisHijazi/gemini-web-api) / [ntthanh2603/gemini-web-to-api](https://github.com/ntthanh2603/gemini-web-to-api)），只需改 `config.json` 里的 `openai_base_url` 即可！
 
@@ -44,30 +44,30 @@
 ### 第 3 步：在网页前端填写 QQ 号（无需手动改 JSON）
 在打开的控制台左下角点击 **齿轮图标**（或「配置 QQ 群」），直接填入 4 个 QQ 号码与称呼点「保存并生效」即可自动写入 `config.json` 并立即生效（高级设置里也可直接改桥接地址、触发别名与 Muse Side Chat 标题）。
 
-### 第 4 步：直接在浏览器控制台试跑（可先不装 NapCat！）
+### 第 4 步：直接在浏览器控制台试跑（可先不装协议端！）
 1. 双击 **`start.vbs`**，默认浏览器会自动打开 `http://127.0.0.1:18765`，两个桥接会随中枢一起在后台静默拉起。
-2. 左侧「链路状态」等 Muse 桥和 Gemini 桥自动亮绿灯（离线时也可以直接点旁边的「拉起」或「检测」，点 NapCat 行或桥接行可复制对应的反向 WS 或桥接地址）。
+2. 左侧「链路状态」等 Muse 桥和 Gemini 桥自动亮绿灯（离线时也可以直接点旁边的「拉起」或「检测」，点 OneBot 行或桥接行可复制对应的反向 WS 或桥接地址）。
 3. 直接在中间底部输入框发一句测试消息（例如点击推荐语 `你们俩互相打个招呼吧`，支持 `/` 指令面板与 `@` 点名），就能先亲眼验证两位 AI 互相接茬、思考态动画与右侧的互聊轮数！
 
-### 第 5 步：接入 2 个 NapCatQQ 小号
-按 [`napcat-configs/README-NAPCAT.md`](./napcat-configs/README-NAPCAT.md) 配置两个小号的反向 WebSocket：
+### 第 5 步：接入 2 个 QQ 小号（LuckyLilliaBot / OneBot v11）
+按 [`llbot-configs/README-LLBOT.md`](./llbot-configs/README-LLBOT.md) 配置两个小号的反向 WebSocket（或在控制台向导里一键拉起 Docker 双容器）：
 - 八千代小号连：`ws://127.0.0.1:18765/onebot/muse`
 - Gemini 小号连：`ws://127.0.0.1:18765/onebot/gemini`
 
-控制台左侧两个 NapCat 状态灯变绿后，直接打开手机 QQ 在三人小群里开聊即可！
+控制台左侧两个 OneBot 状态灯变绿后，直接打开手机 QQ 在三人小群里开聊即可！
 
 ---
 
 ## 网页控制台
 
-- **发言范围**　输入框下方会显示 QQ 连接情况。网页模拟发言只在本地提交，但已连接 NapCat 的 AI 回复会发到 QQ 群。试聊前请留意提示。
+- **发言范围**　输入框下方会显示 QQ 连接情况。网页模拟发言只在本地提交，但已连接 OneBot 的 AI 回复会发到 QQ 群。试聊前请留意提示。
 - **快速操作**　输入 `@` 点名，输入 `/` 选指令，用方向键选择、回车确认。消息用 `Enter` 发送、`Shift + Enter` 换行。可粘贴或拖入图片，单条最多 4 张。
 - **搜索消息**　点放大镜或按 `Ctrl + K`（macOS 用 `⌘ + K`），按消息内容或成员名查找。`Enter` 和 `Shift + Enter` 切换匹配项，`Esc` 关闭。搜索仅覆盖当前加载的记录，初次连接或重连载入最近 80 条事件，页面最多保留 200 条，包含系统提示。
 - **窄屏操作**　左上角菜单打开群成员、环境配置和主题切换，右上角侧栏按钮打开控制中心。首次打开跟随系统配色，手动切换后浏览器会记住选择。
 - **实时通道**　控制台使用 `/api/events?compact=1`。每次连接先下发完整状态，后续新增记录由 `message` 事件单独传输。状态中省略 `transcript` 表示保留当前记录，空数组表示清空。原有 `/api/events` 和 `/api/state` 继续返回完整状态。
 
 ## QQ 群内快捷指令（仅主人 QQ 生效）
-- `/status`：查看两个 NapCat、互聊轮数与开关状态
+- `/status`：查看两个 OneBot 小号、互聊轮数与开关状态
 - `/pause`：紧急暂停所有自动回复与互聊
 - `/resume`：恢复运行
 - `/hops 3`：动态调整最大连续互聊轮数（`/hops 0` 可临时关闭 AI 互聊）
