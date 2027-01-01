@@ -26,8 +26,8 @@ test('actual opaque source redirect and exact observer event produce one anonymo
     calls.push([url,opts.credentials,opts.redirect,opts.referrerPolicy]);
     if(url===source){f.emit();return opaque();}return raster();
   },{chromeApi:f.api});
-  assert.deepEqual(diagnostic,{code:'FETCH_REDIRECT_OK',stage:'fetch',anonymousStatus:0,bytes:fixture.length,redirectStatus:302,targetStatus:200,redirected:true});
-  assert.deepEqual(calls,[[source,'omit','manual','no-referrer'],[target,'omit','manual','no-referrer']]);
+  assert.deepEqual(diagnostic,{code:'FETCH_REDIRECT_OK',stage:'fetch',credentialedStatus:0,targetAnonymousStatus:200,bytes:fixture.length,mimeType:'image/png',redirectStatus:302,targetStatus:200,redirected:true});
+  assert.deepEqual(calls,[[source,'include','manual','no-referrer'],[target,'omit','manual','no-referrer']]);
   assert.equal(f.handlers.size,0);
   assert.ok(!JSON.stringify(diagnostic).includes(source));assert.ok(!JSON.stringify(diagnostic).includes(target));
 });
@@ -65,4 +65,32 @@ test('concurrent same source request is refused and observer always removed afte
   const duplicate=await downloadGeneratedImage(req,async()=>assert.fail('duplicate fetch'),{chromeApi:f.api});
   assert.equal(duplicate.reason,'FETCH_REDIRECT_AMBIGUOUS');complete();assert.equal((await first).ok,true);assert.equal(f.handlers.size,0);
   await assert.rejects(observeGeneratedSource(f.api,source,async()=>{throw new Error('fixture abort')}),/fixture abort/);assert.equal(f.handlers.size,0);
+});
+
+
+test('session diagnosis uses original include, anonymous target, then one credentialed target only for 403',async()=>{
+  const f=chromeFixture(),calls=[];
+  const d=await diagnoseGeneratedImage(req,async(url,opts)=>{
+    calls.push([url,opts.credentials,opts.redirect,opts.referrerPolicy]);
+    if(url===source){f.emit();return opaque();}
+    if(opts.credentials==='omit')return new Response(null,{status:403});
+    return raster();
+  },{chromeApi:f.api});
+  assert.deepEqual(calls,[[source,'include','manual','no-referrer'],[target,'omit','manual','no-referrer'],[target,'include','manual','no-referrer']]);
+  assert.deepEqual(d,{code:'FETCH_REDIRECT_OK',stage:'fetch',credentialedStatus:0,targetAnonymousStatus:403,targetCredentialedStatus:200,bytes:fixture.length,mimeType:'image/png',redirectStatus:302,targetStatus:200,redirected:true});
+  assert.equal(f.handlers.size,0);
+});
+
+test('diagnostic target retry excludes anything other than 403 and rejects stale scope or permission before retry; production target remains anonymous',async()=>{
+  for(const mode of ['401','429','503','stale','revoked','normal']){
+    const f=chromeFixture();let calls=[],valid=true,permitted=true;
+    f.api.permissions.contains=async()=>permitted;
+    const read=async(url,opts)=>{calls.push([url,opts.credentials]);if(url===source){f.emit();return opaque();}
+      if(mode==='stale')valid=false;if(mode==='revoked')permitted=false;
+      return new Response(null,{status:['401','429','503'].includes(mode)?Number(mode):403});};
+    const result=await (mode==='normal'?downloadGeneratedImage:diagnoseGeneratedImage)(req,read,{chromeApi:f.api,valid:async()=>valid});
+    assert.deepEqual(calls,[[source,mode==='normal'?'omit':'include'],[target,'omit']]);
+    assert.equal(result.reason||result.code,mode==='stale'?'FETCH_REDIRECT_STALE':mode==='revoked'?'FETCH_REDIRECT_PERMISSION':mode==='normal'?'FETCH_HTTP_403':mode==='503'?'FETCH_HTTP_5XX':'FETCH_HTTP_'+mode);
+    assert.equal(f.handlers.size,0);
+  }
 });

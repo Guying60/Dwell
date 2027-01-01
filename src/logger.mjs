@@ -8,7 +8,7 @@ const KEEP_DAYS = 7;
 // Diagnostics are metadata only. Keep an explicit schema rather than serializing
 // arbitrary request, error, DOM, config or message objects into the log.
 const diagnosticIds = new Set(['messageId','turnId','requestId','taskId','attemptId','clientMessageId','connectionId','httpRequestId']);
-const diagnosticNumbers = new Set(['attempt','count','elapsedMs','statusCode','anonymousStatus','credentialedStatus','redirectStatus','targetStatus','rows','bytes','pageSize','imageCount','textLength','queueDepth','historySeq','chunkIndex','chunkCount','pendingCount','replying','targetCount','timeoutMs','port','shortId','optionIndex','retryCount','clientCount',
+const diagnosticNumbers = new Set(['attempt','count','elapsedMs','statusCode','anonymousStatus','credentialedStatus','redirectStatus','targetStatus','targetAnonymousStatus','targetCredentialedStatus','rows','bytes','pageSize','imageCount','textLength','queueDepth','historySeq','chunkIndex','chunkCount','pendingCount','replying','targetCount','timeoutMs','port','shortId','optionIndex','retryCount','clientCount',
   'at','workerStartedAt','tabId','stableMs','pendingImages','candidates','captured','unready','fetch','limit','unanchored','observedImages','observedPlaceholders','lazyFetched','imageExpected','lateMediaWait','stored','sourceFailures','queueWaitMs','queuedTurns','inputChars','replyChars','attachmentCount','approvalCount','pendingApprovals','pendingRpc']);
 const diagnosticCodes = new Set(['stage','reasonCode','mode','status','result','source','operation','kind','action','method','route','decision','errorCode','authState','reason']);
 const diagnosticFlags = new Set(['hasMore','compact','connected','online','busy','reloading','available','accepted','success','delivered','hasImage','scopeChanged','retryable','enabled',
@@ -22,6 +22,7 @@ export function diagnostic(code, fields = {}) {
     else if (diagnosticNumbers.has(key) && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
     else if (diagnosticFlags.has(key) && typeof value === 'boolean') safe[key] = value;
     else if (key === 'agent' && ['muse','gemini'].includes(value)) safe[key] = value;
+    else if (key === 'mimeType' && ['image/png','image/jpeg','image/webp','image/gif'].includes(value)) safe[key] = value;
     else if (['version','extensionVersion','contentVersion','expectedExtensionVersion'].includes(key) && typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value)) safe[key] = value;
     else if (diagnosticCodes.has(key) && typeof value === 'string' && codePattern.test(value)) safe[key] = value;
   }

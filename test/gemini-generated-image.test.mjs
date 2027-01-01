@@ -202,15 +202,15 @@ test('Gemini daemon health distinguishes stale worker/content revisions and miss
   const get=async()=>await fetch(base+'/v1/bridge/status',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json());
   async function verify(msg,expectedOutdated,expectedContent) {
     socket.send(JSON.stringify(msg));
-    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.3');return;}await new Promise(r=>setTimeout(r,10));}
+    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.4');return;}await new Promise(r=>setTimeout(r,10));}
     assert.fail('version state not updated');
   }
   await verify({type:'HELLO',version:'1.0.0',tabUrl:'https://gemini.google.com/agent',authState:'READY'},true,null);
-  await verify({type:'STATUS',version:'1.0.3',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
-  await verify({type:'PONG',version:'1.0.3',contentVersion:'1.0.3',tabUrl:'https://gemini.google.com/agent'},false,'1.0.3');
-  await verify({type:'STATUS',version:'1.0.3',contentVersion:null,tabUrl:null},false,null);
+  await verify({type:'STATUS',version:'1.0.4',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
+  await verify({type:'PONG',version:'1.0.4',contentVersion:'1.0.4',tabUrl:'https://gemini.google.com/agent'},false,'1.0.4');
+  await verify({type:'STATUS',version:'1.0.4',contentVersion:null,tabUrl:null},false,null);
   assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'image_fetch',code:'FETCH_HTTP_403'}),/FETCH_HTTP_403/);
-  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.3'}),/1\.0\.3/);
+  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.4'}),/1\.0\.4/);
 });
 
 
@@ -238,11 +238,11 @@ test('diagnostic picks only latest visible assistant generated card and refuses 
 test('direct image diagnosis reports anonymous/credentialed HTTP status, not source or bytes encoding', async () => {
   const request={url:'https://lh3.google.com/gg/private-signed-url',limit:1000};
   let calls=0;
-  const result=await diagnoseGeneratedImage(request,async(url,opts)=>{calls++;assert.equal(opts.redirect,'manual');return calls===1?new Response(null,{status:403}):new Response(Buffer.from(PNG,'base64'),{headers:{'content-type':'image/png'}});});
-  assert.deepEqual(result,{code:'OK',stage:'fetch',anonymousStatus:403,credentialedStatus:200,bytes:Buffer.from(PNG,'base64').length});
-  assert.equal(calls,2);assert.ok(!JSON.stringify(result).includes('private-signed-url'));assert.ok(!JSON.stringify(result).includes(PNG));
+  const result=await diagnoseGeneratedImage(request,async(url,opts)=>{calls++;assert.equal(opts.redirect,'manual');assert.equal(opts.credentials,'include');return new Response(Buffer.from(PNG,'base64'),{headers:{'content-type':'image/png'}});});
+  assert.deepEqual(result,{code:'OK',stage:'fetch',credentialedStatus:200,bytes:Buffer.from(PNG,'base64').length,mimeType:'image/png'});
+  assert.equal(calls,1);assert.ok(!JSON.stringify(result).includes('private-signed-url'));assert.ok(!JSON.stringify(result).includes(PNG));
   const opaque=await diagnoseGeneratedImage(request,async()=>({type:'opaqueredirect',status:0,ok:false}));
-  assert.deepEqual(opaque,{code:'FETCH_REDIRECT',stage:'fetch',anonymousStatus:0});
+  assert.deepEqual(opaque,{code:'FETCH_REDIRECT',stage:'fetch',credentialedStatus:0});
 });
 
 test('diagnose-image RPC requires authentication, empty body and current loaded bound content; returns metadata only', async t=> {
@@ -259,8 +259,8 @@ test('diagnose-image RPC requires authentication, empty body and current loaded 
   assert.equal((await request('{}',false)).status,401);
   assert.equal((await request('{"url":"https://arbitrary.invalid"}')).status,400);
   assert.equal((await request()).status,409);
-  socket.send(JSON.stringify({type:'HELLO',version:'1.0.3',contentVersion:'1.0.3',tabUrl:'https://gemini.google.com/agent',authState:'READY'}));
-  for(let i=0;i<20;i++){const h=await fetch(base+'/health').then(r=>r.json());if(h.contentVersion==='1.0.3')break;await new Promise(r=>setTimeout(r,10));}
+  socket.send(JSON.stringify({type:'HELLO',version:'1.0.4',contentVersion:'1.0.4',tabUrl:'https://gemini.google.com/agent',authState:'READY'}));
+  for(let i=0;i<20;i++){const h=await fetch(base+'/health').then(r=>r.json());if(h.contentVersion==='1.0.4')break;await new Promise(r=>setTimeout(r,10));}
   let rpc;
   const gotRpc=new Promise(resolve=>socket.addEventListener('message',ev=>{const m=JSON.parse(ev.data);if(m.action==='DIAGNOSE_GENERATED_IMAGE'){rpc=m;resolve(m)}}));
   const pendingRen=request();await gotRpc;
@@ -276,7 +276,7 @@ test('diagnostic worker is bound to exact current tab/frame and refuses stale no
   const from=source.indexOf('async function diagnoseBoundGeneratedImage('),to=source.indexOf('async function handleDaemonMessage(',from);
   const page='https://gemini.google.com/agent';
   const selectedSource='https://lh3.google.com/gg/private';
-  let version='1.0.3',tab={id:7,url:page,status:'complete'},calls=[],fetches=0;
+  let version='1.0.4',tab={id:7,url:page,status:'complete'},calls=[],fetches=0;
   const context={fetch:undefined,usedImageDiagnosisNonces:new Set(),imageDiagnosisBusy:false,reloadScheduled:false,activeTurnTickers:new Map(),cachedApprovals:[],activeTabInfo:{tabId:7,url:page,authState:'READY'},contentVersion:version,extensionVersion:version,socket:{},connected:true,isAgentUrl:u=>u===page,isAppUrl:()=>false,MAX_TURN_IMAGE_BYTES,validateImageRequest,
     diagnoseGeneratedImage:async request=>{assert.equal(request.url,selectedSource);fetches++;return {code:'OK',stage:'fetch',bytes:123};},
     chrome:{permissions:{contains:async()=>true},tabs:{get:async id=>{assert.equal(id,7);return tab;},sendMessage:async(id,msg,scope)=>{assert.equal(id,7);assert.equal(scope.frameId,0);calls.push(msg.type);return {ok:true,nonce:msg.nonce,instance:'fixture-instance',source:selectedSource,contentVersion:version};}}}};

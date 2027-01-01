@@ -15,7 +15,7 @@ async function listen(t, server) {
 
 test('Gemini manifest introduces only the approved redirect host and observational permission',()=>{
   const manifest=JSON.parse(fs.readFileSync(new URL('../src/gemini-agent-bridge/extension/manifest.json',import.meta.url),'utf8'));
-  assert.equal(manifest.version,'1.0.3');
+  assert.equal(manifest.version,'1.0.4');
   assert.deepEqual([...manifest.permissions].sort(),['alarms','scripting','storage','tabs','webRequest'].sort());
   assert.deepEqual([...manifest.host_permissions].sort(),['https://gemini.google.com/*','https://lh3.google.com/*','https://lh3.googleusercontent.com/*'].sort());
 });
@@ -26,14 +26,14 @@ test('existing-image diagnostic calls only authenticated local managed bridge an
     calls++;
     assert.equal(req.url,'/v1/bridge/diagnose-image');assert.equal(req.method,'POST');assert.equal(req.headers.authorization,'Bearer fixture');
     res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify({ok:true,diagnostic:{code:'FETCH_REDIRECT_OK',stage:'fetch',anonymousStatus:0,redirectStatus:302,targetStatus:200,redirected:true,bytes:1024,url:'https://private.invalid/signed',base64:'private-image',location:'https://private.invalid/target'}}));
+    res.end(JSON.stringify({ok:true,diagnostic:{code:'FETCH_REDIRECT_OK',stage:'fetch',credentialedStatus:0,redirectStatus:302,targetAnonymousStatus:403,targetCredentialedStatus:200,targetStatus:200,redirected:true,bytes:1024,mimeType:'image/jpeg',url:'https://private.invalid/signed',base64:'private-image',location:'https://private.invalid/target'}}));
   });
   const port=await listen(t,daemon);
   const bridge=new OpenAIBridgeClient('gemini',{openai_base_url:`http://127.0.0.1:${port}/v1`,api_key:'fixture'});
   assert.throws(()=>bridge.diagnoseExistingImage(port+1),/本机受管/);
   const pending=bridge.diagnoseExistingImage(port);
   assert.equal(bridge.isBusy,true);assert.throws(()=>bridge.diagnoseExistingImage(port),/空闲/);
-  assert.deepEqual(await pending,{ok:true,diagnostic:{code:'FETCH_REDIRECT_OK',stage:'fetch',anonymousStatus:0,targetStatus:200,redirectStatus:302,redirected:true,bytes:1024}});
+  assert.deepEqual(await pending,{ok:true,diagnostic:{code:'FETCH_REDIRECT_OK',stage:'fetch',credentialedStatus:0,targetAnonymousStatus:403,targetCredentialedStatus:200,targetStatus:200,redirectStatus:302,redirected:true,bytes:1024,mimeType:'image/jpeg'}});
   assert.equal(bridge.isBusy,false);assert.equal(calls,1);
 });
 

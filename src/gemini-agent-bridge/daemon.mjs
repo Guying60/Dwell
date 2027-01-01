@@ -27,8 +27,8 @@ import { DeliveryReceipts } from '../delivery-receipts.mjs';
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BRIDGE_VERSION = '1.0.3';
-const EXPECTED_EXTENSION_VERSION = '1.0.3';
+const BRIDGE_VERSION = '1.0.4';
+const EXPECTED_EXTENSION_VERSION = '1.0.4';
 const safeVersion = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
 const WS_SUBPROTOCOL = 'gemini-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -46,7 +46,7 @@ const IMAGE_DIAGNOSTIC_CODES = new Set(['OK','SCOPE','PERMISSION','SOURCE','LIMI
 const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY','FETCH_REDIRECT','FETCH_REDIRECT_OK','FETCH_REDIRECT_UNOBSERVED','FETCH_REDIRECT_AMBIGUOUS','FETCH_REDIRECT_REJECTED','FETCH_REDIRECT_PERMISSION','FETCH_REDIRECT_STALE','FETCH_REDIRECT_CHAIN','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE']);
 function addRedirectDiagnostic(target, data) {
   if (Number.isSafeInteger(data?.redirectStatus) && data.redirectStatus >= 300 && data.redirectStatus <= 399) target.redirectStatus = data.redirectStatus;
-  if (Number.isSafeInteger(data?.targetStatus) && data.targetStatus >= 0 && data.targetStatus <= 599) target.targetStatus = data.targetStatus;
+  for (const key of ['targetStatus','targetAnonymousStatus','targetCredentialedStatus']) if (Number.isSafeInteger(data?.[key]) && data[key] >= 0 && data[key] <= 599) target[key] = data[key];
   if (typeof data?.redirected === 'boolean') target.redirected = data.redirected;
 }
 
@@ -55,7 +55,10 @@ export function formatGeminiImageDiagnostic(data) {
   if (['selection','permission','fetch'].includes(data?.stage)) diagnostic.stage = data.stage;
   for (const key of ['anonymousStatus','credentialedStatus']) if (Number.isSafeInteger(data?.[key]) && data[key]>=0 && data[key]<=599) diagnostic[key]=data[key];
   addRedirectDiagnostic(diagnostic, data);
-  if (['OK','FETCH_REDIRECT_OK'].includes(diagnostic.code) && Number.isSafeInteger(data?.bytes) && data.bytes>=64 && data.bytes<=10*1024*1024) diagnostic.bytes=data.bytes;
+  if (['OK','FETCH_REDIRECT_OK'].includes(diagnostic.code)) {
+    if (Number.isSafeInteger(data?.bytes) && data.bytes >= 64 && data.bytes <= 10*1024*1024) diagnostic.bytes = data.bytes;
+    if (['image/png','image/jpeg','image/webp','image/gif'].includes(data?.mimeType)) diagnostic.mimeType = data.mimeType;
+  }
   return diagnostic;
 }
 

@@ -130,11 +130,12 @@ export class OpenAIBridgeClient {
       const codes=new Set(['OK','PERMISSION','SCOPE','SOURCE','LIMIT','CANCELLED','DIAG_BUSY','DIAG_NOT_READY','DIAG_NO_IMAGE','DIAG_AMBIGUOUS','DIAG_STALE','FETCH','FETCH_REDIRECT','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_REDIRECT_OK','FETCH_REDIRECT_UNOBSERVED','FETCH_REDIRECT_AMBIGUOUS','FETCH_REDIRECT_REJECTED','FETCH_REDIRECT_PERMISSION','FETCH_REDIRECT_STALE','FETCH_REDIRECT_CHAIN']);
       const safe={ code:codes.has(raw.code)?raw.code:'FETCH_UNCLASSIFIED' };
       if (['selection','permission','fetch'].includes(raw.stage)) safe.stage=raw.stage;
-      for (const key of ['statusCode','anonymousStatus','credentialedStatus','targetStatus']) if (Number.isInteger(raw[key]) && (raw[key]===0 || raw[key]>=100 && raw[key]<=599)) safe[key]=raw[key];
+      for (const key of ['statusCode','anonymousStatus','credentialedStatus','targetAnonymousStatus','targetCredentialedStatus','targetStatus']) if (Number.isInteger(raw[key]) && (raw[key]===0 || raw[key]>=100 && raw[key]<=599)) safe[key]=raw[key];
       if (Number.isInteger(raw.redirectStatus) && raw.redirectStatus>=300 && raw.redirectStatus<=399) safe.redirectStatus=raw.redirectStatus;
       if (typeof raw.redirected === 'boolean') safe.redirected=raw.redirected;
       if (['OK','FETCH_REDIRECT_OK'].includes(safe.code) && Number.isInteger(raw.bytes) && raw.bytes>=64 && raw.bytes<=10*1024*1024) safe.bytes=raw.bytes;
-      logger.info('bridge',diagnostic('IMAGE_READ_DIAG',{agent:'gemini',reasonCode:safe.code,stage:safe.stage,statusCode:safe.statusCode,anonymousStatus:safe.anonymousStatus,credentialedStatus:safe.credentialedStatus,redirectStatus:safe.redirectStatus,targetStatus:safe.targetStatus,redirected:safe.redirected,bytes:safe.bytes}));
+      if (['OK','FETCH_REDIRECT_OK'].includes(safe.code) && ['image/png','image/jpeg','image/webp','image/gif'].includes(raw.mimeType)) safe.mimeType=raw.mimeType;
+      logger.info('bridge',diagnostic('IMAGE_READ_DIAG',{agent:'gemini',reasonCode:safe.code,stage:safe.stage,statusCode:safe.statusCode,anonymousStatus:safe.anonymousStatus,credentialedStatus:safe.credentialedStatus,redirectStatus:safe.redirectStatus,targetStatus:safe.targetStatus,targetAnonymousStatus:safe.targetAnonymousStatus,targetCredentialedStatus:safe.targetCredentialedStatus,redirected:safe.redirected,bytes:safe.bytes,mimeType:safe.mimeType}));
       return {ok:true,diagnostic:safe};
     });
     this._queue = task.catch(() => {});

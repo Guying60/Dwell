@@ -77,7 +77,7 @@ export async function observeGeneratedSource(chromeApi, source, runFetch, { sett
   }
 }
 
-export async function downloadGeneratedImage(request, fetchImage = fetch, { metadataOnly = false, chromeApi = null, valid = async()=>true } = {}) {
+export async function downloadGeneratedImage(request, fetchImage = fetch, { metadataOnly = false, chromeApi = null, valid = async()=>true, diagnosticSession = false } = {}) {
   // Revalidate before fetching; never follow redirects or log the signed URL.
   try {
     if (!allowedImageUrl(request?.url) || !Number.isSafeInteger(request.limit) || request.limit < 64 || request.limit > MAX_TURN_IMAGE_BYTES) return { ok: false, code: 'source' };
@@ -96,10 +96,10 @@ export async function downloadGeneratedImage(request, fetchImage = fetch, { meta
   let redirectMeta={};
   const finish=result=>({...result,...redirectMeta});
   try {
-    let lastCredentials = 'omit';
+    let lastCredentials = diagnosticSession ? 'include' : 'omit';
     let res = await read(lastCredentials);
     // Some displayed Google images require the existing Google session. No cookies are read or exported.
-    if (res.status === 401 || res.status === 403) {
+    if (!diagnosticSession && (res.status === 401 || res.status === 403)) {
       await res.body?.cancel();
       lastCredentials = 'include';
       res = await read(lastCredentials);
@@ -121,6 +121,15 @@ export async function downloadGeneratedImage(request, fetchImage = fetch, { meta
       redirectMeta.redirected=true;
       res=await readUrl(observation.target,'omit');
       if(Number.isInteger(res.status)&&res.status>=0&&res.status<=599) redirectMeta.targetStatus=res.status;
+      // One separately authorized session diagnostic: normal image ingestion remains
+      // anonymous at the validated target. Retry ONLY a target HTTP 403 once.
+      if (diagnosticSession && res.status === 403) {
+        await res.body?.cancel();
+        if (!await chromeApi.permissions.contains({permissions:['webRequest'],origins:['https://lh3.google.com/*','https://lh3.googleusercontent.com/*']})) return finish({ok:false,code:'fetch',reason:'FETCH_REDIRECT_PERMISSION'});
+        if (!await valid()) return finish({ok:false,code:'fetch',reason:'FETCH_REDIRECT_STALE'});
+        res=await readUrl(observation.target,'include');
+        if(Number.isInteger(res.status)&&res.status>=0&&res.status<=599) redirectMeta.targetStatus=res.status;
+      }
       if(isRedirect(res)){await res.body?.cancel();return finish({ok:false,code:'fetch',reason:'FETCH_REDIRECT_CHAIN'});}
       if(!await valid()){await res.body?.cancel();return finish({ok:false,code:'fetch',reason:'FETCH_REDIRECT_STALE'});}
     }
@@ -165,8 +174,12 @@ export async function diagnoseGeneratedImage(request, fetchImage = fetch, option
   const deadline = AbortSignal.timeout(15000);
   const result = await downloadGeneratedImage(request, async (url, options) => {
     const response = await fetchImage(url, {...options, signal: AbortSignal.any([options.signal, deadline])});
-    if (new URL(url).origin==='https://lh3.google.com' && Number.isSafeInteger(response.status) && response.status >= 0 && response.status <= 599) statuses[options.credentials === 'include' ? 'credentialedStatus' : 'anonymousStatus'] = response.status;
+    if (Number.isSafeInteger(response.status) && response.status >= 0 && response.status <= 599) {
+      const origin=new URL(url).origin, credentialed=options.credentials==='include';
+      if(origin==='https://lh3.google.com') statuses[credentialed?'credentialedStatus':'anonymousStatus']=response.status;
+      else if(origin==='https://lh3.googleusercontent.com')statuses[credentialed?'targetCredentialedStatus':'targetAnonymousStatus']=response.status;
+    }
     return response;
-  }, { ...options, metadataOnly: true });
-  return {code:result.ok?(result.redirected?'FETCH_REDIRECT_OK':'OK'):result.reason||String(result.code||'fetch').toUpperCase(),stage:'fetch',...statuses,...(result.ok?{bytes:result.bytes}:{}),...(Number.isInteger(result.redirectStatus)?{redirectStatus:result.redirectStatus}:{}),...(Number.isInteger(result.targetStatus)?{targetStatus:result.targetStatus}:{}),...(result.redirected?{redirected:true}:{})};
+  }, { ...options, metadataOnly: true, diagnosticSession: true });
+  return {code:result.ok?(result.redirected?'FETCH_REDIRECT_OK':'OK'):result.reason||String(result.code||'fetch').toUpperCase(),stage:'fetch',...statuses,...(result.ok?{bytes:result.bytes,mimeType:result.mimeType}:{}),...(Number.isInteger(result.redirectStatus)?{redirectStatus:result.redirectStatus}:{}),...(Number.isInteger(result.targetStatus)?{targetStatus:result.targetStatus}:{}),...(result.redirected?{redirected:true}:{})};
 }

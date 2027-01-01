@@ -7,16 +7,17 @@ const privateFixture = { url:'https://private.invalid/signed', headers:{authoriz
 
 test('image diagnostic projects only finite redirect statuses and classifications', () => {
   for (const code of redirectCodes) {
-    const fields = { code, stage:'fetch', redirected:true, redirectStatus:302, targetStatus:200 };
-    const result = formatGeminiImageDiagnostic({...fields, ...privateFixture, bytes:123});
-    assert.deepEqual(result, {...fields, ...(code==='FETCH_REDIRECT_OK' ? {bytes:123} : {})});
+    const fields = { code, stage:'fetch', redirected:true, redirectStatus:302, targetStatus:200, targetAnonymousStatus:403, targetCredentialedStatus:200 };
+    const result = formatGeminiImageDiagnostic({...fields, ...privateFixture, bytes:123, mimeType:'image/png'});
+    assert.deepEqual(result, {...fields, ...(code==='FETCH_REDIRECT_OK' ? {bytes:123,mimeType:'image/png'} : {})});
   }
-  assert.deepEqual(formatGeminiImageDiagnostic({...privateFixture,code:'unknown',redirectStatus:200,targetStatus:600,redirected:'true',bytes:123}), {code:'FETCH_TRANSPORT'});
+  assert.deepEqual(formatGeminiImageDiagnostic({...privateFixture,code:'unknown',redirectStatus:200,targetStatus:600,targetAnonymousStatus:-1,targetCredentialedStatus:'200',mimeType:'image/svg+xml',redirected:'true',bytes:123}), {code:'FETCH_TRANSPORT'});
+  assert.deepEqual(formatGeminiImageDiagnostic({code:'OK',mimeType:'image/svg+xml'}), {code:'OK'});
   assert.deepEqual(formatGeminiImageDiagnostic({code:'FETCH_REDIRECT_OK',redirectStatus:399,targetStatus:0,redirected:false,bytes:11*1024*1024}), {code:'FETCH_REDIRECT_OK',redirectStatus:399,targetStatus:0,redirected:false});
 });
 
 test('turn diagnostic preserves finite redirect metadata only for image_fetch', () => {
-  const report = { taskId:'turn_fixture_12345678', stage:'image_fetch', code:'FETCH_REDIRECT_CHAIN', redirectStatus:307, targetStatus:302, redirected:true };
+  const report = { taskId:'turn_fixture_12345678', stage:'image_fetch', code:'FETCH_REDIRECT_CHAIN', redirectStatus:307, targetStatus:302, targetAnonymousStatus:403, targetCredentialedStatus:302, redirected:true };
   assert.deepEqual(JSON.parse(formatGeminiTurnDiagnostic({...report,...privateFixture}).slice('TURN_DIAG '.length)), report);
   assert.deepEqual(JSON.parse(formatGeminiTurnDiagnostic({...report,stage:'reply_finished',...privateFixture}).slice('TURN_DIAG '.length)), {taskId:report.taskId,stage:'reply_finished',code:report.code});
 });
