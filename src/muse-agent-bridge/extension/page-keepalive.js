@@ -13,49 +13,63 @@
  * Foreground and idle pages use the real visibility and focus state.
  */
 (() => {
-  // MAIN survives runtime.reload(). Preserve its existing frame queue and
-  // lifecycle listeners when upgrading a known protocol-2 page. An observer
-  // can report the old handler's synchronous effects without replaying it.
-  const installed = globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__;
-  if (installed === 2 || installed === '1.0.2') {
-    if (globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1) return true;
-    if (typeof window === 'undefined' || typeof document === 'undefined' ||
-        window.requestAnimationFrame?.name !== 'qqHubRaf' || window.cancelAnimationFrame?.name !== 'qqHubCaf' ||
-        !Object.getOwnPropertyDescriptor(document, 'hidden')?.get || !Object.getOwnPropertyDescriptor(document, 'visibilityState')?.get) return false;
+  // Runtime reload preserves MAIN. Observe the exact same ordinary Event
+  // that wakes pending sends, with independent start/end correlation events.
+  // This avoids changing the wake Event class or relying on listener order.
+  function installWakeProbe(native) {
+    if (globalThis.__QQ_HUB_PAGE_WAKE_PROBE__ === 1) return () => {};
     const hiddenGetter = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')?.get;
-    if (!hiddenGetter) return false;
+    if (!hiddenGetter) return null;
     let wake = null;
-    // Capture before the already-installed bubble handler, then inspect only
-    // the notifications it emitted during this particular synchronous event.
-    window.addEventListener('__qq_hub_pending_wake__', event => {
-      wake = null;
+    const ticketOf = event => {
       try {
-        const imageWakeTicket = event.detail?.imageWakeTicket;
-        if (!Number.isSafeInteger(imageWakeTicket) || imageWakeTicket <= 0) return;
+        const ticket = event.detail?.imageWakeTicket;
+        return Number.isSafeInteger(ticket) && ticket > 0 ? ticket : null;
+      } catch { return null; }
+    };
+    window.addEventListener('__qq_hub_image_wake_probe_start__', event => {
+      wake = null;
+      const ticket = ticketOf(event);
+      if (ticket == null) return;
+      try {
         const realHidden = Boolean(hiddenGetter.call(document));
-        wake = { event, imageWakeTicket, realHidden, turnActive: realHidden && document.hidden === false, visibility: false, focus: false };
+        wake = { ticket, realHidden, turnActive: realHidden && document.hidden === false,
+          visibility: false, focus: false, direct: null };
       } catch {}
-    }, true);
-    document.addEventListener('visibilitychange', () => { if (wake) wake.visibility = true; });
-    window.addEventListener('visibilitychange', () => { if (wake) wake.visibility = true; });
-    window.addEventListener('focus', () => { if (wake) wake.focus = true; });
-    window.addEventListener('__qq_hub_pending_wake__', event => {
+    });
+    const noteVisibility = () => { if (wake) wake.visibility = true; };
+    document.addEventListener('visibilitychange', noteVisibility, true);
+    window.addEventListener('visibilitychange', noteVisibility, true);
+    window.addEventListener('focus', () => { if (wake) wake.focus = true; }, true);
+    window.addEventListener('__qq_hub_image_wake_probe_end__', event => {
       const observed = wake;
       wake = null;
-      if (!observed || observed.event !== event) return;
+      if (!observed || observed.ticket !== ticketOf(event)) return;
       try {
         window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__', { detail: {
-          imageWakeTicket: observed.imageWakeTicket, handled: true,
-          applied: observed.realHidden && observed.turnActive && observed.visibility && observed.focus,
-          realHidden: observed.realHidden, turnActive: observed.turnActive,
+          imageWakeTicket: observed.ticket, handled: true,
+          ...(observed.direct || {
+            applied: observed.realHidden && observed.turnActive && observed.visibility && observed.focus,
+            realHidden: observed.realHidden, turnActive: observed.turnActive,
+          }),
           pageVisible: document.visibilityState === 'visible', pageFocused: document.hasFocus() === true,
-          observedLegacy: true, observedVisibility: observed.visibility, observedFocus: observed.focus,
+          observedLegacy: !native, observedVisibility: observed.visibility, observedFocus: observed.focus,
         } }));
       } catch {}
     });
-    globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ = 'observed';
+    globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ = native ? 'native' : 'observed';
     globalThis.__QQ_HUB_PAGE_WAKE_ACK__ = 1;
-    return true;
+    globalThis.__QQ_HUB_PAGE_WAKE_PROBE__ = 1;
+    return direct => { if (wake) wake.direct = direct; };
+  }
+
+  const installed = globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__;
+  if (installed === 2 || installed === '1.0.2') {
+    if (globalThis.__QQ_HUB_PAGE_WAKE_PROBE__ === 1) return true;
+    if (typeof window === 'undefined' || typeof document === 'undefined' ||
+        window.requestAnimationFrame?.name !== 'qqHubRaf' || window.cancelAnimationFrame?.name !== 'qqHubCaf' ||
+        !Object.getOwnPropertyDescriptor(document, 'hidden')?.get || !Object.getOwnPropertyDescriptor(document, 'visibilityState')?.get) return false;
+    return Boolean(installWakeProbe(false));
   }
   const legacy = installed === true;
   if (installed !== undefined && !legacy) return false;
@@ -161,14 +175,9 @@
     else document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
   }
 
-  window.addEventListener('__qq_hub_pending_wake__', event => {
-    // An image wake can request a diagnostic ACK. It is not a send receipt or
-    // authorization; it only reports whether this installed MAIN handler ran.
-    let imageWakeTicket;
-    try {
-      const ticket = event.detail?.imageWakeTicket;
-      if (Number.isSafeInteger(ticket) && ticket > 0) imageWakeTicket = ticket;
-    } catch {}
+  const recordWake = installWakeProbe(true);
+  if (!recordWake) return false;
+  window.addEventListener('__qq_hub_pending_wake__', () => {
     const realHidden = isReallyHidden();
     const wasActive = turnActive;
     let applied = false;
@@ -192,19 +201,9 @@
       window.dispatchEvent(new Event('__qq_hub_flush_raf__'));
       applied = true;
     } finally {
-      if (imageWakeTicket !== undefined) {
-        try {
-          window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__', {detail:{
-            imageWakeTicket, handled:true, applied, realHidden, turnActive:wasActive,
-            pageVisible:document.visibilityState === 'visible', pageFocused:document.hasFocus() === true,
-          }}));
-        } catch {}
-      }
+      recordWake({ applied, realHidden, turnActive: wasActive });
     }
   });
-  // Newly installed pages report directly from the actual notification path.
-  globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ = 'native';
-  globalThis.__QQ_HUB_PAGE_WAKE_ACK__ = 1;
 
   window.addEventListener('__qq_hub_turn_start__', () => {
     const wasActive = turnActive;

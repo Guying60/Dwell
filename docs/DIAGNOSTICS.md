@@ -40,6 +40,7 @@ Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送，无�
 
 - `image_source_wake_blocked` 按固定原因记录每项约束状态（新用户 ID/唯一性/复用、助手组及新卡、原生 pending、当前任务、下一用户、审批、生成、可见性、等待窗口、冷却/预算）。仅状态变化且限量写日志；不输出原始 ID 或消息文字。
 - `keepalive_ready.wakeAckSupported` 为新 MAIN 页面脚本的回执支持。`image_source_wake_result` 的 `wakeDispatched`、`wakeAck`、`wakeHandled`、`wakeApplied` 与 `mainHidden`、`mainTurnActive`、`mainVisible`、`mainFocused` 区分通知发出、页面脚本收到、执行生命周期通知以及当时的页面状态。该回执仅是本地页面脚本诊断，不能证明网站收到真实图片、图片生成完成或文字已送达。1.0.8 可原地升级已注入的兼容旧 MAIN 页面脚本而不替换原动画队列或重复执行通知。`wakeAckMode=native` 表示原生处理器直接回执；`observed` 表示仅以同次事件中观察到的可见性/焦点通知记录旧处理器效果（`wakeObservedLegacy`、`wakeObservedVisibility`、`wakeObservedFocus`）；只有两种通知实际出现才标记 `wakeApplied=true`。若页面无法安全升级，请保存草稿并刷新原 Muse 网页。无论哪种模式均不是实际站点图源的回执。
+- 1.0.10 将图片和文字的唤醒统一为上一版成功恢复“仍在发送中”所用的普通 `Event`，不再用带回执数据的 `CustomEvent` 代替实际唤醒。诊断关联通过唤醒前后两个独立探针完成，直接观察其间可见性、焦点信号，不依赖旧处理器监听器注册顺序；`pending_wake_result` 和 `image_source_wake_result` 可在同一轮中直接对照。两种唤醒仍共享原来的限次/间隔，原活动标签与页面焦点不变，不重新提交消息；若信号确实到达而缺源仍持续，说明仅通过现有保活通知无法证实图片源已就绪。
 - `image_source_state`、`image_source_wait_finished` 和 `media_captured` 分别标识源状态变化、最终停止等待原因和实际捕获结果；新增同页 Blob/Data/HTTPS 或其他来源类别计数、待解码与可尝试读取的候选数量，不输出任何图片网址。对照 `hidden/pageVisible/focused` 和唤醒结果可区分用户手动切回页面与程序发出的通知。实际传图仍需 `image_fetch` 成功及后续存储、QQ 发送等证据。
 
 ## 日志隐私

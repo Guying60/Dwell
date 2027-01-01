@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.9';
-const EXPECTED_EXTENSION_VERSION = '1.0.9';
+const BRIDGE_VERSION = '1.0.10';
+const EXPECTED_EXTENSION_VERSION = '1.0.10';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -43,7 +43,7 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'generation_state', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'reply_finished', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
+  'generation_observed', 'generation_state', 'anchor_observed', 'native_send_state', 'pending_wake', 'pending_wake_result', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'image_source_state', 'image_source_wake', 'image_source_wake_blocked', 'image_source_wake_result', 'image_source_wait_finished', 'reply_finished', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
@@ -66,7 +66,7 @@ export function formatTurnDiagnostic(msg) {
   for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed']) {
     if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
   }
-  if (['image_source_state','image_source_wake','image_source_wake_blocked','image_source_wake_result','image_source_wait_finished'].includes(msg.stage)) {
+  if (['pending_wake_result','image_source_state','image_source_wake','image_source_wake_blocked','image_source_wake_result','image_source_wait_finished'].includes(msg.stage)) {
     for (const key of ['wakeUserFound','wakeUserFresh','wakeUserUnique','wakeUserReused','wakeCardFresh','wakeTaskCurrent','nextUser','approvalPending','sourceWaitActive','pageVisible','wakeDispatched','wakeAck','wakeHandled','wakeApplied','mainHidden','mainTurnActive','mainVisible','mainFocused','wakeUserKnown','assistantGroupKnown','pass','wakeObservedLegacy','wakeObservedVisibility','wakeObservedFocus','wakeNativeStateValid']) if (typeof msg[key] === 'boolean') result[key] = msg[key];
     for (const key of ['freshUserCount','anchorUserMatches','freshCardCount','wakeCount']) if (Number.isSafeInteger(msg[key]) && msg[key] >= 0 && msg[key] <= (key === 'wakeCount' ? 2 : 10000)) result[key] = msg[key];
     if (Number.isSafeInteger(msg.attempt) && msg.attempt >= 0 && msg.attempt <= 2) result.attempt = msg.attempt;

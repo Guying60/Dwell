@@ -40,7 +40,7 @@ test('Muse card-source wake metadata is bounded and private content is dropped',
  test('Muse wake gate and page outcome preserve booleans and bounded counts, never tickets or DOM', ()=>{
    const flags={wakeUserFound:true,wakeUserFresh:true,wakeUserUnique:false,wakeUserReused:false,wakeCardFresh:true,wakeTaskCurrent:true,nextUser:false,approvalPending:false,sourceWaitActive:true,pageVisible:false,wakeDispatched:true,wakeAck:true,wakeHandled:true,wakeApplied:false,mainHidden:true,mainTurnActive:false,mainVisible:false,mainFocused:false,wakeUserKnown:true,assistantGroupKnown:true,pass:false};
    const counts={freshUserCount:1,anchorUserMatches:1,freshCardCount:2,wakeCount:1,attempt:2,cooldownMs:1000};
-   for(const [stage,code] of [['image_source_wake_blocked','WAKE_COOLDOWN'],['image_source_wake_result','OK']]) {
+   for(const [stage,code] of [['image_source_wake_blocked','WAKE_COOLDOWN'],['image_source_wake_result','OK'],['pending_wake_result','OK']]) {
      const report=formatTurnDiagnostic({taskId,stage,code,...flags,...counts,...privateFixture,ticket:'fixture',domId:'fixture',prompt:'private'});
      assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(report,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage,reasonCode:code,...flags,...counts});
    }

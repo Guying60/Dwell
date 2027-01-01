@@ -3,16 +3,36 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 const content=await readFile(new URL('../src/muse-agent-bridge/extension/content-muse.js',import.meta.url),'utf8');
+const shim=await readFile(new URL('../src/muse-agent-bridge/extension/page-keepalive.js',import.meta.url),'utf8');
 const code=content.slice(content.indexOf('  const CONTENT_VERSION'),content.indexOf('  function dumpDomDiagnostics'));
 const fixture=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
 const source='blob:https://muse.ai/current-generated-image';
 const image=(src=source,ready=true)=>({currentSrc:src,src:src||'https://muse.ai/thread',complete:ready,naturalWidth:ready?498:0,naturalHeight:ready?498:0,hidden:false,getAttribute:key=>key==='src'?src:null,getBoundingClientRect:()=>({width:498,height:498})});
 const root=(images=[],placeholder=false,explicitCard=true)=>({querySelectorAll(sel){if(sel==='img')return images;if(explicitCard&&sel.includes('hatch-chat-attachment-presentation-image')&&(images.length||placeholder))return [{querySelectorAll:()=>images,getBoundingClientRect:()=>({width:498,height:743,top:20,left:10,bottom:763,right:508})}];return [];}});
-async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Infinity,nextAt=Infinity,reply='Here is your image',mediaSource=source,fail=false,timeoutMs=45000,wrongTurn=false,missingTurn=false,decoded=true,explicitCard=true,hidden=false,sourceOnWake=false,textAt=1500,userPendingUntil=0,approvalUntil=0,generatingUntil=0,userText=prompt,userState='sent',userId='u1',cardId='a2',duplicateUser=false,placeholderOnWake=false,ack=false,hydratedOlder=false,foregroundAt=Infinity,sourceOnForeground=false}={}){
+async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Infinity,nextAt=Infinity,reply='Here is your image',mediaSource=source,fail=false,timeoutMs=45000,wrongTurn=false,missingTurn=false,decoded=true,explicitCard=true,hidden=false,sourceOnWake=false,textAt=1500,userPendingUntil=0,approvalUntil=0,generatingUntil=0,userText=prompt,userState='sent',userId='u1',cardId='a2',duplicateUser=false,placeholderOnWake=false,ack=false,hydratedOlder=false,foregroundAt=Infinity,sourceOnForeground=false,actualShim=false}={}){
   let now=0,clickedAt=null,clicks=0,fetches=0;
   const hiddenNow=()=>hidden&&(clickedAt==null||now-clickedAt<foregroundAt);
   const window=new EventTarget(),wakeTimes=[];window.innerWidth=1200;window.innerHeight=900;
-  window.addEventListener('__qq_hub_pending_wake__',event=>{wakeTimes.push(now-clickedAt);if(ack&&event.detail?.imageWakeTicket)window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__',{detail:{imageWakeTicket:event.detail.imageWakeTicket+(ack==='wrong'?1:0),handled:true,applied:true,realHidden:hiddenNow(),turnActive:true,pageVisible:true,pageFocused:true}}));});
+  let materializedByLifecycle=false;
+  if(actualShim){
+    window.requestAnimationFrame=()=>1;window.cancelAnimationFrame=()=>{};
+    class Document extends EventTarget {
+      get hidden(){return hiddenNow();}
+      get visibilityState(){return hiddenNow()?'hidden':'visible';}
+      hasFocus(){return !hiddenNow();}
+    }
+    const mainDocument=new Document();
+    vm.runInNewContext(shim,{window,document:mainDocument,Document,Event,CustomEvent,FocusEvent:Event,performance,setTimeout,clearTimeout});
+    // The fixture's site waits for the same focus/visibility notification as
+    // the previous pending-send fix, but only once its image card exists.
+    let visibleSignal=false;
+    mainDocument.addEventListener('visibilitychange',()=>{visibleSignal=!mainDocument.hidden;});
+    window.addEventListener('focus',()=>{if(clickedAt!=null&&now-clickedAt>=lateAt&&visibleSignal&&mainDocument.hasFocus())materializedByLifecycle=true;});
+  }
+  let wakeProbe=null;
+  window.addEventListener('__qq_hub_image_wake_probe_start__',event=>{wakeProbe={ticket:event.detail.imageWakeTicket,notified:false};});
+  window.addEventListener('__qq_hub_pending_wake__',event=>{assert.equal(event.constructor,Event,'generated image and text use identical ordinary Event');wakeTimes.push(now-clickedAt);if(wakeProbe)wakeProbe.notified=true;});
+  window.addEventListener('__qq_hub_image_wake_probe_end__',event=>{const probe=wakeProbe;wakeProbe=null;if(ack&&probe?.notified&&event.detail.imageWakeTicket===probe.ticket)window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__',{detail:{imageWakeTicket:probe.ticket+(ack==='wrong'?1:0),handled:true,applied:true,realHidden:hiddenNow(),turnActive:true,pageVisible:true,pageFocused:true}}));});
   const events=[],input={tagName:'TEXTAREA',value:''};
   const page={get hidden(){return hiddenNow();},get visibilityState(){return hiddenNow()?'hidden':'visible';},hasFocus:()=>!hiddenNow(),querySelector:()=>null,addEventListener:()=>{},removeEventListener:()=>{}};
   const user={role:'user',id:userId,turnId:'user-t1',text:userText,sendState:userState,el:root()};
@@ -22,8 +42,8 @@ async function replay({prompt='generate an image',lateAt=14000,placeholderAt=Inf
     if(!clicks)return [prior];const age=now-clickedAt;
     const historical=hydratedOlder?[{role:'user',id:'older-hydrated',turnId:'old-user-turn',text:'old hydrated history',sendState:'sent',el:root()}]:[];
     const rows=[...historical,prior,{...user,sendState:age<userPendingUntil?'pending':userState}];if(duplicateUser)rows.push({...user});if(age>=textAt)rows.push(text);
-    const sourceMaterialized=(sourceOnWake&&wakeTimes.length)||(sourceOnForeground&&!hiddenNow());
-    if(age>=lateAt)rows.push({role:'assistant',id:cardId,turnId:missingTurn?'':wrongTurn?'other':'t1',text:'',hasMedia:true,el:placeholderOnWake&&!sourceMaterialized&&!wakeTimes.length?root([],true,explicitCard):root([image(sourceMaterialized?source:mediaSource,decoded)],false,explicitCard)});
+    const sourceMaterialized=(sourceOnWake&&wakeTimes.length)||(sourceOnForeground&&!hiddenNow())||materializedByLifecycle;
+    if(age>=lateAt)rows.push({role:'assistant',id:cardId,turnId:missingTurn?'':wrongTurn?'other':'t1',text:'',hasMedia:true,el:placeholderOnWake&&!sourceMaterialized?root([],true,explicitCard):root([image(sourceMaterialized?source:mediaSource,decoded)],false,explicitCard)});
     else if(age>=placeholderAt)rows.push({role:'assistant',id:'a2',turnId:'t1',text:'',hasMedia:false,el:root([],true)});
     if(age>=nextAt)rows.push({role:'user',id:'u2',turnId:'user-t2',text:'next',el:root()}, {role:'assistant',id:'a3',turnId:'t2',text:'',hasMedia:true,el:root([image('blob:https://muse.ai/next')])});
     return rows;
@@ -75,6 +95,20 @@ test('hidden current known card missing source uses existing wake and captures e
   assert.equal(r.wakeTimes.length,1);assert.ok(r.wakeTimes[0]>=3000);assert.equal(r.fetches,1);assert.equal(r.result.attachments.length,1);assert.ok(r.elapsed<10000);
   const wake=r.events.find(e=>e.stage==='image_source_wake');assert.equal(wake.fields.attempt,1);assert.equal(wake.fields.generatedCards,1);assert.equal(wake.fields.cardImageNodes,1);assert.equal(wake.fields.cardMissingSource,1);assert.equal(wake.fields.cardInViewport,1);assert.equal(wake.fields.cardZeroLayout,0);
   const states=r.events.filter(e=>e.stage==='image_source_state');assert.equal(states.length,2);assert.equal(states[0].fields.cardMissingSource,1);assert.equal(states[1].fields.cardMissingSource,0);assert.equal(states[1].fields.localSourceReady,1);assert.equal(states[1].fields.cardSourceBlob,1);assert.equal(states[1].fields.readableCount,1);assert.ok(r.events.some(e=>e.stage==='image_source_wait_finished'&&e.fields.code==='WAKE_SOURCE_READY'));
+});
+
+test('the actual MAIN shim and content send loop use the same lifecycle signal for pending text and a later image card',async()=>{
+  const r=await replay({actualShim:true,hidden:true,userPendingUntil:7000,textAt:8000,lateAt:10000,generatingUntil:10500,placeholderOnWake:true,mediaSource:'',decoded:false});
+  assert.equal(r.wakeTimes.length,2,'one pending-send wake and one current image-card wake');
+  assert.ok(r.wakeTimes[1]-r.wakeTimes[0]>=10000);
+  assert.equal(r.events.filter(e=>e.stage==='pending_wake').length,1);
+  assert.equal(r.events.filter(e=>e.stage==='image_source_wake').length,1);
+  const textAck=r.events.find(e=>e.stage==='pending_wake_result');
+  assert.equal(textAck.fields.wakeAck,true);assert.equal(textAck.fields.wakeApplied,true);
+  const ack=r.events.find(e=>e.stage==='image_source_wake_result');
+  assert.equal(ack.fields.wakeAck,true);assert.equal(ack.fields.wakeApplied,true);
+  assert.equal(ack.fields.wakeObservedVisibility,true);assert.equal(ack.fields.wakeObservedFocus,true);
+  assert.equal(r.fetches,1);assert.equal(r.result.attachments[0].base64,fixture.toString('base64'));
 });
 
 test('persistent missing source hidden wake uses same two-attempt budget and fixed image wait',async()=>{

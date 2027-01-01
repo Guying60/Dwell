@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.9';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.10';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -165,8 +165,8 @@ async function ensurePageKeepalive(tabId) {
     func: () => ({
       ready: [2, '1.0.2'].includes(globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) &&
         window.requestAnimationFrame.name === 'qqHubRaf' && window.cancelAnimationFrame.name === 'qqHubCaf',
-      wakeAckSupported: globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1,
-      wakeAckMode: globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1 ? (globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ === 'observed' ? 'observed' : globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ == null || globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ === 'native' ? 'native' : null) : null,
+      wakeAckSupported: globalThis.__QQ_HUB_PAGE_WAKE_PROBE__ === 1 && globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1,
+      wakeAckMode: globalThis.__QQ_HUB_PAGE_WAKE_PROBE__ === 1 ? globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ : null,
     }),
   }), 3000, 'KEEPALIVE_INJECTION_TIMEOUT');
   const probe = results?.find(r => r.result === true || r.result?.ready === true);

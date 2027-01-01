@@ -181,17 +181,21 @@ test('MAIN image-wake ACK distinguishes received versus actually applied, withou
   const replies=[];
   window.addEventListener('focus',()=>focuses++);
   window.addEventListener('__qq_hub_pending_wake_ack__',event=>replies.push(JSON.parse(JSON.stringify(event.detail))));
-  const wake=imageWakeTicket=>window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake__',{detail:{imageWakeTicket}}));
+  const wake=imageWakeTicket=>{
+    window.dispatchEvent(new CustomEvent('__qq_hub_image_wake_probe_start__',{detail:{imageWakeTicket}}));
+    window.dispatchEvent(new Event('__qq_hub_pending_wake__'));
+    window.dispatchEvent(new CustomEvent('__qq_hub_image_wake_probe_end__',{detail:{imageWakeTicket}}));
+  };
   wake(1);
-  assert.deepEqual(replies.at(-1),{imageWakeTicket:1,handled:true,applied:false,realHidden:true,turnActive:false,pageVisible:false,pageFocused:false});
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:1,handled:true,applied:false,realHidden:true,turnActive:false,pageVisible:false,pageFocused:false,observedLegacy:false,observedVisibility:false,observedFocus:false});
   window.dispatchEvent(new Event('__qq_hub_turn_start__'));
   wake(2);
-  assert.deepEqual(replies.at(-1),{imageWakeTicket:2,handled:true,applied:true,realHidden:true,turnActive:true,pageVisible:true,pageFocused:true});
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:2,handled:true,applied:true,realHidden:true,turnActive:true,pageVisible:true,pageFocused:true,observedLegacy:false,observedVisibility:true,observedFocus:true});
   assert.equal(focuses,1);
   hidden=false;
   document.dispatchEvent(new Event('visibilitychange'));
   wake(3);
-  assert.deepEqual(replies.at(-1),{imageWakeTicket:3,handled:true,applied:false,realHidden:false,turnActive:true,pageVisible:true,pageFocused:true});
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:3,handled:true,applied:false,realHidden:false,turnActive:true,pageVisible:true,pageFocused:true,observedLegacy:false,observedVisibility:false,observedFocus:false});
   assert.equal(focuses,1);
   window.dispatchEvent(new Event('__qq_hub_pending_wake__'));
   assert.equal(replies.length,3,'legacy text wake does not request an ACK');
@@ -200,26 +204,12 @@ test('MAIN image-wake ACK distinguishes received versus actually applied, withou
   assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__',context),'native');
 });
 
-test('already-injected protocol 2 gets a passive wake observer without rewrapping the page or replaying notifications', () => {
-  // Browser EventTarget dispatches capture handlers before ordinary handlers at
-  // the target. Model that ordering (Node EventTarget does not implement it).
-  class PageTarget {
-    listeners = new Map();
-    addEventListener(name, fn, capture = false) {
-      const handlers=this.listeners.get(name)||[];
-      handlers.push({fn,capture}); this.listeners.set(name,handlers);
-    }
-    dispatchEvent(event) {
-      const handlers=this.listeners.get(event.type)||[];
-      for(const {fn} of [...handlers].sort((a,b)=>Number(b.capture)-Number(a.capture)))fn(event);
-      return true;
-    }
-  }
-  const window=new PageTarget();
+test('already-injected protocol 2 gets a bracketed passive probe independent of event-listener order', () => {
+  const window=new EventTarget();
   const raf=window.requestAnimationFrame=function qqHubRaf(){};
   const caf=window.cancelAnimationFrame=function qqHubCaf(){};
   let hidden=true, active=false, focuses=0, notifies=0, applied=true;
-  class Document extends PageTarget {
+  class Document extends EventTarget {
     get hidden(){return hidden;}
     get visibilityState(){return hidden?'hidden':'visible';}
     hasFocus(){return !hidden || (active&&applied);}
@@ -227,20 +217,27 @@ test('already-injected protocol 2 gets a passive wake observer without rewrappin
   const document=new Document();
   Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden&&!active});
   Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>document.hidden?'hidden':'visible'});
-  window.addEventListener('__qq_hub_pending_wake__',()=>{
+  window.addEventListener('__qq_hub_pending_wake__',event=>{
+    // Reproduce the working ordinary-event path and the faulty image-only path.
+    if(event.constructor!==Event)return;
     if(!active||!hidden||!applied)return;
     document.dispatchEvent(new Event('visibilitychange')); notifies++;
     window.dispatchEvent(new Event('focus'));focuses++;
   });
   const replies=[];
   window.addEventListener('__qq_hub_pending_wake_ack__',event=>replies.push(JSON.parse(JSON.stringify(event.detail))));
-  const old=vm.createContext({__QQ_HUB_PAGE_KEEPALIVE_LOADED__:2,window,document,Document,Event,CustomEvent});
+  const old=vm.createContext({__QQ_HUB_PAGE_KEEPALIVE_LOADED__:2,__QQ_HUB_PAGE_WAKE_ACK__:1,__QQ_HUB_PAGE_WAKE_ACK_MODE__:'observed',window,document,Document,Event,CustomEvent});
   assert.equal(vm.runInContext(pageScript,old),true);
   assert.equal(vm.runInContext(pageScript,old),true,'reinjection must not register duplicate observers');
   assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__',old),'observed');
+  assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_PROBE__',old),1);
   assert.equal(window.requestAnimationFrame,raf);
   assert.equal(window.cancelAnimationFrame,caf);
-  const wake=imageWakeTicket=>window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake__',{detail:{imageWakeTicket}}));
+  const wake=imageWakeTicket=>{
+    window.dispatchEvent(new CustomEvent('__qq_hub_image_wake_probe_start__',{detail:{imageWakeTicket}}));
+    window.dispatchEvent(new Event('__qq_hub_pending_wake__'));
+    window.dispatchEvent(new CustomEvent('__qq_hub_image_wake_probe_end__',{detail:{imageWakeTicket}}));
+  };
   wake(1);
   assert.equal(replies.at(-1).applied,false);
   active=true;

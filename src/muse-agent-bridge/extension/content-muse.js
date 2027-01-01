@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.9';
+  const CONTENT_VERSION = '1.0.10';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -94,7 +94,8 @@
   function notifyPageKeepalive(eventName) {
     try {
       window.dispatchEvent(new Event(eventName));
-    } catch {}
+      return true;
+    } catch { return false; }
   }
 
   function acquireActiveTurnLock() {
@@ -752,7 +753,7 @@
     const freshCards=resolved.mediaMessages.filter(m=>assistantGroupKnown&&m.id&&!snapshot.knownAssistantIds.has(m.id)&&m.turnId===snapshot.assistantTurnId&&media.missingCardOwners.has(m.el)&&messages.filter(row=>row.id===m.id).length===1);
     return {wakeUserFound,wakeUserKnown,wakeUserFresh,wakeUserUnique,wakeUserReused:Boolean(user&&snapshot.knownUserEls.has(user.el)),freshUserCount:Math.min(10000,freshUsers.length),anchorUserMatches:Math.min(10000,matches.length),assistantGroupKnown,wakeCardFresh:freshCards.length>0,freshCardCount:Math.min(10000,freshCards.length),nativePending:user?.sendState==='pending',nativeStateValid:['sent','unknown'].includes(user?.sendState)};
   }
-  function notifyImageSourceWake() {
+  function notifyWakeWithProbe() {
     // Correlation only; no trust or delivery proof is derived from the page's ACK.
     const ticket=1+Math.floor(Math.random()*0x7ffffffe);
     const result={wakeDispatched:false,wakeAck:false};
@@ -765,8 +766,10 @@
     };
     try{
       window.addEventListener('__qq_hub_pending_wake_ack__',listener);
-      window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake__',{detail:{imageWakeTicket:ticket}}));
-      result.wakeDispatched=true;
+      try { window.dispatchEvent(new CustomEvent('__qq_hub_image_wake_probe_start__',{detail:{imageWakeTicket:ticket}})); } catch {}
+      // Exactly the same ordinary Event used by native pending-send recovery.
+      result.wakeDispatched=notifyPageKeepalive('__qq_hub_pending_wake__');
+      try { window.dispatchEvent(new CustomEvent('__qq_hub_image_wake_probe_end__',{detail:{imageWakeTicket:ticket}})); } catch {}
     }catch{}finally{window.removeEventListener('__qq_hub_pending_wake_ack__',listener);}
     return result;
   }
@@ -1132,7 +1135,7 @@
             wakeCount++;
             lastWakeAt = now;
             trace('pending_wake', { nativePending: true });
-            notifyPageKeepalive('__qq_hub_pending_wake__');
+            trace('pending_wake_result', {attempt:wakeCount,...notifyWakeWithProbe()});
           }
         }
       }
@@ -1380,7 +1383,7 @@
           if(waitingForCardSource&&!blocker){
             wakeCount++;lastWakeAt=now;
             trace('image_source_wake',{...counters,...gates,wakeCount,attempt:wakeCount});
-            const result=notifyImageSourceWake();
+            const result=notifyWakeWithProbe();
             trace('image_source_wake_result',{...result,attempt:wakeCount});
           }
         }
