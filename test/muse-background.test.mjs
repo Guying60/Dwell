@@ -197,9 +197,65 @@ test('MAIN image-wake ACK distinguishes received versus actually applied, withou
   assert.equal(replies.length,3,'legacy text wake does not request an ACK');
   window.dispatchEvent(new Event('__qq_hub_turn_end__'));
   assert.equal(document.hasFocus,originalFocus);
-  const old=vm.createContext({__QQ_HUB_PAGE_KEEPALIVE_LOADED__:2});
+  assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__',context),'native');
+});
+
+test('already-injected protocol 2 gets a passive wake observer without rewrapping the page or replaying notifications', () => {
+  // Browser EventTarget dispatches capture handlers before ordinary handlers at
+  // the target. Model that ordering (Node EventTarget does not implement it).
+  class PageTarget {
+    listeners = new Map();
+    addEventListener(name, fn, capture = false) {
+      const handlers=this.listeners.get(name)||[];
+      handlers.push({fn,capture}); this.listeners.set(name,handlers);
+    }
+    dispatchEvent(event) {
+      const handlers=this.listeners.get(event.type)||[];
+      for(const {fn} of [...handlers].sort((a,b)=>Number(b.capture)-Number(a.capture)))fn(event);
+      return true;
+    }
+  }
+  const window=new PageTarget();
+  const raf=window.requestAnimationFrame=function qqHubRaf(){};
+  const caf=window.cancelAnimationFrame=function qqHubCaf(){};
+  let hidden=true, active=false, focuses=0, notifies=0, applied=true;
+  class Document extends PageTarget {
+    get hidden(){return hidden;}
+    get visibilityState(){return hidden?'hidden':'visible';}
+    hasFocus(){return !hidden || (active&&applied);}
+  }
+  const document=new Document();
+  Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden&&!active});
+  Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>document.hidden?'hidden':'visible'});
+  window.addEventListener('__qq_hub_pending_wake__',()=>{
+    if(!active||!hidden||!applied)return;
+    document.dispatchEvent(new Event('visibilitychange')); notifies++;
+    window.dispatchEvent(new Event('focus'));focuses++;
+  });
+  const replies=[];
+  window.addEventListener('__qq_hub_pending_wake_ack__',event=>replies.push(JSON.parse(JSON.stringify(event.detail))));
+  const old=vm.createContext({__QQ_HUB_PAGE_KEEPALIVE_LOADED__:2,window,document,Document,Event,CustomEvent});
   assert.equal(vm.runInContext(pageScript,old),true);
-  assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK__',old),undefined,'old injected page has no ACK support until refresh');
+  assert.equal(vm.runInContext(pageScript,old),true,'reinjection must not register duplicate observers');
+  assert.equal(vm.runInContext('globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__',old),'observed');
+  assert.equal(window.requestAnimationFrame,raf);
+  assert.equal(window.cancelAnimationFrame,caf);
+  const wake=imageWakeTicket=>window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake__',{detail:{imageWakeTicket}}));
+  wake(1);
+  assert.equal(replies.at(-1).applied,false);
+  active=true;
+  wake(2);
+  assert.deepEqual(replies.at(-1),{imageWakeTicket:2,handled:true,applied:true,realHidden:true,turnActive:true,pageVisible:true,pageFocused:true,observedLegacy:true,observedVisibility:true,observedFocus:true});
+  applied=false;
+  wake(3);
+  assert.equal(replies.at(-1).applied,false,'a projected visible state alone does not prove the old handler emitted anything');
+  hidden=false;
+  wake(4);
+  assert.equal(replies.at(-1).applied,false);
+  assert.equal(replies.length,4);
+  window.dispatchEvent(new Event('__qq_hub_pending_wake__'));
+  assert.equal(replies.length,4,'legacy text wakes do not emit image ACKs');
+  assert.equal(focuses,1); assert.equal(notifies,1);
 });
 
 test('blocked TURN_TICK does not accumulate pending IPC requests', async () => {

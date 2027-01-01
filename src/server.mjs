@@ -787,7 +787,13 @@ export function createHubServer({
         throw new HttpError(409, '请先启动中枢管理的内置桥接和对应浏览器扩展');
       }
       const blocker = orchestrator.extensionReloadBlocker();
-      if (blocker) throw new HttpError(409, blocker);
+      if (blocker) {
+        if (key === 'muse') {
+          if (req.trace) req.trace.reasonCode = 'RELOAD_LOCAL_BUSY';
+          trace('EXTENSION_RELOAD', { agent: key, stage: 'precheck_refused', reasonCode: 'RELOAD_LOCAL_BUSY' }, 'warn');
+        }
+        throw new HttpError(409, blocker);
+      }
       trace('EXTENSION_RELOAD', { agent: key, stage: 'request' }, 'info');
       const pending = bridge.reloadExtension(proc.port);
       broadcastState();
@@ -797,7 +803,9 @@ export function createHubServer({
         trace('EXTENSION_RELOAD', { agent: key, stage: 'acknowledged' }, 'info');
         sendJson(res, 200, result);
       } catch (err) {
-        trace('EXTENSION_RELOAD', { agent: key, stage: 'failed', reasonCode: 'ACK_UNCONFIRMED' }, 'warn');
+        const reasonCode = key === 'muse' && err.reloadReason ? err.reloadReason : 'ACK_UNCONFIRMED';
+        if (key === 'muse' && req.trace) req.trace.reasonCode = reasonCode;
+        trace('EXTENSION_RELOAD', { agent: key, stage: 'failed', reasonCode }, 'warn');
         throw new HttpError(409, err.message || '扩展未确认重载请求');
       } finally {
         broadcastState();

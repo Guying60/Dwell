@@ -57,6 +57,15 @@ test('keepalive probe distinguishes MAIN ACK support without exposing page state
   }
   const rejected=formatTurnDiagnostic({taskId,stage:'image_fetch',wakeAckSupported:true});
   assert.equal(JSON.parse(rejected.slice('TURN_DIAG '.length)).wakeAckSupported,undefined);
+  for (const wakeAckMode of ['native','observed']) {
+    const report=formatTurnDiagnostic({taskId,stage:'keepalive_ready',wakeAckSupported:true,wakeAckMode,...privateFixture});
+    assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(report,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage:'keepalive_ready',wakeAckSupported:true,wakeAckMode});
+  }
+  const observed={wakeObservedLegacy:true,wakeObservedVisibility:true,wakeObservedFocus:false,wakeAck:true,wakeApplied:false};
+  const report=formatTurnDiagnostic({taskId,stage:'image_source_wake_result',...observed,...privateFixture});
+  assert.deepEqual(JSON.parse(sanitizeBridgeChildLine(report,'muse').slice('TURN_DIAG '.length)),{agent:'muse',taskId,stage:'image_source_wake_result',...observed});
+  const unknown=formatTurnDiagnostic({taskId,stage:'keepalive_ready',wakeAckMode:'private'});
+  assert.equal(JSON.parse(unknown.slice('TURN_DIAG '.length)).wakeAckMode,undefined);
 });
 
 

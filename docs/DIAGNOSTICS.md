@@ -16,6 +16,8 @@ Gemini 图片下载失败时，可在 Gemini 扩展及网页脚本均为当前�
 
 更新代码并重启中枢后，保持原 Muse 会话打开。确认没有未发送的草稿、附件、进行中的任务或待审批操作，再点一次「重载」。从 1.0.1 或 1.0.2 升到 1.0.3 时，扩展会在原标签页接管网页脚本，无需切换或刷新页面。
 
+1.0.8 起，重载的草稿判断仅依据原绑定页面中唯一且已就绪的编辑区及真正的文字/附件，不将通用操作按钮当作草稿。仍必须确认无正在执行的任务、生成、审批，标签页未冻结或丢弃。`RPC_DIAG` 拒绝事件会说明真正的分类（例如 `RELOAD_DRAFT`、`RELOAD_GENERATING`、`RELOAD_TAB_FROZEN`、`RELOAD_CONTENT_NOT_READY`）；旧扩展未提供分类时只记 `RELOAD_RPC_REFUSED`，不推测具体原因。
+
 `RPC_DIAG` 中的 `accepted=true` 仅表示请求已接收。等到原网页就绪，确认 `extensionVersion`、`contentVersion` 与 `expectedExtensionVersion` 一致。若扩展已更新但网页脚本仍未就绪，请保存草稿、确认任务已结束后刷新原标签页，再点健康检查。若扩展未连接，请在浏览器扩展管理页检查是否已启用。
 
 ## Muse 后台显示“仍在发送中”
@@ -37,7 +39,7 @@ Muse 桥接 1.0.2 起可在原窗口的后台标签页尝试恢复发送，无�
 1.0.7 将媒体唤醒与严格文字投递凭证分开：已锚定的当前新用户消息 ID 唯一且不是 pending、当前助手同回合中确有新生成图卡时，可以在文字送达状态未知的情况下使用已有的有界通知；仍禁止跨下一用户消息、历史卡、无真实消息 ID、PASS、审批或生成中的非安全场景。不会因此更新文字投递凭证或重发消息。
 
 - `image_source_wake_blocked` 按固定原因记录每项约束状态（新用户 ID/唯一性/复用、助手组及新卡、原生 pending、当前任务、下一用户、审批、生成、可见性、等待窗口、冷却/预算）。仅状态变化且限量写日志；不输出原始 ID 或消息文字。
-- `keepalive_ready.wakeAckSupported` 为新 MAIN 页面脚本的回执支持。`image_source_wake_result` 的 `wakeDispatched`、`wakeAck`、`wakeHandled`、`wakeApplied` 与 `mainHidden`、`mainTurnActive`、`mainVisible`、`mainFocused` 区分通知发出、页面脚本收到、执行生命周期通知以及当时的页面状态。该回执仅是本地页面脚本诊断，不能证明网站收到真实图片、图片生成完成或文字已送达。旧页面脚本仍可运行，但需刷新原 Muse 页面才支持回执。
+- `keepalive_ready.wakeAckSupported` 为新 MAIN 页面脚本的回执支持。`image_source_wake_result` 的 `wakeDispatched`、`wakeAck`、`wakeHandled`、`wakeApplied` 与 `mainHidden`、`mainTurnActive`、`mainVisible`、`mainFocused` 区分通知发出、页面脚本收到、执行生命周期通知以及当时的页面状态。该回执仅是本地页面脚本诊断，不能证明网站收到真实图片、图片生成完成或文字已送达。1.0.8 可原地升级已注入的兼容旧 MAIN 页面脚本而不替换原动画队列或重复执行通知。`wakeAckMode=native` 表示原生处理器直接回执；`observed` 表示仅以同次事件中观察到的可见性/焦点通知记录旧处理器效果（`wakeObservedLegacy`、`wakeObservedVisibility`、`wakeObservedFocus`）；只有两种通知实际出现才标记 `wakeApplied=true`。若页面无法安全升级，请保存草稿并刷新原 Muse 网页。无论哪种模式均不是实际站点图源的回执。
 - `image_source_state`、`image_source_wait_finished` 和 `media_captured` 分别标识源状态变化、最终停止等待原因和实际捕获结果；新增同页 Blob/Data/HTTPS 或其他来源类别计数、待解码与可尝试读取的候选数量，不输出任何图片网址。对照 `hidden/pageVisible/focused` 和唤醒结果可区分用户手动切回页面与程序发出的通知。实际传图仍需 `image_fetch` 成功及后续存储、QQ 发送等证据。
 
 ## 日志隐私

@@ -23,7 +23,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
       activeTabInfo: { tabId: tab.id, url }, RELOAD_BINDING_KEY: 'fixture-binding',
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       sendWs: msg => { sequence.push(msg.data); return true; },
-      setTimeout: fn => { sequence.push('scheduled'); fn(); },
+      setTimeout: (fn, ms) => { if (name === 'muse' && ms !== 250) return setTimeout(fn, ms); sequence.push('scheduled'); fn(); }, clearTimeout,
       chrome: { tabs: { get: async () => tab, sendMessage: async () => ({ ok: true, protocol: 1, instance: 'old', ready: true, draft, busy: false, url, contentVersion: version }) },
         storage: { local: { set: async () => {}, remove: async () => {} } }, runtime: { reload: () => sequence.push('reload') } },
     });

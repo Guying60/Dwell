@@ -13,10 +13,50 @@
  * Foreground and idle pages use the real visibility and focus state.
  */
 (() => {
-  // MAIN survives runtime.reload(). Protocol 2 means frame, visibility and
-  // pending-wake support. It does not change with the extension build.
+  // MAIN survives runtime.reload(). Preserve its existing frame queue and
+  // lifecycle listeners when upgrading a known protocol-2 page. An observer
+  // can report the old handler's synchronous effects without replaying it.
   const installed = globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__;
-  if (installed === 2 || installed === '1.0.2') return true;
+  if (installed === 2 || installed === '1.0.2') {
+    if (globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1) return true;
+    if (typeof window === 'undefined' || typeof document === 'undefined' ||
+        window.requestAnimationFrame?.name !== 'qqHubRaf' || window.cancelAnimationFrame?.name !== 'qqHubCaf' ||
+        !Object.getOwnPropertyDescriptor(document, 'hidden')?.get || !Object.getOwnPropertyDescriptor(document, 'visibilityState')?.get) return false;
+    const hiddenGetter = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')?.get;
+    if (!hiddenGetter) return false;
+    let wake = null;
+    // Capture before the already-installed bubble handler, then inspect only
+    // the notifications it emitted during this particular synchronous event.
+    window.addEventListener('__qq_hub_pending_wake__', event => {
+      wake = null;
+      try {
+        const imageWakeTicket = event.detail?.imageWakeTicket;
+        if (!Number.isSafeInteger(imageWakeTicket) || imageWakeTicket <= 0) return;
+        const realHidden = Boolean(hiddenGetter.call(document));
+        wake = { event, imageWakeTicket, realHidden, turnActive: realHidden && document.hidden === false, visibility: false, focus: false };
+      } catch {}
+    }, true);
+    document.addEventListener('visibilitychange', () => { if (wake) wake.visibility = true; });
+    window.addEventListener('visibilitychange', () => { if (wake) wake.visibility = true; });
+    window.addEventListener('focus', () => { if (wake) wake.focus = true; });
+    window.addEventListener('__qq_hub_pending_wake__', event => {
+      const observed = wake;
+      wake = null;
+      if (!observed || observed.event !== event) return;
+      try {
+        window.dispatchEvent(new CustomEvent('__qq_hub_pending_wake_ack__', { detail: {
+          imageWakeTicket: observed.imageWakeTicket, handled: true,
+          applied: observed.realHidden && observed.turnActive && observed.visibility && observed.focus,
+          realHidden: observed.realHidden, turnActive: observed.turnActive,
+          pageVisible: document.visibilityState === 'visible', pageFocused: document.hasFocus() === true,
+          observedLegacy: true, observedVisibility: observed.visibility, observedFocus: observed.focus,
+        } }));
+      } catch {}
+    });
+    globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ = 'observed';
+    globalThis.__QQ_HUB_PAGE_WAKE_ACK__ = 1;
+    return true;
+  }
   const legacy = installed === true;
   if (installed !== undefined && !legacy) return false;
   if (legacy && (window.requestAnimationFrame?.name !== 'qqHubRaf' ||
@@ -162,8 +202,8 @@
       }
     }
   });
-  // Older already-injected protocol-2 pages remain usable, but cannot report
-  // this new diagnostic ACK until the original page is refreshed.
+  // Newly installed pages report directly from the actual notification path.
+  globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ = 'native';
   globalThis.__QQ_HUB_PAGE_WAKE_ACK__ = 1;
 
   window.addEventListener('__qq_hub_turn_start__', () => {

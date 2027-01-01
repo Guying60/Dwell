@@ -17,7 +17,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.7';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.8';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -45,29 +45,54 @@ let reloadReady = false;
 const RELOAD_BINDING_KEY = STORAGE_KEY + '_reload_binding';
 
 async function reloadBoundExtension(reqId) {
-  const respond = (code) => sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: false, code } });
-  if (reloadScheduled || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
-  // Never overwrite or remove the previous binding while its page is recovering.
-  if (reloadBinding) return respond('RELOAD_MANUAL_REFRESH');
+  const respond = (code, reasonCode) => sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: false, code, reasonCode } });
+  const busyReason = () => reloadScheduled ? 'RELOAD_PENDING' : activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : cachedApprovals.length ? 'RELOAD_APPROVAL' : null;
+  const initialBusy = busyReason();
+  if (initialBusy) return respond('RELOAD_BUSY', initialBusy);
+  if (reloadBinding) return respond('RELOAD_MANUAL_REFRESH', 'RELOAD_BINDING_RECOVERY');
   reloadScheduled = true;
   reloadReady = false;
   const deadline = Date.now() + 5000;
+  const tabReason = (tab, url) => tab.url !== url || !isMuseUrl(tab.url || '') ? 'RELOAD_BOUND_CHANGED' : tab.discarded ? 'RELOAD_TAB_DISCARDED' : tab.frozen ? 'RELOAD_TAB_FROZEN' : tab.status !== 'complete' ? 'RELOAD_TAB_LOADING' : null;
+  const check = async tab => {
+    let timer;
+    try {
+      const result = await Promise.race([chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' }), new Promise(resolve => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())); })]);
+      return result || { reasonCode: 'RELOAD_CHECK_TIMEOUT' };
+    } finally { clearTimeout(timer); }
+  };
+  const contentReason = (result, tab) => {
+    if (result?.reasonCode === 'RELOAD_CHECK_TIMEOUT') return 'RELOAD_CHECK_TIMEOUT';
+    if (!result?.ok || result.protocol !== 1 || !result.instance || result.url !== tab.url) return 'RELOAD_CONTENT_UNKNOWN';
+    if (result.busy) return ['RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING'].includes(result.reasonCode) ? result.reasonCode : 'RELOAD_ACTIVE_TURN';
+    if (!result.ready) return 'RELOAD_CONTENT_NOT_READY';
+    if (result.draft) return 'RELOAD_DRAFT';
+    return null;
+  };
+  const refuse = reasonCode => respond(['RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING'].includes(reasonCode) ? 'RELOAD_BUSY' : ['RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY'].includes(reasonCode) ? 'RELOAD_MANUAL_REFRESH' : 'RELOAD_UNAVAILABLE', reasonCode);
   try {
-    if (activeTabInfo.tabId == null || !activeTabInfo.url) return respond('RELOAD_UNAVAILABLE');
+    if (activeTabInfo.tabId == null || !activeTabInfo.url) return refuse('RELOAD_BOUND_MISSING');
     const tab = await chrome.tabs.get(activeTabInfo.tabId);
-    if (tab.url !== activeTabInfo.url || !isMuseUrl(tab.url || '') || tab.discarded || tab.frozen || tab.status !== 'complete') return respond('RELOAD_UNAVAILABLE');
-    const result = await chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' });
-    if (!result?.ok || result.protocol !== 1 || !result.instance || !result.ready || result.url !== tab.url) return respond('RELOAD_MANUAL_REFRESH');
-    if (result.busy || result.draft || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
+    const blocked = tabReason(tab, activeTabInfo.url);
+    if (blocked) return refuse(blocked);
+    const result = await check(tab);
+    const first = contentReason(result, tab);
+    if (first) return refuse(first);
+    if (activeTurnTickers.size || cachedApprovals.length) return refuse(activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : 'RELOAD_APPROVAL');
     await chrome.storage.local.set({ [RELOAD_BINDING_KEY]: { tabId: tab.id, url: tab.url, instance: result.instance, expires: Date.now() + 60000 } });
     const current = await chrome.tabs.get(tab.id);
-    const confirm = await chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' });
-    if (current.url !== tab.url || current.discarded || current.frozen || !confirm?.ok || !confirm.ready || confirm.busy || confirm.draft || confirm.instance !== result.instance || confirm.url !== tab.url) return respond('RELOAD_BUSY');
-    if (Date.now() >= deadline) return respond('RELOAD_UNAVAILABLE');
+    const changed = tabReason(current, tab.url);
+    if (changed) return refuse(changed);
+    const confirm = await check(current);
+    const second = contentReason(confirm, tab);
+    if (second) return refuse(second);
+    if (confirm.instance !== result.instance || activeTabInfo.tabId !== tab.id || activeTabInfo.url !== tab.url) return refuse('RELOAD_BOUND_CHANGED');
+    if (activeTurnTickers.size || cachedApprovals.length) return refuse(activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : 'RELOAD_APPROVAL');
+    if (Date.now() >= deadline) return refuse('RELOAD_CHECK_TIMEOUT');
     if (!sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: true } })) return;
     reloadAcked = true;
     setTimeout(() => chrome.runtime.reload(), 250);
-  } catch { respond('RELOAD_UNAVAILABLE'); }
+  } catch { refuse('RELOAD_CONTENT_UNKNOWN'); }
   finally {
     if (!reloadAcked) {
       reloadScheduled = false;
@@ -75,6 +100,7 @@ async function reloadBoundExtension(reqId) {
     }
   }
 }
+
 async function recoverReloadBinding() {
   if (!reloadBinding || reloadScheduled) return false;
   const binding = reloadBinding;
@@ -129,9 +155,10 @@ function bounded(promise, ms, code) {
 }
 
 async function ensurePageKeepalive(tabId) {
-  await bounded(chrome.scripting.executeScript({
+  const injection = await bounded(chrome.scripting.executeScript({
     target: { tabId }, world: 'MAIN', files: ['page-keepalive.js'], injectImmediately: true,
   }), 7000, 'KEEPALIVE_INJECTION_TIMEOUT');
+  if (injection?.some(r => r.result === false)) throw Object.assign(new Error('Muse page shim refused upgrade'), { code: 'KEEPALIVE_NOT_READY' });
   const results = await bounded(chrome.scripting.executeScript({
     target: { tabId }, world: 'MAIN', injectImmediately: true,
     // 1.0.2 shipped the same keepalive protocol under its build number.
@@ -139,13 +166,14 @@ async function ensurePageKeepalive(tabId) {
       ready: [2, '1.0.2'].includes(globalThis.__QQ_HUB_PAGE_KEEPALIVE_LOADED__) &&
         window.requestAnimationFrame.name === 'qqHubRaf' && window.cancelAnimationFrame.name === 'qqHubCaf',
       wakeAckSupported: globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1,
+      wakeAckMode: globalThis.__QQ_HUB_PAGE_WAKE_ACK__ === 1 ? (globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ === 'observed' ? 'observed' : globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ == null || globalThis.__QQ_HUB_PAGE_WAKE_ACK_MODE__ === 'native' ? 'native' : null) : null,
     }),
   }), 3000, 'KEEPALIVE_INJECTION_TIMEOUT');
   const probe = results?.find(r => r.result === true || r.result?.ready === true);
   if (!probe) {
     throw Object.assign(new Error('Muse 页面保活脚本未更新或未加载，请刷新原 Muse 标签页'), { code: 'KEEPALIVE_NOT_READY' });
   }
-  return { wakeAckSupported: probe.result?.wakeAckSupported === true };
+  return { wakeAckSupported: probe.result?.wakeAckSupported === true, ...(['native','observed'].includes(probe.result?.wakeAckMode) ? {wakeAckMode:probe.result.wakeAckMode} : {}) };
 }
 
 function stopTurnTicker(taskId) {
@@ -572,7 +600,7 @@ async function handleDaemonMessage(raw) {
       if (state.frozen) throw Object.assign(new Error('Muse 标签页被浏览器冻结；请将 muse.ai 加入不休眠的网站'), { code: 'TAB_FROZEN' });
       // Manifest document_start only covers navigation; an already-open tab may lack the MAIN shim.
       const keepalive = await ensurePageKeepalive(tab.id);
-      diagnose(taskId, 'keepalive_ready', { ...state, shim: true, wakeAckSupported: keepalive.wakeAckSupported });
+      diagnose(taskId, 'keepalive_ready', { ...state, shim: true, wakeAckSupported: keepalive.wakeAckSupported, wakeAckMode: keepalive.wakeAckMode });
       const ready = await bounded(sendToTabContent(tab.id, { type: 'BRIDGE_PING' }), 7000, 'CONTENT_PING_TIMEOUT');
       observeContentVersion(tab, ready?.ok ? ready : null);
       if (!ready?.ok) throw Object.assign(new Error('Muse 页面仍运行旧版扩展脚本，请刷新 Muse 页面'), { code: 'CONTENT_NOT_READY' });

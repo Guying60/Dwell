@@ -14,12 +14,12 @@ const CHILD_STAGES = new Set([
   'native_send_state','pending_wake','assistant_observed','delivery_confirmed','approval_wait','approval_resumed','media_captured',
   'reply_deadline','reply_timeout','reply_finished','first_fresh_reply','pass_candidate','pass_quiet_wait',
   'image_wait','image_settle_wait','image_fetch','image_source_state','image_source_wake','image_source_wake_blocked','image_source_wake_result','image_source_wait_finished','content_done','content_error','hello','socket_closed','approval_count_changed',
-  'status_changed','tab_lifecycle','requested','dispatch_failed','timeout','ack','store_rejected','expired','closing'
+  'status_changed','tab_lifecycle','requested','precheck_refused','dispatch_failed','timeout','ack','store_rejected','expired','closing'
 ]);
 const CHILD_CODES = new Set([
   'TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT',
   'CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED',
-  'MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH',
+  'MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED',
   'EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE',
   'FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','INVALID_ID','DUPLICATE','CAPACITY','SOCKET_ERROR',
   'PAYLOAD_LIMIT','PROTOCOL_ERROR','CLOSED','INVALID_HANDSHAKE','INVALID_TOKEN','STARTUP_ERROR','EADDRINUSE','EACCES','ENOENT',
@@ -53,6 +53,7 @@ export function sanitizeBridgeChildLine(line, agent) {
     if (CHILD_STAGES.has(data.stage)) fields.stage=data.stage;
     if (CHILD_STATUS.has(data.status||data.state)) fields.status=data.status||data.state;
     if (CHILD_RESULT.has(data.result)) fields.result=data.result;
+    if (['native','observed'].includes(data.wakeAckMode)) fields.wakeAckMode=data.wakeAckMode;
     if (CHILD_AUTH.has(data.authState)) fields.authState=data.authState;
     if (CHILD_REASON.has(data.reason)) fields.reason=data.reason;
     if (event==='RPC_DIAG' && CHILD_RPC.has(data.action)) fields.action=data.action;

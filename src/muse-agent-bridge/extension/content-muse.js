@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.7';
+  const CONTENT_VERSION = '1.0.8';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -761,6 +761,7 @@
       if(result.wakeAck||detail?.imageWakeTicket!==ticket)return;
       for(const key of ['handled','applied','realHidden','turnActive','pageVisible','pageFocused'])if(typeof detail[key]!=='boolean')return;
       Object.assign(result,{wakeAck:true,wakeHandled:detail.handled,wakeApplied:detail.applied,mainHidden:detail.realHidden,mainTurnActive:detail.turnActive,mainVisible:detail.pageVisible,mainFocused:detail.pageFocused});
+      for (const [field,key] of [['wakeObservedLegacy','observedLegacy'],['wakeObservedVisibility','observedVisibility'],['wakeObservedFocus','observedFocus']]) if (typeof detail[key] === 'boolean') result[field] = detail[key];
     };
     try{
       window.addEventListener('__qq_hub_pending_wake_ack__',listener);
@@ -1518,13 +1519,19 @@
       try {
         const input = findComposerInput({ allowFallback: false });
         const root = findComposerRoot();
-        const ready = Boolean(input && root && detectAuthStateSync() === 'READY');
+        const editors = root ? Array.from(root.querySelectorAll(SELECTORS.hydratedEditor)).filter(isVisible) : [];
+        const ready = Boolean(input && root && editors.length === 1 && editors[0] === input && detectAuthStateSync() === 'READY');
         const files = root && (Array.from(root.querySelectorAll('input[type="file"]')).some(el => el.files?.length) ||
           Boolean(root.querySelector('img[src], video[src], [data-attachment], [data-testid*="attachment" i], [data-testid*="file-preview" i]')) ||
           Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
-        const busy = Boolean(activeTaskId || isMuseGenerating() || scanApprovals().length);
-        const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: CONTENT_VERSION });
+        const generating = isMuseGenerating();
+        const approval = scanApprovals().length > 0;
+        const busy = Boolean(activeTaskId || generating || approval);
+        // A generic enabled action-slot button is not proof of a draft. Require a single
+        // hydrated editor and check actual text and attachments; unknown pages fail closed.
+        const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim());
+        const reasonCode = activeTaskId ? 'RELOAD_ACTIVE_TURN' : approval ? 'RELOAD_APPROVAL' : generating ? 'RELOAD_GENERATING' : !ready ? 'RELOAD_CONTENT_NOT_READY' : draft ? 'RELOAD_DRAFT' : null;
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, reasonCode, contentVersion: CONTENT_VERSION });
       } catch { sendResponse({ ok: false }); }
       return false;
     }

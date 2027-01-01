@@ -2,6 +2,7 @@ import { logger, diagnostic } from './logger.mjs';
 import { randomUUID } from 'node:crypto';
 
 const MAX_REPLY_IMAGE_BYTES = 10 * 1024 * 1024;
+const MUSE_RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED']);
 
 function isSameOrigin(targetUrl, origin) {
   if (!origin) return false;
@@ -88,7 +89,9 @@ export class OpenAIBridgeClient {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.accepted !== true) {
         const reason = res.status === 404 ? '桥接尚不支持一键重载，请先手动更新并重载扩展' : data.error?.message || data.error || '扩展未确认重载请求';
-        throw new Error(typeof reason === 'string' ? reason.slice(0, 200) : '扩展未确认重载请求');
+        const error = new Error(typeof reason === 'string' ? reason.slice(0, 200) : '扩展未确认重载请求');
+        if (this.agentKey === 'muse') error.reloadReason = MUSE_RELOAD_REASONS.has(data.error?.reasonCode) ? data.error.reasonCode : 'RELOAD_RPC_REFUSED';
+        throw error;
       }
       const deadline = Date.now() + 15000;
       let workerReady = false;
