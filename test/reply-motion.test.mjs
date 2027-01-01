@@ -113,3 +113,22 @@ test('independent text ink reveal handles CJK, Markdown and attachments; long te
   assert.match(css,/animation: none !important; mask-image: none !important/);
   assert.doesNotMatch(css,/\.message-content-enter[^\n]*animation-iteration-count:\s*infinite/);
 });
+
+test('real reply keeps replying active across send_delay until the message is published', async t => {
+  const onebot = Object.assign(new EventEmitter(), { getStatus:()=>({}), isConnected:()=>false, async sendGroupMessage(){ return {}; } });
+  const config = { qq:{ group_id:123, owner_qq:456, owner_name:'fixture' }, agents:{ muse:{display_name:'Muse',qq:101}, gemini:{display_name:'Gemini',qq:102} }, routing:{ default_first_responder:'gemini', proactive_bot_to_bot:false, debounce_ms:0, send_delay_min_ms:40, send_delay_max_ms:40 } };
+  const bridges = { muse:{isBusy:false}, gemini:{isBusy:false, async sendTurn(){ return { text:'顺滑回复', images:[] }; }} };
+  const orch = new GroupOrchestrator({ config, onebot, bridges });
+  t.after(() => orch.stop());
+  const events = [];
+  orch.on('hub_event', e => events.push(e));
+  await orch.handleSimulatedOwnerMessage('hello');
+  const msgIdx = events.findIndex(e => e.type === 'message' && e.payload.role === 'gemini');
+  const startedIdx = events.findIndex(e => e.type === 'state' && e.payload.agents.gemini.replying);
+  assert.ok(startedIdx >= 0 && startedIdx < msgIdx);
+  // No premature replying=false state event before the actual reply message is emitted.
+  assert.equal(events.slice(startedIdx + 1, msgIdx).some(e => e.type === 'state' && !e.payload.agents.gemini.replying), false);
+  // Replying clears right after the reply message is published.
+  assert.equal(events.slice(msgIdx + 1).some(e => e.type === 'state' && !e.payload.agents.gemini.replying), true);
+  assert.equal(orch.getState().agents.gemini.replying, false);
+});

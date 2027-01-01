@@ -216,11 +216,25 @@ const el = {
   empty: $('#empty'),
   input: $('#input'),
   send: $('#sendBtn'),
+  sendLabel: null,
+  imgBtn: $('#imgBtn'),
+  commandsBtn: $('#commandsBtn'),
+  draftStatus: $('#draftStatus'),
+  draftStatusText: $('#draftStatusText'),
+  draftCheck: $('#draftCheck'),
+  draftEdit: $('#draftEdit'),
+  historyMore: $('#historyMore'),
   palette: $('#palette'),
   jump: $('#jumpBtn'),
   toasts: $('#toasts'),
   search: $('#searchBar'),
   query: $('#searchInput'),
+  searchPrev: $('#searchPrev'),
+  searchNext: $('#searchNext'),
+  searchCount: $('#searchCount'),
+  logModal: $('#logModal'),
+  logView: $('#logView'),
+  logSearch: $('#logSearch'),
 };
 
 const agentsOf = () => Object.entries(S.state?.agents || {});
@@ -343,11 +357,50 @@ function connect() {
 const nearBottom = () => el.feed.scrollHeight - el.feed.scrollTop - el.feed.clientHeight < 140;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let scrollFrame = 0;
-function scrollBottom(smooth) {
-  cancelAnimationFrame(scrollFrame);
-  scrollFrame = requestAnimationFrame(() => {
-    el.feed.scrollTo({ top: el.feed.scrollHeight, behavior: smooth && !reducedMotion.matches ? 'smooth' : 'auto' });
-  });
+let autoScrolling = false;
+function stopSmoothScroll() {
+  if (scrollFrame) {
+    cancelAnimationFrame(scrollFrame);
+    scrollFrame = 0;
+  }
+  autoScrolling = false;
+}
+function scrollBottom(smooth, immediate = false) {
+  stopSmoothScroll();
+  const useSmooth = Boolean(smooth && !reducedMotion.matches);
+  const run = () => {
+    scrollFrame = 0;
+    const target = Math.max(0, el.feed.scrollHeight - el.feed.clientHeight);
+    const start = el.feed.scrollTop;
+    const delta = target - start;
+    if (!useSmooth || delta <= 2) {
+      if (delta > 0) el.feed.scrollTop = target;
+      autoScrolling = false;
+      return;
+    }
+    const duration = Math.min(340, Math.max(180, 180 + Math.sqrt(delta) * 9));
+    const t0 = performance.now();
+    autoScrolling = true;
+    const step = (now) => {
+      if (!autoScrolling) return;
+      const t = Math.min(1, (now - t0) / duration);
+      // Critically-damped ease-out synchronized with bubble arrival.
+      const eased = 1 - Math.pow(1 - t, 3.2);
+      const currentTarget = Math.max(0, el.feed.scrollHeight - el.feed.clientHeight);
+      el.feed.scrollTop = t >= 1 ? currentTarget : start + (currentTarget - start) * eased;
+      if (t < 1) {
+        scrollFrame = requestAnimationFrame(step);
+      } else {
+        scrollFrame = 0;
+        autoScrolling = false;
+      }
+    };
+    // Advance immediately on Frame 0 so arriving bubbles never animate off-screen.
+    el.feed.scrollTop = start + Math.min(delta, Math.max(2, delta * 0.08));
+    scrollFrame = requestAnimationFrame(step);
+  };
+  if (immediate) run();
+  else scrollFrame = requestAnimationFrame(run);
 }
 
 function renderTranscript(list, { keepIncoming = false, keepPosition = false } = {}) {
@@ -398,7 +451,7 @@ function visibleHistoryAnchor() {
 }
 
 function redrawAtAnchor(entries) {
-  cancelAnimationFrame(scrollFrame);
+  stopSmoothScroll();
   const anchor = visibleHistoryAnchor();
   const previousTop = el.feed.scrollTop;
   renderTranscript(entries, { keepIncoming: true, keepPosition: true });
@@ -507,15 +560,19 @@ function appendEntry(m, live, target = el.list) {
   const role = m.role || 'other';
   const grouped =
     S.last && S.last.role === role && S.last.name === m.senderName && S.last.source === m.source && m.timestamp - S.last.ts < 3 * 60 * 1000;
+  const handoff = Boolean(live && S.handoffRoles?.has(role));
 
   let body;
+  let group;
   if (grouped) {
     body = S.last.body;
+    group = body.closest('.mg');
+    if (live && group) group.classList.add('mg-animating');
   } else {
     const out = role === 'owner';
     const src = sourceTag(m.source);
-    const group = h(`
-      <div class="mg ${out ? 'out' : 'in'}${live ? ' message-group-enter' : ''}" style="${toneStyle(role)}">
+    group = h(`
+      <div class="mg ${out ? 'out' : 'in'}${live ? (handoff ? ' mg-animating' : ' message-group-enter mg-animating') : ''}" style="${toneStyle(role)}">
         ${avatar(role, m.senderName, { qq: m.senderQq })}
         <div class="mg-body">
           <div class="mg-meta">
@@ -533,29 +590,33 @@ function appendEntry(m, live, target = el.list) {
     ? `<div class="msg-imgs">${m.images.map((im) => `<img src="${esc(im.url)}" alt="${esc(im.filename || '图片')}" data-zoom="${esc(im.url)}" loading="lazy" decoding="async" />`).join('')}</div>`
     : '';
   const showTxt = m.text && !(imgs && m.text.trim() === '[图片]');
+  const contentClass = live ? contentRevealClass(showTxt ? m.text : '') : '';
   const bubble = h(
-    `<div class="bubble${live ? ` message-enter message-content-enter ${contentRevealClass(showTxt ? m.text : '')}` : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
+    `<div class="bubble${live ? ` message-enter message-content-enter ${contentClass}${handoff ? ' message-handoff' : ''}` : ''}"${m.id ? ` data-message-id="${esc(m.id)}"` : ''}${m.historySeq != null ? ` data-history-seq="${Number(m.historySeq)}"` : ''} title="${esc(fullTime(m.timestamp))}">${
       showTxt ? `<div class="txt">${md(m.text)}</div>` : ''
     }${imgs}${m.deliveries ? `<div class="delivery-status">${deliveryMarkup(m)}</div>` : ''}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
   );
   bubble._raw = m.text;
+  bubble._search = `${m.text || ''}\n${m.senderName || ''}`.toLowerCase();
   body.append(bubble);
   if (live) {
-    const contentClass = contentRevealClass(showTxt ? m.text : '');
     // Shell and ink use independent classes; shell completion must not cancel
     // a still-running text reveal. All temporary animation classes expire.
     const onShellEnd = event => {
       if (event.target !== bubble || event.animationName !== 'messageArrival') return;
-      bubble.classList.remove('message-enter');
+      bubble.classList.remove('message-enter', 'message-handoff');
       bubble.closest('.message-group-enter')?.classList.remove('message-group-enter');
       bubble.removeEventListener('animationend', onShellEnd);
     };
     bubble.addEventListener('animationend', onShellEnd);
     setTimeout(() => {
       bubble.classList.remove('message-enter', 'message-content-enter', contentClass);
-      bubble.closest('.message-group-enter')?.classList.remove('message-group-enter');
+      bubble.classList.remove('message-handoff');
+      const mg = bubble.closest('.mg');
+      mg?.classList.remove('message-group-enter');
+      if (mg && !mg.querySelector('.message-enter, .message-content-enter')) mg.classList.remove('mg-animating');
       bubble.removeEventListener('animationend', onShellEnd);
-    }, 620);
+    }, 560);
   }
   S.last = { role, name: m.senderName, source: m.source, ts: m.timestamp, body };
 }
@@ -625,8 +686,24 @@ function flushMessages() {
     updateJump(true);
     return;
   }
-  const follow = !S.matches.length && !S.historyLoading && !S.historyDetached && nearBottom();
+  const follow = !S.matches.length && !S.historyLoading && !S.historyDetached && (autoScrolling || nearBottom());
   const animate = animateLiveBatch({ following: follow, visible: !document.hidden, count: batch.length, reducedMotion: reducedMotion.matches });
+  // Atomically retire any typing indicator whose real reply arrived in this batch,
+  // so there is zero double-height flash or premature collapse gap.
+  const handoffRoles = new Set();
+  for (const m of batch) {
+    if (m.role && m.role !== 'system' && m.role !== 'owner') {
+      const typingRow = el.typing.querySelector(`[data-typing-agent="${CSS.escape(m.role)}"]`);
+      if (typingRow) {
+        typingRow.remove();
+        handoffRoles.add(m.role);
+      }
+    }
+  }
+  if (handoffRoles.size) {
+    S.typingKey = Array.from(el.typing.querySelectorAll('[data-typing-agent]:not(.typing-out)')).map(n => n.dataset.typingKey || '').join(',');
+  }
+  S.handoffRoles = handoffRoles;
   let visible = 0;
   for (const m of batch) {
     if (S.historyEnabled && S.transcript.length >= CHAT_LIMIT && !follow) {
@@ -639,12 +716,13 @@ function flushMessages() {
     appendEntry(m, animate);
     if (m.role !== 'system' || S.showLogs) visible++;
   }
+  S.handoffRoles = null;
   updateEmpty();
   updateHistoryButton();
   if (!el.search.hidden) findMessages(true);
   if (follow) {
     S.unseen = 0;
-    scrollBottom(animate);
+    scrollBottom(animate, true);
   } else {
     S.unseen += visible;
   }
@@ -652,7 +730,9 @@ function flushMessages() {
 }
 
 function updateEmpty() {
-  el.empty.hidden = S.chatCount > 0;
+  const empty = S.chatCount === 0;
+  el.empty.hidden = !empty;
+  el.list.classList.toggle('no-chat', empty);
 }
 function updateJump(away = false) {
   el.jump.hidden = !away && !S.unseen && !S.historyDetached;
@@ -677,8 +757,7 @@ function findMessages(preserve = false) {
   const current = S.matches[S.matchIndex];
   current?.classList.remove('found');
   S.matches = query ? [...el.list.querySelectorAll('.bubble')].filter(b =>
-    b._raw?.toLowerCase().includes(query) ||
-    b.closest('.mg').querySelector('.name').textContent.toLowerCase().includes(query)
+    (b._search ?? `${b._raw || ''}\n${b.closest('.mg')?.querySelector('.name')?.textContent || ''}`.toLowerCase()).includes(query)
   ) : [];
   const previous = preserve ? S.matches.indexOf(current) : -1;
   S.matchIndex = previous >= 0 ? previous : S.matches.length - 1;
@@ -687,18 +766,18 @@ function findMessages(preserve = false) {
 
 function showMatch(direction, scroll = true) {
   const count = S.matches.length;
-  $('#searchPrev').disabled = $('#searchNext').disabled = count < 2;
+  el.searchPrev.disabled = el.searchNext.disabled = count < 2;
   if (count) {
     S.matches[S.matchIndex]?.classList.remove('found');
     S.matchIndex = (S.matchIndex + direction + count) % count;
     const bubble = S.matches[S.matchIndex];
     bubble.classList.add('found');
     if (scroll) {
-      cancelAnimationFrame(scrollFrame);
+      stopSmoothScroll();
       bubble.scrollIntoView({ block: 'center' });
     }
   }
-  $('#searchCount').textContent = el.query.value.trim() ? `${S.matchIndex + 1} / ${count}` : '';
+  el.searchCount.textContent = el.query.value.trim() ? `${S.matchIndex + 1} / ${count}` : '';
 }
 
 function renderTyping() {
@@ -706,20 +785,43 @@ function renderTyping() {
   const key = busy.map(([k, a]) => k + a.display_name).join(',');
   if (key === S.typingKey) return;
   S.typingKey = key;
-  const near = nearBottom();
-  el.typing.innerHTML = busy
-    .map(
-      ([k, a]) => `
-      <div class="mg in typing" style="${toneStyle(k)}">
+  const near = autoScrolling || nearBottom();
+  const nextKeys = new Set(busy.map(([k]) => k));
+  const existing = new Map();
+  for (const node of el.typing.querySelectorAll('[data-typing-agent]')) {
+    const k = node.dataset.typingAgent;
+    if (!nextKeys.has(k)) {
+      if (reducedMotion.matches || document.hidden) {
+        node.remove();
+      } else if (!node.classList.contains('typing-out')) {
+        node.classList.add('typing-out');
+        node.addEventListener('animationend', () => node.remove(), { once: true });
+        setTimeout(() => node.remove(), 220);
+      }
+    } else {
+      node.classList.remove('typing-out');
+      existing.set(k, node);
+    }
+  }
+  let added = false;
+  for (const [k, a] of busy) {
+    const entryKey = k + a.display_name;
+    const prev = existing.get(k);
+    if (prev && prev.dataset.typingKey === entryKey) continue;
+    if (prev) prev.remove();
+    el.typing.append(
+      h(`
+      <div class="mg in typing" data-typing-agent="${esc(k)}" data-typing-key="${esc(entryKey)}" style="${toneStyle(k)}">
         ${avatar(k, a.display_name)}
         <div class="mg-body">
           <div class="mg-meta"><span class="name">${esc(a.display_name)}</span><span class="muted">正在输入…</span></div>
           <div class="bubble"><span class="dots"><i></i><i></i><i></i></span></div>
         </div>
-      </div>`,
-    )
-    .join('');
-  if (near && busy.length && !S.matches.length && !S.historyDetached && !S.historyLoading) scrollBottom(true);
+      </div>`),
+    );
+    added = true;
+  }
+  if (near && added && !S.matches.length && !S.historyDetached && !S.historyLoading) scrollBottom(true, true);
 }
 
 /* ─────────────────────────── State → UI ─────────────────────────── */
@@ -1408,25 +1510,86 @@ function renderChips() {
   );
 }
 
-function autosize() {
-  el.input.style.height = 'auto';
-  el.input.style.height = `${Math.min(el.input.scrollHeight, 200)}px`;
+let lastInputLen = 0;
+let lastInputNewlines = 0;
+let lastInputHeight = 0;
+let baseInputHeight = 0;
+function autosize(force = false) {
+  const ta = el.input;
+  const val = ta.value;
+  const len = val.length;
+  let newlines = 0;
+  for (let i = 0; i < len; i++) if (val.charCodeAt(i) === 10) newlines++;
+  if (!baseInputHeight) baseInputHeight = ta.offsetHeight || 38;
+  // Avoid setting height='auto' (forced reflow) on every single keystroke when text only grows.
+  const mayShrink = len === 0 || ((len < lastInputLen || newlines < lastInputNewlines) && lastInputHeight > baseInputHeight);
+  if (force || mayShrink) {
+    ta.style.height = 'auto';
+    const sh = ta.scrollHeight;
+    const next = len === 0 ? baseInputHeight : Math.min(sh, 200);
+    ta.style.height = `${next}px`;
+    lastInputHeight = next;
+    ta.classList.toggle('scrollable', sh > 200);
+  } else {
+    const sh = ta.scrollHeight;
+    const next = Math.min(sh, 200);
+    if (next > lastInputHeight) {
+      ta.style.height = `${next}px`;
+      lastInputHeight = next;
+    }
+    const needScroll = sh > 200;
+    if (ta.classList.contains('scrollable') !== needScroll) ta.classList.toggle('scrollable', needScroll);
+  }
+  lastInputLen = len;
+  lastInputNewlines = newlines;
 }
+const syncCache = {};
 function syncSend() {
   const pending = S.draft?.meta?.pending;
   const locked = !S.draftReady || S.draftBusy || !!pending;
-  el.input.readOnly = locked;
-  $('#imgBtn').disabled = locked;
-  $('#commandsBtn').disabled = locked;
-  el.send.disabled = !S.draftReady || S.draftError || S.draftBusy || S.readingImgs > 0 || (pending ? S.pendingState !== 'not_found' : (!el.input.value.trim() && S.pendingImgs.length === 0));
-  el.send.title = pending ? '重试本次提交（同一消息编号）' : '发送 (Enter)';
-  const sendLabel = el.send.querySelector('span');
-  if (sendLabel) sendLabel.textContent = pending && S.pendingState === 'not_found' ? '重试' : '发送';
-  const hint = $('#draftStatus');
-  hint.hidden = !pending && !S.draftError && S.readingImgs === 0;
-  $('#draftStatusText').textContent = S.draftError ? '草稿无法保存，请勿刷新；请检查浏览器存储' : S.readingImgs ? '正在保存图片，请稍候' : pending ? ({ not_found: '中枢尚未记录，可重试本次提交', accepted: '已记录', unknown: '发送结果未确认，请先检查记录', pending: '中枢正在记录消息', checking: '正在检查发送状态', sending: '正在提交到中枢' }[S.pendingState] || '无法确认发送结果，原草稿仍保留') : '';
-  $('#draftCheck').hidden = !pending || S.draftBusy;
-  $('#draftEdit').hidden = !pending || S.draftBusy || ['sending','checking','pending'].includes(S.pendingState);
+  const hasContent = el.input.value.trim().length > 0 || S.pendingImgs.length > 0;
+  const sendDisabled = !S.draftReady || S.draftError || S.draftBusy || S.readingImgs > 0 || (pending ? S.pendingState !== 'not_found' : !hasContent);
+  const sendTitle = pending ? '重试本次提交（同一消息编号）' : '发送 (Enter)';
+  const labelText = pending && S.pendingState === 'not_found' ? '重试' : '发送';
+  const hintHidden = !pending && !S.draftError && S.readingImgs === 0;
+  const hintText = S.draftError ? '草稿无法保存，请勿刷新；请检查浏览器存储' : S.readingImgs ? '正在保存图片，请稍候' : pending ? ({ not_found: '中枢尚未记录，可重试本次提交', accepted: '已记录', unknown: '发送结果未确认，请先检查记录', pending: '中枢正在记录消息', checking: '正在检查发送状态', sending: '正在提交到中枢' }[S.pendingState] || '无法确认发送结果，原草稿仍保留') : '';
+  const checkHidden = !pending || S.draftBusy;
+  const editHidden = !pending || S.draftBusy || ['sending','checking','pending'].includes(S.pendingState);
+
+  if (syncCache.locked !== locked) {
+    syncCache.locked = locked;
+    el.input.readOnly = locked;
+    el.imgBtn.disabled = locked;
+    el.commandsBtn.disabled = locked;
+  }
+  if (syncCache.sendDisabled !== sendDisabled) {
+    syncCache.sendDisabled = sendDisabled;
+    el.send.disabled = sendDisabled;
+  }
+  if (syncCache.sendTitle !== sendTitle) {
+    syncCache.sendTitle = sendTitle;
+    el.send.title = sendTitle;
+  }
+  if (el.sendLabel && syncCache.labelText !== labelText) {
+    syncCache.labelText = labelText;
+    el.sendLabel.textContent = labelText;
+  }
+  if (syncCache.hintHidden !== hintHidden) {
+    syncCache.hintHidden = hintHidden;
+    el.draftStatus.hidden = hintHidden;
+  }
+  if (syncCache.hintText !== hintText) {
+    syncCache.hintText = hintText;
+    el.draftStatusText.textContent = hintText;
+  }
+  if (syncCache.checkHidden !== checkHidden) {
+    syncCache.checkHidden = checkHidden;
+    el.draftCheck.hidden = checkHidden;
+  }
+  if (syncCache.editHidden !== editHidden) {
+    syncCache.editHidden = editHidden;
+    el.draftEdit.hidden = editHidden;
+  }
 }
 
 function renderAttachments() {
@@ -1481,7 +1644,7 @@ async function ensureComposerScope(qq, reconnected = false) {
     S.pendingImgs = previews;
     S.draftReady = true;
     webDiagnostic('DRAFT_RESTORE', draft.meta.pending ? 'pending' : 'ready');
-    renderAttachments(); autosize(); syncSend();
+    renderAttachments(); autosize(true); syncSend();
     if (draft.meta.pending) void checkPending();
   } catch (err) {
     if (generation !== scopeGeneration) return;
@@ -1492,10 +1655,21 @@ async function ensureComposerScope(qq, reconnected = false) {
   } finally { if (generation === scopeGeneration) loadingScope = null; }
 }
 
-function saveDraftText() {
-  if (!S.draftReady || !S.draft || S.draft.meta.pending) return;
+let draftSaveTimer = 0;
+let draftDirty = false;
+function flushDraftText() {
+  if (draftSaveTimer) { clearTimeout(draftSaveTimer); draftSaveTimer = 0; }
+  if (!S.draftReady || !S.draft || S.draft.meta.pending) { draftDirty = false; return; }
+  draftDirty = false;
   try { S.draft.text(el.input.value); if (S.draftError) webDiagnostic('DRAFT_SAVE', 'recovered'); S.draftError = false; }
   catch { S.draftError = true; webDiagnostic('DRAFT_SAVE', 'failed'); }
+}
+function saveDraftText(immediate = false) {
+  if (!S.draftReady || !S.draft || S.draft.meta.pending) return;
+  if (immediate) { flushDraftText(); return; }
+  draftDirty = true;
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(flushDraftText, 150);
 }
 
 async function checkPending() {
@@ -1517,7 +1691,7 @@ async function checkPending() {
   } catch { if (S.draft === draft) { S.pendingState = 'unknown'; webDiagnostic('DRAFT_RECONCILE', 'request_failed'); } }
   finally {
     if (S.draft === draft) {
-      S.draftBusy = false; renderAttachments(); autosize(); syncSend();
+      S.draftBusy = false; renderAttachments(); autosize(true); syncSend();
       // A POST may still be finishing after a refresh. Bounded read-only checks
       // confirm acceptance without requiring another click or resending its body.
       if (draft.meta.pending?.id === pending.id && ['pending', 'not_found'].includes(S.pendingState) && ++S.pendingChecks <= 6) {
@@ -1575,8 +1749,8 @@ function insertText(text) {
     const pos = (before + spacer + text).length;
     input.setSelectionRange(pos, pos);
   }
-  autosize();
-  saveDraftText();
+  autosize(true);
+  saveDraftText(true);
   syncSend();
   updatePalette();
 }
@@ -1596,6 +1770,8 @@ async function send(textArg) {
   }
   if (!text && images.length === 0) return;
   if (pending && Date.now() - pending.createdAt > DRAFT_TTL) { S.pendingState = 'unknown'; syncSend(); return; }
+  if (draftSaveTimer) { clearTimeout(draftSaveTimer); draftSaveTimer = 0; }
+  draftDirty = false;
   try { if (!pending) { draft.text(el.input.value); draft.begin(text, fromInput); } }
   catch { S.draftError = true; syncSend(); return; }
   const requestId = draft.meta.pending.id;
@@ -1616,14 +1792,17 @@ async function send(textArg) {
   } catch (err) {
     if (S.draft === draft) { S.pendingState = 'unknown'; toast(`尚未确认发送：${err.message}，原草稿与图片已保留`, 'warn', 6000); }
   } finally {
-    if (S.draft === draft) { S.draftBusy = false; renderAttachments(); autosize(); syncSend(); if (draft.meta.pending) void checkPending(); }
+    if (S.draft === draft) { S.draftBusy = false; renderAttachments(); autosize(true); syncSend(); if (draft.meta.pending) void checkPending(); }
   }
 }
 
 /* Palette: "/" commands and "@" mentions */
 function updatePalette() {
   const { input } = el;
-  const before = input.value.slice(0, input.selectionStart ?? input.value.length);
+  const val = input.value;
+  // Fast exit on regular typing: avoid selectionStart/regex/allocation if no trigger char exists.
+  if (!S.pal && !val.startsWith('/') && !val.includes('@')) return;
+  const before = val.slice(0, input.selectionStart ?? val.length);
   let pal = null;
   if (/^\/[^\s]*$/.test(before) || /^\/(call|hops)\s*\S*$/i.test(before)) {
     const q = before.toLowerCase();
@@ -1639,7 +1818,7 @@ function updatePalette() {
       if (items.length) pal = { mode: 'at', items };
     }
   }
-  if (!pal) return hidePalette();
+  if (!pal) { if (S.pal) hidePalette(); return; }
   const sameList = S.pal && S.pal.items.map((i) => i.k).join() === pal.items.map((i) => i.k).join();
   S.pal = pal;
   if (!sameList) S.palIdx = 0;
@@ -1684,8 +1863,8 @@ function pickPalette(i) {
     input.setSelectionRange(before.length, before.length);
   }
   hidePalette();
-  autosize();
-  saveDraftText();
+  autosize(true);
+  saveDraftText(true);
   syncSend();
   input.focus();
 }
@@ -2222,6 +2401,7 @@ async function copyText(text, label = '已复制到剪贴板') {
 function bind() {
   fillIcons();
   el.send.innerHTML = `<span>发送</span>${icon('send')}`;
+  el.sendLabel = el.send.querySelector('span');
   $('#imgBtn').innerHTML = icon('image');
   $('#openLeft').innerHTML = icon('menu');
   $('#openRight').innerHTML = icon('panel');
@@ -2246,13 +2426,25 @@ function bind() {
 
   $('#searchBtn').onclick = () => toggleSearch(el.search.hidden);
   $('#searchClose').onclick = () => toggleSearch(false);
-  $('#searchPrev').onclick = () => showMatch(-1);
-  $('#searchNext').onclick = () => showMatch(1);
-  el.query.oninput = () => findMessages();
+  el.searchPrev.onclick = () => showMatch(-1);
+  el.searchNext.onclick = () => showMatch(1);
+  let searchTimer = 0, searchComposing = false;
+  const runSearchNow = () => {
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
+    findMessages();
+  };
+  el.query.addEventListener('compositionstart', () => { searchComposing = true; });
+  el.query.addEventListener('compositionend', () => { searchComposing = false; runSearchNow(); });
+  el.query.oninput = () => {
+    if (searchComposing) return;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearchNow, 80);
+  };
   el.query.onkeydown = (e) => {
     if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
-      showMatch(e.shiftKey ? -1 : 1);
+      if (searchTimer) runSearchNow();
+      else showMatch(e.shiftKey ? -1 : 1);
     }
   };
 
@@ -2266,6 +2458,15 @@ function bind() {
       renderPalette();
     }
   };
+  let inputComposing = false;
+  el.input.addEventListener('compositionstart', () => { inputComposing = true; });
+  el.input.addEventListener('compositionend', () => {
+    inputComposing = false;
+    autosize();
+    saveDraftText(true);
+    syncSend();
+    updatePalette();
+  });
   el.input.addEventListener('input', () => {
     if (performance.now() - S.justSentAt < 140 && /^\r?\n+$/.test(el.input.value)) {
       el.input.value = '';
@@ -2273,10 +2474,13 @@ function bind() {
     autosize();
     saveDraftText();
     syncSend();
-    updatePalette();
+    if (!inputComposing) updatePalette();
   });
   el.input.addEventListener('click', updatePalette);
-  el.input.addEventListener('blur', () => setTimeout(hidePalette, 120));
+  el.input.addEventListener('blur', () => {
+    if (draftDirty) flushDraftText();
+    setTimeout(hidePalette, 120);
+  });
   el.input.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // 中文输入法候选中
     const isEnter = e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter';
@@ -2345,6 +2549,7 @@ function bind() {
     (e) => {
       if (e.target instanceof HTMLImageElement && e.target.classList.contains('av-img')) {
         e.target.classList.add('loaded');
+        e.target.closest('.av')?.classList.add('img-loaded');
       }
     },
     true,
@@ -2617,7 +2822,19 @@ function bind() {
     $('#logLevelSeg').querySelectorAll('button').forEach((n) => n.classList.toggle('on', n === b));
     renderLogs();
   };
-  $('#logSearch').oninput = (e) => { S.logQuery = e.target.value; renderLogs(); };
+  let logSearchTimer = 0, logSearchComposing = false;
+  const applyLogSearch = () => {
+    if (logSearchTimer) { clearTimeout(logSearchTimer); logSearchTimer = 0; }
+    S.logQuery = el.logSearch.value;
+    renderLogs();
+  };
+  el.logSearch.addEventListener('compositionstart', () => { logSearchComposing = true; });
+  el.logSearch.addEventListener('compositionend', () => { logSearchComposing = false; applyLogSearch(); });
+  el.logSearch.oninput = () => {
+    if (logSearchComposing) return;
+    if (logSearchTimer) clearTimeout(logSearchTimer);
+    logSearchTimer = setTimeout(applyLogSearch, 100);
+  };
   $('#logCopy').onclick = () => {
     const txt = S.logs.filter(matchesLog)
       .map((e) => `[${fullTime(e.ts)}] [${e.level.toUpperCase()}] [${e.scope}] ${e.message}${e.detail ? ' | ' + e.detail : ''}`)
@@ -2637,14 +2854,24 @@ function bind() {
   // A reader looking through older messages keeps their place.
   let pinned = true;
   const keepPinned = () => {
-    if (pinned && !S.historyDetached && !S.historyLoading && !S.matches.length) scrollBottom(false);
+    if (pinned && !autoScrolling && !S.historyDetached && !S.historyLoading && !S.matches.length) scrollBottom(false);
   };
   new ResizeObserver(keepPinned).observe(el.feed);
   el.list.addEventListener('load', keepPinned, true);
+  // Stop programmatic smooth-scroll immediately if the user takes over scrolling.
+  for (const evtName of ['wheel', 'touchstart', 'pointerdown']) {
+    el.feed.addEventListener(evtName, () => { if (autoScrolling) stopSmoothScroll(); }, { passive: true });
+  }
 
   el.feed.addEventListener(
     'scroll',
     () => {
+      if (autoScrolling) {
+        pinned = true;
+        S.unseen = 0;
+        if (!el.jump.hidden) updateJump(false);
+        return;
+      }
       const away = S.historyDetached || !nearBottom();
       pinned = !away;
       if (pinned) S.unseen = 0;
@@ -2660,7 +2887,7 @@ function bind() {
     if (S.historyLoading) { ++S.historyGeneration; S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; updateHistoryButton(); }
     S.unseen = 0;
     updateJump();
-    scrollBottom(true);
+    scrollBottom(true, true);
   };
   $('#historyMore').onclick = () => loadOlderHistory();
 
@@ -2692,7 +2919,9 @@ function bind() {
     }
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
+    if (document.hidden) {
+      if (draftDirty) flushDraftText();
+    } else {
       S.hiddenUnread = 0;
       document.title = BASE_TITLE;
       renderTyping();
@@ -2702,5 +2931,9 @@ function bind() {
 
 bind();
 syncSend();
-window.addEventListener('beforeunload', event => { if (S.readingImgs || S.draftError) { event.preventDefault(); event.returnValue = ''; } });
+window.addEventListener('pagehide', () => { if (draftDirty) flushDraftText(); });
+window.addEventListener('beforeunload', event => {
+  if (draftDirty) flushDraftText();
+  if (S.readingImgs || S.draftError) { event.preventDefault(); event.returnValue = ''; }
+});
 connect();

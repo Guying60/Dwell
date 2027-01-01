@@ -68,7 +68,6 @@ body {
   background: var(--bg);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
   transition: background-color 0.4s var(--ease), color 0.4s var(--ease);
 }
 button { font: inherit; color: inherit; }
@@ -100,6 +99,7 @@ button:disabled { cursor: default; }
   padding: 0 var(--pad) max(16px, env(safe-area-inset-bottom));
   overflow-y: auto;
   overscroll-behavior: contain;
+  contain: layout style;
 }
 .rail > * { flex-shrink: 0; }
 .rail-left { border-right: 1px solid var(--line); }
@@ -255,10 +255,8 @@ button:disabled { cursor: default; }
 .member .ai { background: var(--tint); color: var(--accent); }
 .member .sub { display: block; font-size: 12px; color: var(--text-3); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member .sub.thinking {
-  background: linear-gradient(90deg, var(--text-3) 0%, var(--c1) 50%, var(--text-3) 100%);
-  background-size: 200% 100%;
-  -webkit-background-clip: text; background-clip: text; color: transparent;
-  animation: shimmer 1.6s linear infinite;
+  color: var(--c1);
+  animation: thinkingPulse 1.6s ease-in-out infinite;
   font-weight: 600;
 }
 .unread {
@@ -323,8 +321,8 @@ button:disabled { cursor: default; }
   border-radius: inherit;
   display: block;
 }
-.av.has-img:has(.av-img.loaded) { background: var(--card); }
-.av.has-img:has(.av-img.loaded) > .av-fb { opacity: 0; }
+.av.has-img.img-loaded { background: var(--card); }
+.av.has-img.img-loaded > .av-fb { opacity: 0; }
 .member .av { --s: 42px; }
 .av .dot {
   position: absolute; right: -3px; bottom: -3px; z-index: 2;
@@ -337,7 +335,7 @@ button:disabled { cursor: default; }
 
 /* ─────────────────────────── Chat ─────────────────────────── */
 .chat { display: flex; flex-direction: column; overflow: hidden; }
-.chat-head { flex: none; padding: 0 clamp(16px, 2.2vw, 36px); }
+.chat-head { flex: none; padding: 0 clamp(16px, 2.2vw, 36px); contain: layout style; }
 .avatar-stack { display: flex; flex: none; }
 .avatar-stack .av { --s: 33px; margin-left: -9px; box-shadow: 0 0 0 2px var(--panel); }
 .avatar-stack .av:first-child { margin-left: 0; }
@@ -386,18 +384,19 @@ button:disabled { cursor: default; }
 .hop-chip.full .hop-bars i.on { background: var(--warn); }
 
 /* Feed */
-.feed-wrap { position: relative; min-height: 0; flex: 1; }
+.feed-wrap { position: relative; min-height: 0; flex: 1; contain: layout style; }
 .feed { height: 100%; overflow-y: auto; overscroll-behavior: contain; }
 .feed-inner { max-width: 904px; min-height: 100%; margin: auto; padding: 22px 32px 26px; display: flex; flex-direction: column; }
 .history-more { align-self: center; border: 0; background: transparent; padding: 7px 12px; color: var(--text-3); font-size: 12px; cursor: pointer; }
 .history-more:hover { color: var(--text); }
 .history-more[hidden] { display: none; }
-.list.hide-logs .sys, .list.hide-logs:not(:has(.mg)) .day { display: none; }
-.day { display: flex; align-items: center; gap: 18px; margin: 14px 0 6px; font-size: 12px; color: var(--text-3); }
+.list.hide-logs .sys, .list.hide-logs.no-chat .day { display: none; }
+.day { display: flex; align-items: center; gap: 18px; margin: 14px 0 6px; font-size: 12px; color: var(--text-3); content-visibility: auto; contain-intrinsic-size: auto 28px; }
 .day:first-child { margin-top: 0; }
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 
-.mg { display: flex; gap: 12px; margin-top: 21px; }
+.mg { display: flex; gap: 12px; margin-top: 21px; content-visibility: auto; contain-intrinsic-size: auto 96px; }
+.mg.mg-animating, .mg.typing { content-visibility: visible; }
 .mg.out { flex-direction: row-reverse; }
 .mg > .av { --s: 39px; margin-top: 1px; }
 .mg-body { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-width: 0; max-width: min(640px, 80%); }
@@ -495,12 +494,12 @@ button:disabled { cursor: default; }
 [data-theme="light"] .mention { color: var(--c); }
 .mg.out .mention { color: #fff; text-decoration: underline; text-decoration-color: rgba(255, 255, 255, 0.5); text-underline-offset: 3px; }
 
-.sys { display: flex; justify-content: center; margin: 12px 0 2px; }
+.sys { display: flex; justify-content: center; margin: 12px 0 2px; content-visibility: auto; contain-intrinsic-size: auto 34px; }
 .sys > div {
   display: inline-flex; align-items: center; gap: 7px;
   max-width: 92%;
   padding: 5px 12px;
-  border-radius: 999px;
+  border-radius: 14px;
   font-size: 12px;
   color: var(--text-3);
   background: var(--card);
@@ -511,37 +510,41 @@ button:disabled { cursor: default; }
 .sys time { opacity: 0.7; font-variant-numeric: tabular-nums; flex: none; }
 .sys.warn > div { color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); border-color: color-mix(in srgb, var(--warn) 22%, transparent); }
 .sys.error > div { color: var(--err); background: color-mix(in srgb, var(--err) 8%, transparent); border-color: color-mix(in srgb, var(--err) 22%, transparent); }
-.sys:has(span:not(:empty)) > div { border-radius: 14px; }
 
 .anim { animation: pop .2s var(--ease); }
 .mg.out.anim { animation-name: popRight; }
-.message-enter { animation: messageArrival 340ms cubic-bezier(.22, .75, .24, 1) both; }
-.message-group-enter > .av, .message-group-enter .mg-meta { animation: messageContext 260ms var(--ease) both; }
-.message-group-enter { --bubble-enter-x: -5px; }
-.message-group-enter.out { --bubble-enter-x: 5px; }
+.message-enter { animation: messageArrival 340ms cubic-bezier(0.22, 1, 0.36, 1) both; will-change: transform, opacity; }
+.message-enter.message-handoff { --arrival-y: 4px; --arrival-scale: 0.994; --arrival-opacity: 0.35; }
+.message-group-enter > .av, .message-group-enter .mg-meta { animation: messageContext 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.message-group-enter { --bubble-enter-x: 0px; }
+.message-group-enter.out { --bubble-enter-x: 0px; }
 
-/* The shell settles first; the existing text then becomes readable like ink moving
-   across the line or down the page. No layout/DOM changes, no per-character spans. */
-.message-content-enter .txt { animation: messageText 355ms cubic-bezier(.22,.68,.32,1) 85ms backwards; }
+/* The shell glides smoothly without overshoot; text reveals with a soft wide feather
+   starting right alongside the shell so no empty box hangs on screen. */
+.message-content-enter .txt { animation: messageText 280ms cubic-bezier(0.22, 1, 0.36, 1) 0ms backwards; will-change: opacity, transform; }
 @supports (mask-image: linear-gradient(#000, transparent)) {
   .message-content-enter.reveal-inline .txt {
-    --ink-direction: 90deg; --ink-size: 240% 100%; --ink-start: 100% 0%;
-    animation: messageInk 430ms cubic-bezier(.25,.65,.32,1) 80ms backwards;
+    --ink-direction: 90deg; --ink-size: 260% 100%; --ink-start: 100% 0%;
+    mask-image: linear-gradient(var(--ink-direction), #000 0% 34%, transparent 66%);
+    mask-size: var(--ink-size); mask-repeat: no-repeat; mask-position: 0% 0%;
+    animation: messageInk 340ms cubic-bezier(0.22, 1, 0.36, 1) 0ms backwards;
   }
   .message-content-enter.reveal-flow .txt {
-    --ink-direction: 180deg; --ink-size: 100% 240%; --ink-start: 0% 100%;
-    animation: messageInk 440ms cubic-bezier(.25,.65,.32,1) 80ms backwards;
+    --ink-direction: 180deg; --ink-size: 100% 260%; --ink-start: 0% 100%;
+    mask-image: linear-gradient(var(--ink-direction), #000 0% 34%, transparent 66%);
+    mask-size: var(--ink-size); mask-repeat: no-repeat; mask-position: 0% 0%;
+    animation: messageInk 400ms cubic-bezier(0.22, 1, 0.36, 1) 0ms backwards;
   }
 }
 .message-content-enter.reveal-flow .txt > :is(.md-heading,ul,ol,pre):nth-child(-n+5) {
-  animation: messageBlock 300ms var(--ease) var(--ink-delay, 110ms) backwards;
+  animation: messageBlock 260ms cubic-bezier(0.22, 1, 0.36, 1) var(--ink-delay, 15ms) backwards;
 }
-.message-content-enter.reveal-flow .txt > :nth-child(2) { --ink-delay: 135ms; }
-.message-content-enter.reveal-flow .txt > :nth-child(3) { --ink-delay: 160ms; }
-.message-content-enter.reveal-flow .txt > :nth-child(n+4) { --ink-delay: 185ms; }
-.message-content-enter .msg-imgs > img { animation: messageBlock 320ms var(--ease) var(--image-delay, 115ms) backwards; }
-.message-content-enter .msg-imgs > img:nth-child(2) { --image-delay: 140ms; }
-.message-content-enter .msg-imgs > img:nth-child(n+3) { --image-delay: 165ms; }
+.message-content-enter.reveal-flow .txt > :nth-child(2) { --ink-delay: 35ms; }
+.message-content-enter.reveal-flow .txt > :nth-child(3) { --ink-delay: 55ms; }
+.message-content-enter.reveal-flow .txt > :nth-child(n+4) { --ink-delay: 75ms; }
+.message-content-enter .msg-imgs > img { animation: messageBlock 300ms cubic-bezier(0.22, 1, 0.36, 1) var(--image-delay, 60ms) backwards; }
+.message-content-enter .msg-imgs > img:nth-child(2) { --image-delay: 90ms; }
+.message-content-enter .msg-imgs > img:nth-child(n+3) { --image-delay: 120ms; }
 
 /* Typing */
 .mg.typing .bubble { padding: 12px 16px; }
@@ -550,7 +553,11 @@ button:disabled { cursor: default; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--c1); animation: typing 1.25s cubic-bezier(.45, 0, .55, 1) infinite; }
 .dots i:nth-child(2) { animation-delay: 0.14s; }
 .dots i:nth-child(3) { animation-delay: 0.28s; }
-#typing .mg { animation: pop 0.35s var(--ease) both; }
+#typing .mg { animation: typingIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+#typing .mg.typing-out {
+  overflow: hidden;
+  animation: typingOut 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
 
 /* Empty state */
 .empty { text-align: center; margin: auto; width: min(100%, 440px); padding: 12px 0 32px; }
@@ -589,14 +596,14 @@ button:disabled { cursor: default; }
 .jump .ico { width: 14px; height: 14px; }
 
 /* Composer */
-.composer { flex: none; padding: 10px 28px 18px; }
+.composer { flex: none; padding: 10px 28px 18px; contain: layout style; }
 .composer-inner { position: relative; max-width: 852px; margin: 0 auto; }
 .composer-box {
   border-radius: 18px;
   border: 1px solid var(--line-2);
   background: var(--panel);
   box-shadow: var(--shadow);
-  transition: border-color .2s, box-shadow .2s;
+  transition: border-color .16s;
   padding: 12px;
 }
 .composer-tools, .chips, .chip { display: flex; align-items: center; }
@@ -647,7 +654,7 @@ button:disabled { cursor: default; }
 .lightbox {
   position: fixed; inset: 0; z-index: 90;
   display: grid; place-items: center; padding: 28px;
-  background: rgba(5, 6, 10, 0.82); backdrop-filter: blur(10px);
+  background: rgba(5, 6, 10, 0.88);
   cursor: zoom-out; animation: fadeIn 0.18s var(--ease);
 }
 .lightbox img { max-width: 92vw; max-height: 90vh; border-radius: 14px; box-shadow: 0 28px 80px rgba(0, 0, 0, 0.7); }
@@ -661,7 +668,9 @@ button:disabled { cursor: default; }
   color: var(--text);
   font: inherit; font-size: 15px; line-height: 1.6;
   padding: 3px 7px; margin-bottom: 12px; min-height: 38px; max-height: min(25dvh, 200px);
+  overflow-y: hidden;
 }
+.composer textarea.scrollable { overflow-y: auto; }
 .composer textarea::placeholder { color: var(--text-3); }
 .send-btn {
   height: 36px; flex: none; margin-left: auto;
@@ -832,11 +841,10 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
   position: fixed; inset: 0; z-index: 60;
   display: grid; grid-template-columns: minmax(0, 1fr); place-items: center;
   padding: 20px; outline: 0;
-  background: rgba(5, 6, 10, 0.62);
-  backdrop-filter: blur(4px);
-  animation: fadeIn 0.2s var(--ease);
+  background: rgba(5, 6, 10, 0.72);
+  animation: fadeIn 0.18s var(--ease);
 }
-[data-theme="light"] .modal-wrap { background: rgba(18, 20, 29, 0.36); }
+[data-theme="light"] .modal-wrap { background: rgba(18, 20, 29, 0.44); }
 .modal {
   width: min(620px, 100%);
   max-height: min(88dvh, 820px); overflow-wrap: anywhere;
@@ -981,11 +989,14 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
   padding: 10px 16px;
   font-family: var(--mono); font-size: 12px; line-height: 1.65;
   background: var(--code-bg);
+  contain: strict;
 }
 .log-row {
   display: flex; align-items: baseline; gap: 8px;
   padding: 3px 6px; border-radius: 7px;
   word-break: break-word;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 24px;
 }
 .log-row:hover { background: var(--card-hover); }
 .log-row time { color: var(--text-3); flex: none; font-variant-numeric: tabular-nums; }
@@ -1422,13 +1433,11 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
 @keyframes pop { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: none; } }
 @keyframes popRight { from { opacity: 0; transform: translate(10px, 8px) scale(0.98); } to { opacity: 1; transform: none; } }
 @keyframes messageArrival {
-  0% { opacity: 0; transform: translate3d(var(--bubble-enter-x, 0), 7px, 0) scale(.964); }
-  58% { opacity: 1; transform: translate3d(0, -1px, 0) scale(1.005); }
-  82% { opacity: 1; transform: translate3d(0, .4px, 0) scale(.998); }
-  100% { opacity: 1; transform: none; }
+  0% { opacity: var(--arrival-opacity, 0); transform: translate3d(0, var(--arrival-y, 10px), 0) scale(var(--arrival-scale, 0.986)); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 @keyframes messageContext {
-  from { opacity: .25; transform: translate3d(var(--bubble-enter-x, 0), 3px, 0); }
+  from { opacity: 0.35; transform: translate3d(0, 4px, 0); }
   to { opacity: 1; transform: none; }
 }
 @keyframes messageText {
@@ -1436,18 +1445,26 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
   to { opacity: 1; transform: none; }
 }
 @keyframes messageInk {
-  0% { opacity: 0; transform: translate3d(0, 2px, 0); mask-image: linear-gradient(var(--ink-direction), #000 0% 44%, transparent 55%); mask-size: var(--ink-size); mask-repeat: no-repeat; mask-position: var(--ink-start); }
-  25% { opacity: .82; }
-  100% { opacity: 1; transform: none; mask-image: linear-gradient(var(--ink-direction), #000 0% 44%, transparent 55%); mask-size: var(--ink-size); mask-repeat: no-repeat; mask-position: 0% 0%; }
+  0% { opacity: 0.15; transform: translate3d(0, 2px, 0); mask-position: var(--ink-start); }
+  35% { opacity: 0.95; }
+  100% { opacity: 1; transform: none; mask-position: 0% 0%; }
 }
 @keyframes messageBlock {
-  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+  from { opacity: 0; transform: translate3d(0, 3px, 0); }
   to { opacity: 1; transform: none; }
+}
+@keyframes typingIn {
+  from { opacity: 0; transform: translate3d(0, 8px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes typingOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0); max-height: 110px; }
+  to { opacity: 0; transform: translate3d(0, -4px, 0); max-height: 0; margin-top: 0; }
 }
 @keyframes rise { from { opacity: 0; transform: translate(var(--tx, 0), 8px); } to { opacity: 1; transform: translate(var(--tx, 0), 0); } }
 .jump { --tx: -50%; }
 @keyframes typing { 0%, 70%, 100% { opacity: .4; transform: translateY(0) scale(.92); } 35% { opacity: 1; transform: translateY(-3px) scale(1.08); } }
-@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@keyframes thinkingPulse { 0%, 100% { opacity: 0.52; } 50% { opacity: 1; } }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes blinkLed { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 @keyframes toastIn { from { opacity: 0; transform: translateY(-14px) scale(0.96); } to { opacity: 1; transform: none; } }
