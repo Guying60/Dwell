@@ -40,7 +40,27 @@ $menu.Items.Add("-") | Out-Null
 
 $miExit = $menu.Items.Add("关闭中枢与桥接")
 $miExit.Add_Click({
-  try { Invoke-RestMethod -Method Post -Uri "$Url/api/shutdown" -TimeoutSec 2 | Out-Null } catch {}
+  $choice = [System.Windows.Forms.MessageBox]::Show(
+    "确定关闭中枢与本地桥接？这会断开 QQ 连接并停止自动回复，不删除聊天记录。正在处理消息或授权时会拒绝关闭。",
+    "确认关闭中枢",
+    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+    [System.Windows.Forms.MessageBoxIcon]::Warning,
+    [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+  if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+  try {
+    $origin = ([Uri]$Url).GetLeftPart([UriPartial]::Authority)
+    $cfg = Invoke-RestMethod -Method Get -Uri "$origin/api/config" -TimeoutSec 3
+    $scope = @{ ownerQq = [long]$cfg.qq.owner_qq; groupId = [long]$cfg.qq.group_id }
+    $grant = Invoke-RestMethod -Method Post -Uri "$origin/api/control/confirm" -Headers @{ Origin = $origin; 'X-Qunxi-Action' = 'control-confirm' } -ContentType 'application/json' -Body (@{ action = 'shutdown'; scope = $scope } | ConvertTo-Json -Compress) -TimeoutSec 3
+    if (-not $grant.ok -or -not $grant.challenge) { throw '未取得关闭确认凭证' }
+    $result = Invoke-RestMethod -Method Post -Uri "$origin/api/shutdown" -Headers @{ Origin = $origin; 'X-Qunxi-Action' = 'control-shutdown' } -ContentType 'application/json' -Body (@{ challenge = $grant.challenge } | ConvertTo-Json -Compress) -TimeoutSec 3
+    if (-not $result.ok) { throw '中枢未确认关闭' }
+  } catch {
+    $message = '中枢未确认关闭，请在控制台检查是否仍有消息或授权正在处理。'
+    try { $detail = $_.ErrorDetails.Message | ConvertFrom-Json; if ($detail.error) { $message = [string]$detail.error } } catch {}
+    [System.Windows.Forms.MessageBox]::Show($message, '未关闭中枢', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    return
+  }
   $tray.Visible = $false
   $tray.Dispose()
   [System.Windows.Forms.Application]::Exit()

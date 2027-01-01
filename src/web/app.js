@@ -3,6 +3,7 @@ import { md } from './markdown.js';
 import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
 import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
 import { animateLiveBatch, contentRevealClass, replyingAgents } from './message-motion.js';
+import { runConfirmedControl } from './control-actions.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -1356,7 +1357,7 @@ function commands() {
     { k: '/pause', d: '紧急暂停自动回复', ic: 'pause' },
     { k: '/resume', d: '恢复自动回复', ic: 'play' },
     { k: '/hops ', d: '调整互聊轮数上限 (如 /hops 3)', short: '调整最大互聊轮数', ic: 'shield', label: '/hops <n>' },
-    { k: '/reset', d: '清空未读并重置轮数', ic: 'rotate' },
+    { k: '/reset', d: '发起重置确认，再输入 /reset confirm', short: '重置互聊轮数（需确认）', ic: 'rotate' },
   ];
   for (const [k, a] of agentsOf()) base.push({ k: `/call ${k}`, d: `点名让 ${a.display_name} 接话`, ic: 'megaphone' });
   return base;
@@ -2498,41 +2499,43 @@ function bind() {
     patchRouting({ proactive_bot_to_bot: e.target.checked }, e.target.checked ? '已允许 AI 主动接话' : '已关闭 AI 主动接话');
   $('#debounce').oninput = paintSlider;
   $('#debounce').onchange = (e) => patchRouting({ debounce_ms: Number(e.target.value) }, `消息防抖：${$('#debounceVal').textContent}`);
-  $('#exportBtn').onclick = () => {
-    const rows = S.transcript.filter((m) => m.role !== 'system');
-    if (!rows.length) return toast('当前没有可导出的聊天记录', 'warn');
-    const mdDoc = [
-      `# QQ 三人群聊记录（群 ${S.state?.qq?.group_id || ''}）`,
-      `导出时间：${fullTime(Date.now())}`,
-      '',
-      ...rows.map((m) => {
-        const imgs = (m.images || []).map((im) => `\n![${im.filename || '图片'}](${im.url})`).join('');
-        return `### ${m.senderName} · ${fullTime(m.timestamp)}\n${m.text || ''}${imgs}\n`;
-      }),
-    ].join('\n');
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([mdDoc], { type: 'text/markdown;charset=utf-8' }));
-    a.download = `qq-group-chat-${new Date().toISOString().slice(0, 10)}.md`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    toast(`已导出 ${rows.length} 条聊天记录`, 'ok');
+  $('#exportBtn').onclick = async () => {
+    const button = $('#exportBtn'), scope = composerScope(S.state?.qq);
+    if (!scope || !S.ready || S.sse !== 'open') return toast('当前群聊未连接，请稍后导出', 'warn');
+    button.disabled = true;
+    try {
+      const query = new URLSearchParams({ownerQq: String(scope.ownerQq), groupId: String(scope.groupId)});
+      const response = await fetch(`/api/history/export?${query}`, { headers: {'X-Qunxi-Action':'history-export'}, cache: 'no-store' });
+      if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.error || `HTTP ${response.status}`); }
+      const blob = await response.blob();
+      const count = response.headers.get('X-Qunxi-Export-Count');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `qq-group-${scope.groupId}-${new Date().toISOString().slice(0, 10)}.md`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      toast(`已导出${count == null ? '完整聊天记录' : ` ${count} 条完整聊天记录`}（图片为本地链接）`, 'ok', 5000);
+    } catch(err) { toast(`导出失败：${err.message}`, 'err'); }
+    finally { button.disabled = false; }
   };
-  $('#clearChatBtn').onclick = () => {
-    if (!confirm('确定清空当前群聊的历史记录吗？首次迁移时保留的旧版备份不会被删除。')) return;
-    post('/api/setup/action', { action: 'clear_chat' })
-      .then(() => { resetHistory([], false); toast('已清空聊天记录', 'ok'); })
-      .catch((err) => toast(`清空失败：${err.message}`, 'err'));
+  let dangerousActionPending = false;
+  const confirmedControl = async (action) => {
+    if (dangerousActionPending || !S.ready || S.sse !== 'open') return toast('当前中枢未就绪，请稍后再试', 'warn');
+    const buttons = ['clearChatBtn','resetBtn','shutdownBtn'].map(id => $('#' + id));
+    dangerousActionPending = true;
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      const result = await runConfirmedControl(action, {...S.state, transcript: S.transcript}, {confirm: text => window.confirm(text), post});
+      if (result.cancelled) return;
+      if (action === 'clear') toast('已清空聊天记录', 'ok'); // Let the authoritative versioned SSE snapshot clear the view.
+      else if (action === 'reset') toast('已重置互聊轮数与未读队列', 'ok');
+      else toast('已确认关闭中枢与本地桥接，可关闭此标签页', 'warn', 6000);
+    } catch(err) { toast(`操作未执行：${err.message}`, 'warn', 6000); }
+    finally { dangerousActionPending = false; buttons.forEach(b => { b.disabled = false; }); }
   };
-  $('#resetBtn').onclick = () =>
-    post('/api/action', { action: 'reset' })
-      .then(() => toast('已重置互聊轮数与未读队列', 'ok'))
-      .catch((err) => toast(`重置失败：${err.message}`, 'err'));
-  $('#shutdownBtn').onclick = () => {
-    if (!confirm('确定关闭 QQ 三人 Agent 小群中枢及本地桥接服务吗？')) return;
-    post('/api/shutdown', {})
-      .then(() => toast('中枢与本地桥接已关闭，可关闭此标签页', 'warn', 6000))
-      .catch((err) => toast(`关闭失败：${err.message}`, 'err'));
-  };
+  $('#clearChatBtn').onclick = () => confirmedControl('clear');
+  $('#resetBtn').onclick = () => confirmedControl('reset');
+  $('#shutdownBtn').onclick = () => confirmedControl('shutdown');
   $('#healthBtn').onclick = () => checkHealth(false);
   $('#startBridgesBtn').onclick = () =>
     post('/api/bridges', {})

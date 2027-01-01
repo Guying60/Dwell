@@ -404,8 +404,19 @@ test('end-to-end: dual NapCat dedup, 3-way banter, anti-loop circuit breaker, [P
   assert.equal(ncMuse.sentGroupMsgs.at(-1).text, '玛，提醒你该喝水啦！');
   await waitUntil(() => ncGemini.sentGroupMsgs.length === 2, 'step8 proactive gemini chime-in');
 
-  // 9. Shutdown endpoint triggers onShutdown callback cleanly
-  const sdRes = await fetch(`http://127.0.0.1:${hubPort}/api/shutdown`, { method: 'POST' }).then((r) => r.json());
+  // 9. Explicit local confirmation permits one clean shutdown after the round finishes.
+  await waitUntil(() => !orchestrator.extensionReloadBlocker(), 'step9 idle');
+  const controlBase = 'http://127.0.0.1:' + hubPort;
+  const confirmed = await fetch(controlBase + '/api/control/confirm', {
+    method: 'POST', headers: {'Content-Type':'application/json', 'X-Qunxi-Action':'control-confirm', Origin:controlBase},
+    body: JSON.stringify({action:'shutdown',scope:{ownerQq:config.qq.owner_qq,groupId:config.qq.group_id}})
+  });
+  assert.equal(confirmed.status, 200);
+  const {challenge} = await confirmed.json();
+  const sdRes = await fetch(controlBase + '/api/shutdown', {
+    method: 'POST', headers: {'Content-Type':'application/json', 'X-Qunxi-Action':'control-shutdown', Origin:controlBase},
+    body: JSON.stringify({challenge})
+  }).then(r=>r.json());
   assert.equal(sdRes.ok, true);
   await waitUntil(() => shutdownCalled, 'step9 shutdown callback');
 });

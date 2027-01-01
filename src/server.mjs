@@ -1,11 +1,12 @@
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAutoStartEnabled, isAutoStartSupported, setAutoStartEnabled } from './autostart.mjs';
 import { AvatarStore, isValidQqNumber } from './avatar-store.mjs';
 import { ConfigStore } from './config-store.mjs';
+import { streamHistoryExport } from './history-export.mjs';
 import { logger } from './logger.mjs';
 import { SetupService } from './setup-service.mjs';
 import { SimulationLedger, SIMULATION_TTL_MS, validSimulationId } from './simulation-ledger.mjs';
@@ -187,11 +188,39 @@ export function createHubServer({
   onShutdown = null,
   onEnableDockerBind = null,
   simulationLedgerPath = null,
+  controlNow = Date.now,
 }) {
   const store = configStore || new ConfigStore({ config, configPath });
   const cfg = store.config;
   const simulateLedger = new SimulationLedger(simulationLedgerPath);
   const pendingSimulation = new Set();
+  const controlChallenges = new Map();
+  let shutdownRequested = false;
+  const CONTROL_TTL = 60000;
+  const controlActions = new Set(['clear','reset','shutdown']);
+  const actionBlocker = action => {
+    if (shutdownRequested) return '中枢正在关闭';
+    if (pendingSimulation.size) return '正在接收网页消息，请等待消息接收状态确认';
+    return typeof orchestrator.controlActionBlocker === 'function'
+      ? orchestrator.controlActionBlocker(action)
+      : orchestrator.extensionReloadBlocker?.() || null;
+  };
+  const exactKeys = (obj, keys) => Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) &&
+    Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj,k)));
+  const pruneChallenges = () => {
+    for (const [token, record] of controlChallenges) if (record.expires <= controlNow()) controlChallenges.delete(token);
+  };
+  function requireControl(req, action, body, keys) {
+    if (!isLocalActionRequest(req, 'control-' + action)) throw new HttpError(403, '仅允许本机同源控制台执行已确认操作');
+    if (!exactKeys(body, keys) || !validSimulationId(body.challenge)) throw new HttpError(400, '缺少有效的一次性确认凭证');
+    pruneChallenges();
+    const record = controlChallenges.get(body.challenge);
+    if (!record || record.action !== action || record.origin !== req.headers.origin ||
+        record.ownerQq !== cfg.qq.owner_qq || record.groupId !== cfg.qq.group_id) throw new HttpError(409, '确认已失效、已使用或归属变化，请重新确认');
+    controlChallenges.delete(body.challenge);
+    const blocker = actionBlocker(action);
+    if (blocker) throw new HttpError(409, blocker);
+  }
   const avatars = avatarStore || new AvatarStore(null);
   const sseClients = new Map(); // res -> { compact: boolean, keepAlive: Timeout }
   let listenersAttached = false;
@@ -237,8 +266,11 @@ export function createHubServer({
 
   const buildState = (state = orchestrator.getState()) => {
     const bridgeProcs = bridgeManager ? bridgeManager.getStatus() : {};
+    const pendingBlocker = shutdownRequested ? '中枢正在关闭' : pendingSimulation.size ? '正在接收网页消息，请等待消息接收状态确认' : null;
+    const controlBlockers = Object.fromEntries([...controlActions].map(action => [action, pendingBlocker || state.runtime?.control_blockers?.[action] || null]));
     return {
       ...state,
+      runtime: { ...state.runtime, control_blockers: controlBlockers },
       avatars: buildAvatarsState(),
       bridge_procs: bridgeProcs,
       setup: setup.getStatus(bridgeProcs),
@@ -299,6 +331,12 @@ export function createHubServer({
 
   attachListeners();
 
+  async function readActionBody(req, maxBytes) {
+    const body = await readJsonBody(req, maxBytes);
+    if (shutdownRequested) throw new HttpError(409, '中枢正在关闭');
+    return body;
+  }
+
   async function handleRequest(req, res) {
     if (!cfg.server.allow_remote_http && !isLoopbackAddress(req.socket.remoteAddress)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden: local access only' });
@@ -315,6 +353,7 @@ export function createHubServer({
 
     const { method } = req;
     const { pathname } = url;
+    if (shutdownRequested && method === 'POST') throw new HttpError(409, '中枢正在关闭');
 
     if (method === 'GET' && !pathname.startsWith('/api/')) {
       const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
@@ -358,7 +397,7 @@ export function createHubServer({
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req, 8 * 1024 * 1024);
+        const body = await readActionBody(req, 8 * 1024 * 1024);
         let qqAvailable = null;
         if (body.dataUrl) {
           avatars.setCustomAvatar(role, body.dataUrl);
@@ -516,7 +555,7 @@ export function createHubServer({
     }
 
     if (method === 'POST' && pathname === '/api/approvals/respond') {
-      const body = await readJsonBody(req);
+      const body = await readActionBody(req);
       const optionIndex =
         body.optionIndex !== undefined && body.optionIndex !== null && body.optionIndex !== ''
           ? Number(body.optionIndex)
@@ -533,6 +572,16 @@ export function createHubServer({
         clickedLabel: result.clickedLabel,
         approvals: orchestrator.approvals.list(),
       });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/history/export') {
+      if (!isLocalReadRequest(req, 'history-export')) throw new HttpError(403, '仅允许本机同源控制台导出群聊历史');
+      const owner = url.searchParams.get('ownerQq'), group = url.searchParams.get('groupId');
+      if (!/^\d+$/.test(owner || '') || !/^\d+$/.test(group || '')) throw new HttpError(400, '缺少历史记录归属');
+      const scope = { ownerQq: Number(owner), groupId: Number(group) };
+      validateSimulationScope(scope, cfg);
+      await streamHistoryExport(res, orchestrator.transcriptStore, scope, new URL(`http://${req.headers.host}`).origin);
       return;
     }
 
@@ -573,11 +622,14 @@ export function createHubServer({
     }
 
     if (method === 'POST' && pathname === '/api/simulate') {
-      const body = await readJsonBody(req, 16 * 1024 * 1024);
+      const body = await readActionBody(req, 16 * 1024 * 1024);
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, '无效消息请求');
       const text = String(body.text || '').trim();
       const rawImgs = Array.isArray(body.images) ? body.images : [];
       const clientMessageId = body.clientMessageId;
+      // Legacy simulated messages are accepted for compatibility, but may not
+      // impersonate an owner issuing dangerous two-step reset commands.
+      if (clientMessageId === undefined && /^\/reset(?:\s|$)/i.test(text)) throw new HttpError(403, '网页重置指令必须从本机同源控制台提交');
       let receipt = null, scope, createdAt, fingerprint;
       if (clientMessageId !== undefined) {
         if (!isLocalActionRequest(req, 'simulate-message')) throw new HttpError(403, '仅允许本机同源控制台提交带消息编号的请求');
@@ -638,14 +690,17 @@ export function createHubServer({
         });
         sendJson(res, 200, { ok: true, id, images: savedImages, ...(receipt ? { clientMessageId, accepted: true, state: 'accepted' } : {}) });
       } finally {
-        if (receipt) pendingSimulation.delete(clientMessageId);
+        if (receipt) {
+          pendingSimulation.delete(clientMessageId);
+          broadcastState();
+        }
       }
       return;
     }
 
     if (method === 'POST' && pathname === '/api/messages/retry') {
       if (!isLocalActionRequest(req, 'retry-message')) throw new HttpError(403, '仅允许本机同源控制台重试消息');
-      const body = await readJsonBody(req);
+      const body = await readActionBody(req);
       if (!body || Object.keys(body).length !== 3 || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(body.id || '') || !['muse', 'gemini'].includes(body.agent) || !Number.isSafeInteger(body.attempt) || body.attempt < 0) throw new HttpError(400, '无效的消息重试请求');
       try { sendJson(res, 200, orchestrator.retryOwnerMessage(body.id, body.agent, body.attempt)); }
       catch (err) { throw new HttpError(409, err.message); }
@@ -653,7 +708,7 @@ export function createHubServer({
     }
 
     if (method === 'POST' && pathname === '/api/ping') {
-      const { agent } = await readJsonBody(req);
+      const { agent } = await readActionBody(req);
       const b = bridges[agent];
       if (!b) throw new HttpError(400, `未知 Agent: ${agent}`);
       const result = await b.testConnection();
@@ -665,7 +720,7 @@ export function createHubServer({
     if (method === 'POST' && pathname === '/api/bridge/reload-extension') {
       // Docker reverse WS needs an all-interface listener, but extension reload is a local UI action only.
       if (!isLocalActionRequest(req, 'reload-extension')) throw new HttpError(403, '仅允许本机同源控制台重载浏览器扩展');
-      const body = await readJsonBody(req);
+      const body = await readActionBody(req);
       if (!body || Object.keys(body).length !== 1 || !['muse', 'gemini'].includes(body.agent)) throw new HttpError(400, '仅支持内置 Muse / Gemini 扩展');
       const key = body.agent;
       const bridge = bridges[key];
@@ -690,7 +745,7 @@ export function createHubServer({
     }
 
     if (method === 'POST' && pathname === '/api/config') {
-      const body = await readJsonBody(req);
+      const body = await readActionBody(req);
       store.validatePatch(body);
       const assertScopeIdle = () => {
         const changingScope = (body.qq?.group_id !== undefined && Number(body.qq.group_id) !== cfg.qq.group_id) ||
@@ -706,7 +761,10 @@ export function createHubServer({
       }
       const previousOwner = cfg.qq.owner_qq, previousGroup = cfg.qq.group_id;
       store.applyPatch(body);
-      if (cfg.qq.owner_qq !== previousOwner || cfg.qq.group_id !== previousGroup) orchestrator.historyScopeChanged({ ownerQq: previousOwner, groupId: previousGroup });
+      if (cfg.qq.owner_qq !== previousOwner || cfg.qq.group_id !== previousGroup) {
+        controlChallenges.clear();
+        orchestrator.historyScopeChanged({ ownerQq: previousOwner, groupId: previousGroup });
+      }
       store.save();
       bridgeManager?.refreshConfig(cfg);
       orchestrator.startProactivePollers();
@@ -718,9 +776,32 @@ export function createHubServer({
       return;
     }
 
+    if (method === 'POST' && pathname === '/api/control/confirm') {
+      if (!isLocalActionRequest(req, 'control-confirm')) throw new HttpError(403, '仅允许本机同源控制台确认操作');
+      const body = await readActionBody(req);
+      if (!exactKeys(body, ['action','scope']) || !controlActions.has(body.action) || !exactKeys(body.scope, ['ownerQq','groupId'])) throw new HttpError(400, '无效确认请求');
+      validateSimulationScope(body.scope, cfg);
+      if (body.action === 'shutdown' && !onShutdown) throw new HttpError(409, '当前中枢不支持网页退出');
+      const blocker = actionBlocker(body.action);
+      if (blocker) throw new HttpError(409, blocker);
+      pruneChallenges();
+      for (const [token, record] of controlChallenges) {
+        if (record.action === body.action && record.origin === req.headers.origin &&
+            record.ownerQq === cfg.qq.owner_qq && record.groupId === cfg.qq.group_id) controlChallenges.delete(token);
+      }
+      if (controlChallenges.size >= 32) throw new HttpError(409, '确认请求过多，请稍后重新确认');
+      const challenge = randomUUID();
+      controlChallenges.set(challenge, { action: body.action, origin: req.headers.origin, ownerQq: cfg.qq.owner_qq,
+        groupId: cfg.qq.group_id, expires: controlNow() + CONTROL_TTL });
+      sendJson(res, 200, { ok: true, challenge });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/setup/action') {
-      const { action } = await readJsonBody(req);
+      const body = await readActionBody(req);
+      const { action } = body || {};
       if (action === 'clear_chat') {
+        requireControl(req, 'clear', body, ['action','challenge']);
         orchestrator.clearTranscript();
         sendJson(res, 200, { ok: true });
         return;
@@ -731,7 +812,7 @@ export function createHubServer({
     }
 
     if (method === 'POST' && pathname === '/api/routing') {
-      const body = await readJsonBody(req);
+      const body = await readActionBody(req);
       orchestrator.updateRouting(body);
       store.save();
       sendJson(res, 200, { ok: true, state: buildState() });
@@ -745,15 +826,21 @@ export function createHubServer({
     }
 
     if (method === 'POST' && pathname === '/api/shutdown' && onShutdown) {
-      logger.info('http', '收到前端退出请求，准备关闭中枢');
+      const body = await readActionBody(req);
+      requireControl(req, 'shutdown', body, ['challenge']);
+      shutdownRequested = true;
+      controlChallenges.clear();
+      orchestrator.beginControlledShutdown?.();
+      logger.info('http', '收到已确认的前端退出请求，准备关闭中枢');
       sendJson(res, 200, { ok: true });
       setTimeout(onShutdown, 120);
       return;
     }
 
     if (method === 'POST' && pathname === '/api/action') {
-      const body = await readJsonBody(req);
-      if (body.action === 'reset') {
+      const body = await readActionBody(req);
+      if (body?.action === 'reset') {
+        requireControl(req, 'reset', body, ['action','challenge']);
         orchestrator.resetConversation();
         sendJson(res, 200, { ok: true });
         return;

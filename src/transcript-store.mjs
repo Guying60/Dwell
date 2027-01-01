@@ -33,6 +33,7 @@ export class TranscriptStore {
         CREATE INDEX IF NOT EXISTS history_scope ON history(owner, group_id, seq);
         CREATE INDEX IF NOT EXISTS history_delivery ON history(owner, group_id, delivery_id) WHERE delivery_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS history_pending ON history(pending, seq) WHERE pending = 1;
+        CREATE INDEX IF NOT EXISTS history_scope_pending ON history(owner, group_id) WHERE pending = 1;
         CREATE TABLE IF NOT EXISTS history_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS history_versions (
           owner INTEGER NOT NULL, group_id INTEGER NOT NULL, version INTEGER NOT NULL,
@@ -45,6 +46,7 @@ export class TranscriptStore {
       this._before = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?');
       this._find = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND delivery_id = ?');
       this._pending = this.db.prepare('SELECT seq, entry FROM history WHERE pending = 1 AND seq > ? ORDER BY seq ASC LIMIT 100');
+      this._sendingInScope = this.db.prepare("SELECT 1 FROM history h WHERE owner = ? AND group_id = ? AND pending = 1 AND EXISTS (SELECT 1 FROM json_each(h.entry, '$.deliveries') d WHERE CASE WHEN d.type = 'object' THEN json_extract(d.value, '$.state') END = 'sending') LIMIT 1");
       this._version = this.db.prepare('SELECT version FROM history_versions WHERE owner = ? AND group_id = ?');
       this._migrate();
     } catch (err) { this.db.close(); this._closed = true; throw err; }
@@ -125,6 +127,40 @@ export class TranscriptStore {
     return this._read(Math.max(1, Math.min(PAGE_LIMIT, Number(limit) || 80)), before);
   }
 
+  // A bounded, forward-only export snapshot. New appends beyond the first high
+  // water mark are ignored; a scope switch or clear aborts rather than mixing
+  // or silently truncating conversations.
+  exportEntries(scope) {
+    const { ownerQq, groupId } = scope;
+    const version = this._version.get(ownerQq, groupId)?.version ?? 0;
+    const assertCurrent = () => {
+      const current = this._scope();
+      if (current.ownerQq !== ownerQq || current.groupId !== groupId ||
+          (this._version.get(ownerQq, groupId)?.version ?? 0) !== version) {
+        throw new Error('History changed during export');
+      }
+    };
+    assertCurrent();
+    const high = this._latest.get(ownerQq, groupId, 1)?.seq ?? 0;
+    const batch = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?');
+    const decode = row => this._decode(row);
+    return (async function* () {
+      let after = 0;
+      while (after < high) {
+        assertCurrent();
+        const rows = batch.all(ownerQq, groupId, after, high, PAGE_LIMIT);
+        if (!rows.length) break;
+        for (const row of rows) {
+          assertCurrent();
+          after = row.seq;
+          yield decode(row);
+        }
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assertCurrent();
+    })();
+  }
+
   append(entry) {
     if (this._closed) throw new Error('Transcript is closed');
     return this._append(entry, this._scope());
@@ -134,6 +170,11 @@ export class TranscriptStore {
     const { ownerQq, groupId } = this._scope();
     const row = this._find.get(ownerQq, groupId, id);
     return row ? this._decode(row) : undefined;
+  }
+
+  hasSendingInScope() {
+    const { ownerQq, groupId } = this._scope();
+    return Boolean(this._sendingInScope.get(ownerQq, groupId));
   }
 
   *pendingEntries() {

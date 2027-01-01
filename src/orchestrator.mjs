@@ -122,6 +122,9 @@ export class GroupOrchestrator extends EventEmitter {
     this._turnQueues = {};
     this._thinkingCounts = {};
     this._activeTurnWork = 0;
+    this._activeIncoming = 0;
+    this._controlShutdownPending = false;
+    this._resetConfirmation = null;
     for (const k of this.agentKeys) {
       this.unread[k] = [];
       this.lastSeenPolledText[k] = null;
@@ -344,7 +347,7 @@ export class GroupOrchestrator extends EventEmitter {
   // A model may have finished while its reply is still being sent to QQ. Track the
   // whole queued turn (and approval follow-up), not only the model thinking flag.
   async _withTurnWork(work) {
-    if (this._stopped) return;
+    if (this._stopped || this._controlShutdownPending) return;
     if (this._activeTurnWork++ === 0) this._emitEvent('state', this.getState());
     try { return await work(); }
     finally {
@@ -356,12 +359,35 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   extensionReloadBlocker() {
-    if (this._stopped) return '中枢正在关闭';
-    if (this._debounceTimer || this._pendingHumanMentions.size || this._activeTurnWork || Object.values(this.bridges).some(b => b?.isBusy)) {
-      return '群聊正在处理消息或发送回复，请等待本轮完成';
+    return this.controlActionBlocker('reload');
+  }
+
+  controlActionBlocker(action, { incomingAllowance = 0 } = {}) {
+    if (this._stopped || this._controlShutdownPending) return '中枢正在关闭';
+    if (this._activeIncoming > incomingAllowance || this._activeTurnWork ||
+        Object.values(this._thinkingCounts).some(n => n > 0) ||
+        Object.values(this.bridges).some(b => b?.isBusy || b?.isReloadingExtension)) {
+      return '群聊正在处理消息、发送回复或重载插件，请等待本轮完成';
     }
     if (this.approvals.list().length) return '还有待处理的 Agent 授权，请先完成审批';
-    return null;
+    // Durable sending without a terminal receipt is still in flight even if a volatile flag was lost.
+    // Historical terminal unknown rows are never replayed, and must not permanently disable controls.
+    if (this.transcriptStore.hasSendingInScope()) return '还有未完成的消息发送，请等待送达状态确认';
+    return action === 'reset' ? null : this._queuedDispatchBlocker() || (action === 'clear' ? this._unreadClearBlocker() : null);
+  }
+
+  _queuedDispatchBlocker() {
+    return this._debounceTimer || this._pendingHumanMentions.size ? '群聊还有等待调度的消息，请等待本轮完成，或先暂停再操作' : null;
+  }
+
+  _unreadClearBlocker() {
+    // Clearing history would orphan references in unread queues. Let the owner
+    // explicitly choose the separate reset operation before deleting those records.
+    return Object.values(this.unread).some(items => items.length) ? '当前仍有未读上下文，请先重置互聊轮数与未读队列，再清空历史' : null;
+  }
+
+  beginControlledShutdown() {
+    this._controlShutdownPending = true;
   }
 
   stop() {
@@ -384,6 +410,7 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   historyScopeChanged(previousScope) {
+    this._resetConfirmation = null;
     // The HTTP scope change is rejected while turns are active. Persist abandoned old
     // queued rows as not-sent without modifying any unrelated historical scope.
     for (const entry of this.transcriptStore.pendingEntries()) {
@@ -409,6 +436,8 @@ export class GroupOrchestrator extends EventEmitter {
 
   getState() {
     const history = this.transcriptStore.page();
+    const resetBlocker = this.controlActionBlocker('reset');
+    const normalBlocker = resetBlocker || this._queuedDispatchBlocker();
     const agents = {};
     for (const k of this.agentKeys) {
       agents[k] = {
@@ -435,7 +464,8 @@ export class GroupOrchestrator extends EventEmitter {
       runtime: {
         bot_hops: this.botHops,
         conversation_epoch: this.conversationEpoch,
-        extension_reload_blocker: this.extensionReloadBlocker(),
+        extension_reload_blocker: normalBlocker,
+        control_blockers: { clear: normalBlocker || this._unreadClearBlocker(), reset: resetBlocker, shutdown: normalBlocker },
       },
       approvals: this.approvals.list(),
       transcript: history.entries,
@@ -573,7 +603,17 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   async handleIncomingGroupMessage(evt) {
-    if (this._stopped) return;
+    if (this._stopped || this._controlShutdownPending) return;
+    this._activeIncoming += 1;
+    try { return await this._handleIncomingGroupMessage(evt); }
+    finally {
+      this._activeIncoming -= 1;
+      if (!this._stopped && !this._controlShutdownPending) this._emitEvent('state', this.getState());
+    }
+  }
+
+  async _handleIncomingGroupMessage(evt) {
+    if (this._stopped || this._controlShutdownPending) return;
     const originalOwner = this.config.qq.owner_qq, originalGroup = this.config.qq.group_id;
     if (Number(evt.groupId) !== originalGroup) return;
     const rawImages = Array.isArray(evt.images) ? evt.images : [];
@@ -589,7 +629,7 @@ export class GroupOrchestrator extends EventEmitter {
     }
 
     const images = await this._normalizeIncomingImages(rawImages);
-    if (this._stopped || originalGroup !== this.config.qq.group_id || originalOwner !== this.config.qq.owner_qq) return;
+    if (this._stopped || this._controlShutdownPending || originalGroup !== this.config.qq.group_id || originalOwner !== this.config.qq.owner_qq) return;
     const senderName = this._resolveSenderName(senderRole, evt.senderName);
 
     // Alt QQ account sent a message externally (not via orchestrator)
@@ -1063,8 +1103,26 @@ export class GroupOrchestrator extends EventEmitter {
       this.updateRouting({ paused: false });
       reply = '[中枢] 已恢复群聊自动响应。';
     } else if (cmd === '/reset') {
-      this.resetConversation();
-      reply = '[中枢] 已重置互聊轮数与未读队列。';
+      const binding = { ownerQq: this.config.qq.owner_qq, groupId: this.config.qq.group_id, source: isSimulated ? 'web' : 'qq' };
+      if (parts.length === 1) {
+        this._resetConfirmation = { ...binding, expires: Date.now() + 60000 };
+        reply = '[中枢] 重置将清空未读队列及互聊轮数（不删除历史）。请在同一来源 60 秒内发送 /reset confirm 确认。';
+      } else if (parts.length === 2 && arg.toLowerCase() === 'confirm') {
+        const prior = this._resetConfirmation;
+        if (!prior || prior.expires <= Date.now() || prior.ownerQq !== binding.ownerQq || prior.groupId !== binding.groupId || prior.source !== binding.source) {
+          reply = '[中枢] 重置确认不存在、已过期或来源不一致，请先发送 /reset。';
+        } else {
+          this._resetConfirmation = null;
+          const blocker = this.controlActionBlocker('reset', { incomingAllowance: 1 });
+          if (blocker) reply = '[中枢] 未重置：' + blocker + '。需要取消后续排队时，也可先暂停；空闲后重新确认。';
+          else {
+            this.resetConversation();
+            reply = '[中枢] 已重置互聊轮数与未读队列。';
+          }
+        }
+      } else {
+        reply = '[中枢] 用法：先发送 /reset，再发送 /reset confirm。';
+      }
     } else if (cmd === '/hops' && arg != null && !Number.isNaN(Number(arg))) {
       const n = Math.max(0, Math.min(20, Math.floor(Number(arg))));
       this.updateRouting({ max_bot_hops: n });
