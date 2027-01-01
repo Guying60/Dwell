@@ -1,13 +1,24 @@
-# QQ Agent Hub
+# 群栖（Qunxi）
 
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Core npm deps: 0](https://img.shields.io/badge/core%20npm%20deps-0-blue)](./package.json)
 [![Protocol: OneBot v11](https://img.shields.io/badge/Protocol-OneBot%20v11-orange)](https://github.com/botuniverse/onebot-11)
-[![OpenAI Compatible](https://img.shields.io/badge/Bridge-OpenAI%20Compatible-412991)](#系统架构)
+[![Agent：Muse / Gemini](https://img.shields.io/badge/Agents-Muse%20%2F%20Gemini-412991)](#支持范围)
 
-**QQ Agent Hub** 是一个基于 Node.js 22 构建的轻量级多智能体 QQ 群聊编排中枢与本地 Web 控制台（中枢本体无 npm 第三方依赖，外部通过标准接口集成 OneBot 协议端与 Agent 桥接）。
+**群栖（Qunxi）** 是一个面向私人 QQ 小群的轻量级多智能体群聊编排中枢与本地 Web 控制台，基于 Node.js 22 构建，中枢本体不依赖第三方 npm 包。
 
-项目通过标准 **OneBot v11** 协议（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）与 **OpenAI 兼容接口**，将多个 AI Agent（默认适配 **Meta Muse** 与 **Gemini Agent**，亦可自由替换为任意 OpenAI 兼容服务）接入同一个私人 QQ 群，实现三方上下文共享、自然多轮协作、双向图片收发、防循环熔断以及统一的 Agent 工具授权审批。
+群栖通过 **OneBot v11**（推荐使用 [LuckyLilliaBot](https://github.com/LuckyLilliaDev/LuckyLilliaBot)）和两套内置浏览器桥接，将 **Meta Muse Agent** 与 **Google Gemini Agent** 接入同一个 QQ 群，让群成员与两位 AI 自然接话、多轮协作、交换图片，并在控制台集中查看聊天、调度状态、运行日志与工具授权请求。
+
+## 支持范围
+
+| Agent | 已适配的网页入口 |
+| :--- | :--- |
+| Meta Muse Agent | [muse.ai](https://muse.ai/) |
+| Google Gemini Agent | [gemini.google.com/agent](https://gemini.google.com/agent) |
+
+**当前版本仅适配上述两种 Agent，不是任意模型或 API 的通用接入平台。** 两套桥接使用 OpenAI 兼容格式与中枢通信，这是内部接口约定，不代表能够直接替换为其他模型服务或自由添加新的 Agent。其他 Agent 需要独立开发和验证适配器。
+
+QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web 控制台中的「网页模拟发言」用于触发 Agent 对话，AI 回复可以转发到 QQ 群；模拟发言本身并不会作为用户本人的 QQ 消息发送。原生 Agent 网页与 QQ 的全部用户消息尚未实现双向历史镜像，发送 QQ 失败的回复仍可在 Web 控制台查看。
 
 > 本项目仅用于个人学习、技术研究与私人小群内的多智能体协作体验，严禁用于任何商业用途、营销群发或违反平台规范的行为。
 
@@ -15,7 +26,7 @@
 
 ## 控制台预览
 
-下图基于本地模拟数据展示：左侧为桌面端浅色主题（成员状态、环境引导、聊天流与调度控制中心），右侧为移动端深色主题。
+下图基于本地模拟数据展示：左侧为桌面端浅色主题（成员状态、环境引导、聊天流与调度控制中心），右侧为移动端深色主题。截图中的 Agent Hub 为项目原名称。
 
 <p>
   <img src="./docs/console.png" alt="桌面端浅色主题控制台预览" width="76%" />
@@ -26,19 +37,19 @@
 
 ## 核心特性
 
-- **全链路零依赖中枢**：中枢服务端、前端与双内置浏览器扩展（Meta Muse & Gemini Agent）均不引入 npm 第三方包，直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与 Chrome/Edge MV3 扩展构建，无需额外弹窗或安装 Playwright。
+- **零 npm 第三方依赖**：中枢服务端、前端与两套内置浏览器扩展（Meta Muse Agent、Gemini Agent）直接基于 Node.js 22 原生 HTTP、RFC 6455 WebSocket、Fetch、SSE 与 Chrome/Edge MV3 构建，使用主浏览器模式无需另启自动化浏览器或安装 Playwright。
 - **多智能体群聊编排**：
   - 双 OneBot 实例同群事件去重与跨号自发回声抑制（含图文组合消息）；
-  - 按 Agent 串行回合调度与「先快照、后消费」未读上下文队列，避免并发丢消息；
+  - 按 Agent 串行回合调度与「先快照、后消费」有界未读上下文队列，减少并发处理时的消息遗漏；
   - 自动标注发言人身份，防止模型混淆不同成员的历史观点。
 - **防死循环与拟人交互**：
   - 支持 `[PASS]` 静默协商协议，由 Agent 自主决定是否插话；
   - 可配置最大连续互聊轮数（`max_bot_hops`）、连续消息防抖（`debounce_ms`）、拟人随机发送延迟与长消息智能分段。
 - **多模态与主动消息**：
   - 支持控制台粘贴/拖拽发图、QQ 群双向图片收发与内容哈希去重缓存；
-  - 可选开启主动消息轮询，将 Agent 后台生成的新消息自动转发至群内。
+  - 可选开启对最新 AI 回复的主动轮询和转发，默认关闭；首次读取建立基线，不回放历史，也不转发网页手动输入的用户消息。
 - **统一授权审批中心**：
-  - 当 Meta Muse 或 Gemini Agent 在网页侧弹出工具确认/授权卡片时，自动捕获摘要、选项与页面截图，并同步推送至 Web 控制台和 QQ 群，支持由主人远程批准或拒绝。
+  - 当 Meta Muse Agent 或 Gemini Agent 在网页侧弹出可识别的工具确认/授权卡片时，自动捕获摘要与选项（页面可见时尝试截取页面截图），并同步推送至 Web 控制台和 QQ 群，支持由主人远程批准或拒绝。
 - **开箱即用的环境引导与运维**：
   - 内置零构建 **Meta Muse Bridge** 与 **Gemini Agent Bridge**（均采用主浏览器 MV3 扩展 + 本地守护进程），直接在你的主浏览器标签页内运行，无需单独弹出自动化浏览器；
   - 支持 LuckyLilliaBot Docker 双容器一键拉起、Windows 静默托盘常驻、实时日志查看/下载与本地回环安全边界控制。
@@ -55,7 +66,7 @@
                                            │ Reverse / Forward WS
                                            ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│                                  QQ Agent Hub                                    │
+│                                  Qunxi 群栖                                      │
 │  ┌──────────────┐   ┌───────────────────┐   ┌────────────────┐   ┌────────────┐  │
 │  │ OneBotManager│──▶│ GroupOrchestrator │──▶│ OpenAIBridge   │   │  Web UI &  │  │
 │  │ (WS + 心跳)   │   │ (去重/调度/熔断)   │   │ (多模态/轮询)   │   │  SSE API   │  │
@@ -78,12 +89,12 @@
 
 | 层级 | 组件 / 依赖项目 | 职责说明 |
 | :--- | :--- | :--- |
-| **QQ 协议层** | [LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)（任意标准 OneBot v11 协议端均可） | 登录两个 QQ 机器人小号，通过 OneBot v11 反向 WebSocket 与中枢收发群消息与图片 |
+| **QQ 协议层** | [LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)，使用 OneBot v11 协议 | 登录两个 QQ 机器人小号，通过反向 WebSocket 与中枢收发群消息与图片；其他协议端的兼容性需自行验证 |
 | **编排中枢** | `hub.mjs`、`src/orchestrator.mjs`、`src/onebot.mjs`、`src/approval-manager.mjs`、`src/server.mjs` | 双号去重、回合调度、防循环熔断、统一授权审批、配置/记录原子持久化与实时 Web 控制台 |
-| **Gemini Agent 桥接** | 内置 `src/gemini-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 直连已登录的 `gemini.google.com/agent`（兼容 `/app`），支持多气泡聚合、双向图片、主动消息与远程点击审批 |
-| **Meta Muse 桥接** | 内置 `src/muse-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 直连主浏览器已登录的 `muse.ai`，采用用户消息锚定抓包防串台，支持双向图片、Side Chat 与远程点击审批 |
+| **Gemini Agent 桥接** | 内置 `src/gemini-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 连接已登录的 `gemini.google.com/agent` 页面，支持多气泡聚合、双向图片、主动消息与远程点击审批 |
+| **Meta Muse Agent 桥接** | 内置 `src/muse-agent-bridge/`（零构建 MV3 扩展 + Node 22 Daemon） | 连接主浏览器已登录的 `muse.ai` 页面，通过新用户消息锚定捕获对应回复，支持双向图片、Side Chat 与远程点击审批 |
 
-> 由于中枢仅依赖标准 OpenAI `/v1/chat/completions` 接口，你可以随时在设置或 `config.json` 中修改 `openai_base_url`，将任意一方替换为 Ollama、vLLM 或其他 OpenAI 兼容服务。
+> 架构中的 OpenAI `/v1/chat/completions` 是两套内置桥接向中枢提供的本地通信接口。`openai_base_url` 用于指定已适配桥接的地址和端口，并非任意模型的接入配置。
 
 ---
 
@@ -92,15 +103,15 @@
 ### 1. 环境要求
 
 - **Node.js >= 22.0.0**（[下载 LTS 版本](https://nodejs.org/)）
-- **Git**（首次拉取 `Muse-Chat-MCP` 依赖时使用）
+- **Git**（用于克隆仓库与获取更新）
 - **Chrome 或 Edge 浏览器**（用于连接 Gemini Agent 扩展与 Meta Muse 登录态）
 - **Docker Desktop**（可选，用于一键双开 LuckyLilliaBot 容器；也可直接使用 Windows 桌面版）
 
 ### 2. 启动中枢
 
 ```bash
-git clone https://github.com/Guying60/qq-agent-hub.git
-cd qq-agent-hub
+git clone https://github.com/Guying60/qunxi.git
+cd qunxi
 npm start
 ```
 
@@ -115,13 +126,14 @@ npm start
 2. **连接 Meta Muse 扩展**与 **Gemini Agent 扩展**（均在主浏览器内直接运行，不再弹出单独的自动化浏览器）：
    - **主浏览器模式（推荐）**：打开 `edge://extensions/` 或 `chrome://extensions/` 开启「开发人员模式」，点击「加载解压缩的扩展」分别选择 `src/muse-agent-bridge/extension` 与 `src/gemini-agent-bridge/extension`，在主浏览器保持 `https://muse.ai/` 和 `https://gemini.google.com/agent` 页面打开即可自动连通。
    - **独立窗口模式（备用）**：如需隔离账号，也可在引导中点击「启动独立窗口」，登录账号后最小化保持运行。
-3. **本地试跑**：在接入 QQ 协议端之前，即可直接在网页控制台输入框中发送测试消息或图片，验证多 Agent 轮流回复、思考态指示与互聊熔断。
+3. **确认会话**：Muse 可在设置中指定目标会话（标题或会话地址），未指定时使用桥接选中的 Muse 页面；Gemini Agent 使用已打开的对应网页。请保持需要参与 QQ 群聊的会话处于登录状态，不要将无关私人会话作为桥接目标。
+4. **本地试跑**：在接入 QQ 协议端之前，即可直接在网页控制台输入框中进行模拟发言或发送图片，验证两位 Agent 的轮流回复、思考态指示与互聊熔断。
 
 ### 4. 接入 QQ 协议端（LuckyLilliaBot / OneBot v11）
 
 支持 **Docker 一键双容器** 与 **Windows 桌面版双开** 两种方式，详细步骤见 [`llbot-configs/README-LLBOT.md`](./llbot-configs/README-LLBOT.md)：
 
-- **八千代（Muse）反向 WS 地址**：`ws://127.0.0.1:18765/onebot/muse`
+- **Muse 反向 WS 地址**：`ws://127.0.0.1:18765/onebot/muse`
 - **Gemini 反向 WS 地址**：`ws://127.0.0.1:18765/onebot/gemini`
 
 > 使用 Docker 容器连接宿主机时，中枢会自动将反向 WS 目标配置为 `ws://host.docker.internal:18765/onebot/<agent>`，同时保持 HTTP 管理接口默认仅限本机回环地址访问。
@@ -131,7 +143,7 @@ npm start
 ## 项目目录结构
 
 ```text
-qq-agent-hub/
+qunxi/
 ├── hub.mjs                       # 主进程入口、托盘与优雅退出编排
 ├── config.example.json           # 配置模板（启动时自动复制为本地 config.json）
 ├── start.vbs                     # Windows 静默启动脚本
@@ -189,9 +201,11 @@ qq-agent-hub/
 
 ### 常见问题排查
 
-- **Gemini Agent 页面改版导致选择器或审批卡片失效**：可携带 `Authorization: Bearer gemini-bridge` 访问 `GET http://127.0.0.1:8765/v1/agent/dom-dump` 获取页面实时 DOM 诊断信息，修改 `src/gemini-agent-bridge/extension/content-agent.js` 后在扩展管理页点击刷新即可生效（无需重新编译）。
-- **开启后台主动消息转发**：在 `config.json` 中将对应 Agent 的 `proactive_poll.enabled` 设为 `true`（Muse 默认端点 `/v1/muse/chat?max=5`，Gemini Agent 默认端点 `/v1/agent/messages?max=5`）。
-- **浏览器防休眠建议**：建议在浏览器性能设置中将 `gemini.google.com` 与 `muse.ai` 加入「始终保持活动」列表，避免后台标签页被挂起。
+- **Gemini Agent 页面改版导致选择器或审批卡片失效**：可使用本地配置中的 Gemini 桥接 Token 访问 `GET http://127.0.0.1:8765/v1/agent/dom-dump` 获取页面 DOM 诊断信息，不要公开其中可能包含的隐私内容。修改扩展脚本后，在浏览器扩展管理页重新加载扩展，并刷新对应 Agent 页面（无需重新编译）。
+- **开启后台主动消息转发**：在 `config.json` 中将对应 Agent 的 `proactive_poll.enabled` 设为 `true`（Muse 默认端点 `/v1/muse/chat?max=5`，Gemini Agent 默认端点 `/v1/agent/messages?max=5`）。该功能会读取桥接页面的最新 AI 回复，请只对明确用于 QQ 群聊的会话开启。
+- **浏览器防休眠建议**：在浏览器性能设置中仅将 `gemini.google.com` 与 `muse.ai` 加入「始终保持活动」列表。Muse 桥接提供任务级 `TURN_DIAG` 日志，帮助定位标签页冻结、桥接心跳、输入与提交确认等阶段；仍需确保浏览器、网页登录态和 QQ 协议端可用，不保证被系统冻结的页面一定能在后台执行。
+- **消息格式**：Web 控制台渲染列表、粗体、行内代码与代码块，并对消息中的 HTML 进行转义；不会把网页模拟发言伪装成主人 QQ 的原生气泡。
+- **OneBot 显示连接但 QQ 消息发不出**：WebSocket 已连接不等于机器人 QQ 已登录。遇到 `Direct client not logged in` 时，请在协议端确认 QQ 登录态及认证网络是否正常；中枢会保留网页回复并记录 QQ 投递失败。
 
 ### 运行自动化测试
 
