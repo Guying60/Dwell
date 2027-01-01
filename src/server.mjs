@@ -404,9 +404,11 @@ export function createHubServer({
     }
 
     if (method === 'GET' && pathname === '/api/health') {
-      const checks = Object.fromEntries(
-        await Promise.all(Object.entries(bridges).map(async ([k, b]) => [k, await b.checkHealth()])),
-      );
+      const [bridgeChecks] = await Promise.all([
+        Promise.all(Object.entries(bridges).map(async ([k, b]) => [k, await b.checkHealth()])),
+        Promise.all(Object.keys(cfg.agents).map(k => onebot.checkAccount(k))),
+      ]);
+      const checks = Object.fromEntries(bridgeChecks);
       broadcastState();
       sendJson(res, 200, { ok: true, bridges: checks, onebot: onebot.getStatus() });
       return;

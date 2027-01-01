@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import { logger } from './logger.mjs';
 
 const DEFAULT_HEARTBEAT_MS = 30000;
+const ACCOUNT_POLL_MS = 30000;
+const ACCOUNT_TTL_MS = 65000;
 
 function unescapeCq(str) {
   return str
@@ -149,7 +151,7 @@ export class OneBotManager extends EventEmitter {
     });
 
     ws.addEventListener('message', (evt) => {
-      this._handleRawMessage(botKey, String(evt.data));
+      if (this.sockets.get(botKey)?._conn === ws) this._handleRawMessage(botKey, String(evt.data));
     });
 
     ws.addEventListener('close', () => {
@@ -174,7 +176,7 @@ export class OneBotManager extends EventEmitter {
   attachReverseSocket(botKey, conn, selfIdHeader) {
     const existing = this.sockets.get(botKey);
     if (existing) {
-      clearInterval(existing.heartbeat);
+      this._unregisterSocket(botKey);
       try { existing.close(); } catch {}
     }
 
@@ -207,7 +209,7 @@ export class OneBotManager extends EventEmitter {
     conn.on('pong', () => { alive = true; });
     conn.on('message', (raw) => {
       alive = true;
-      if (typeof raw === 'string') this._handleRawMessage(botKey, raw);
+      if (typeof raw === 'string' && this.sockets.get(botKey)?._conn === conn) this._handleRawMessage(botKey, raw);
     });
     conn.on('error', (err) => {
       logger.warn('onebot', `OneBot (${botKey}) 连接异常`, err.message);
@@ -221,7 +223,13 @@ export class OneBotManager extends EventEmitter {
   }
 
   _registerSocket(botKey, entry) {
+    Object.assign(entry, { qqOnline: null, observedAt: 0, revision: 0, probeAt: 0 });
     this.sockets.set(botKey, entry);
+    entry.accountTimer = setInterval(() => {
+      if (Date.now() - entry.observedAt >= ACCOUNT_POLL_MS) this.checkAccount(botKey);
+    }, ACCOUNT_POLL_MS);
+    entry.accountTimer.unref();
+    this.checkAccount(botKey);
     logger.info('onebot', `OneBot (${botKey}) 已连接`, `${entry.mode} selfId=${entry.selfId ?? '-'}`);
     this.emit('status_change', this.getStatus());
   }
@@ -230,6 +238,7 @@ export class OneBotManager extends EventEmitter {
     const entry = this.sockets.get(botKey);
     if (!entry) return;
     clearInterval(entry.heartbeat);
+    clearInterval(entry.accountTimer);
     this.sockets.delete(botKey);
     for (const [echo, pending] of this.pendingCalls) {
       if (pending.botKey !== botKey) continue;
@@ -241,6 +250,33 @@ export class OneBotManager extends EventEmitter {
     this.emit('status_change', this.getStatus());
   }
 
+  _observe(botKey, entry, online) {
+    if (!entry || this.sockets.get(botKey) !== entry) return;
+    const changed = entry.qqOnline !== online || (online !== null && Date.now() - entry.observedAt > ACCOUNT_TTL_MS);
+    entry.qqOnline = online;
+    entry.observedAt = online === null ? 0 : Date.now();
+    entry.revision++;
+    if (changed) this.emit('status_change', this.getStatus());
+  }
+
+  async checkAccount(botKey) {
+    const entry = this.sockets.get(botKey);
+    if (!entry) return;
+    if (entry.probe) return entry.probe;
+    if (Date.now() - entry.probeAt < 5000) return;
+    entry.probeAt = Date.now();
+    const revision = entry.revision;
+    entry.probe = this.callApi(botKey, 'get_status', {}, 4000)
+      .then(status => {
+        // A heartbeat or explicit logout received during this call is newer evidence.
+        if (entry.revision === revision)
+          this._observe(botKey, entry, typeof status?.online === 'boolean' ? status.online : null);
+      }, () => {
+        if (entry.revision === revision) this._observe(botKey, entry, null);
+      }).finally(() => { entry.probe = null; });
+    return entry.probe;
+  }
+
   _handleRawMessage(botKey, raw) {
     let data;
     try {
@@ -249,6 +285,11 @@ export class OneBotManager extends EventEmitter {
       return;
     }
 
+    if (!data || typeof data !== 'object') return;
+    const socket = this.sockets.get(botKey);
+    if (data.post_type === 'meta_event' && data.meta_event_type === 'heartbeat' && typeof data.status?.online === 'boolean') {
+      this._observe(botKey, socket, data.status.online);
+    }
     if (data.self_id) {
       const entry = this.sockets.get(botKey);
       if (entry && !entry.selfId) entry.selfId = Number(data.self_id);
@@ -256,11 +297,16 @@ export class OneBotManager extends EventEmitter {
 
     if (data.echo && this.pendingCalls.has(data.echo)) {
       const pending = this.pendingCalls.get(data.echo);
+      if (pending.botKey !== botKey) return;
       clearTimeout(pending.timer);
       this.pendingCalls.delete(data.echo);
       if (data.status === 'ok' || data.retcode === 0) {
+        if (pending.action === 'send_group_msg' && data.data?.message_id != null) this._observe(botKey, socket, true);
         pending.resolve(data.data ?? data);
       } else {
+        // 1200 alone is generic; only an explicit login failure proves the QQ session is down.
+        if (Number(data.retcode) === 1200 && /not logged in|未登录|未登陆/i.test([data.message, data.wording].join(' ')))
+          this._observe(botKey, socket, false);
         const msg = `OneBot error (${data.retcode}): ${data.message || data.wording || 'unknown'}`;
         logger.error('onebot', `API 调用失败 (${botKey})`, msg);
         pending.reject(new Error(msg));
@@ -294,7 +340,8 @@ export class OneBotManager extends EventEmitter {
     for (const botKey of Object.keys(this.config.agents)) {
       const entry = this.sockets.get(botKey);
       out[botKey] = {
-        connected: Boolean(entry),
+        connected: Boolean(entry), // WebSocket only; never use for account readiness.
+        qqOnline: entry && Date.now() - entry.observedAt <= ACCOUNT_TTL_MS ? entry.qqOnline : null,
         mode: entry?.mode || this.config.qq.napcat_mode,
         selfId: entry?.selfId || this.config.agents[botKey]?.qq || null,
         connectedAt: entry?.connectedAt || null,
@@ -314,7 +361,7 @@ export class OneBotManager extends EventEmitter {
         this.pendingCalls.delete(echo);
         reject(new Error(`OneBot API timeout: ${action} (${botKey})`));
       }, timeoutMs);
-      this.pendingCalls.set(echo, { botKey, resolve, reject, timer });
+      this.pendingCalls.set(echo, { botKey, action, resolve, reject, timer });
       try {
         const sent = entry.send(JSON.stringify({ action, params, echo }));
         if (sent === false) {
@@ -366,6 +413,7 @@ export class OneBotManager extends EventEmitter {
     this.pendingCalls.clear();
     for (const entry of this.sockets.values()) {
       clearInterval(entry.heartbeat);
+      clearInterval(entry.accountTimer);
       try { entry.close(); } catch {}
     }
     this.sockets.clear();

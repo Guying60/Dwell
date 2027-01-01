@@ -606,6 +606,7 @@ function renderSetupBanner() {
   elBanner.hidden = !setup;
   if (!setup) return;
   const { completed, total, steps } = setup;
+  if (!S.ready) { elBanner.className = 'setup-banner'; setHTML(elBanner, '正在确认环境状态…'); return; }
   const allDone = completed >= total;
   const hasErr = steps.some((x) => x.status === 'error');
   const firstPending = steps.find((x) => !x.done);
@@ -650,11 +651,11 @@ function llbotAccounts(step) {
     const qq = S.state.agents?.[key]?.qq;
     const displayName = agentName(key);
     const name = esc(displayName);
-    const connected = step[key + 'Connected'];
+    const {qqOk: connected, qqLabel} = agentStatus(key, S.state.agents[key]);
     const id = hasNumber(key, qq) ? `QQ ${esc(qq)}` : '未填写 QQ 号';
     const wsUrl = `${wsProto}//${location.host}/onebot/${key}`;
     const webUrl = docker.webUrls?.[key] || `http://127.0.0.1:${key === 'muse' ? 3081 : 3082}`;
-    const label = connected ? '打开后台' : '扫码登录';
+    const label = connected || S.state.qq?.connections?.[key]?.qqOnline !== false ? '打开后台' : '扫码登录';
     const webLink = docker.state === 'running'
       ? `<a class="btn sm${connected ? '' : ' primary'}" href="${esc(webUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${name} ${label}">${icon(connected ? 'ext' : 'scan')}${label}</a>`
       : '';
@@ -662,7 +663,7 @@ function llbotAccounts(step) {
       <div class="setup-account">
         ${avatar(key, displayName)}
         <div class="account-id"><strong>${name}</strong><span>${id}</span></div>
-        <span class="account-status${connected ? ' connected' : ''}">${connected ? '已连接' : '未连接'}</span>
+        <span class="account-status${connected ? ' connected' : ''}">${qqLabel}</span>
         <div class="account-actions">
           <button class="btn sm" data-copy-text="${esc(wsUrl)}" data-copy-label="已复制 ${name} 的反向 WS 地址" aria-label="复制 ${name} 的反向 WS 地址" title="${esc(wsUrl)}">${icon('copy')}复制 WS 地址</button>
           ${webLink}
@@ -812,13 +813,10 @@ function setupStep(step) {
       };
     }
     case 'llbot': {
-      const running = step.docker?.state === 'running';
-      const partial = !done && (step.museConnected || step.geminiConnected);
       return {
         title: 'QQ 协议端接入 (LLBot)', glyph: 'radio',
         status: !done && step.docker?.state === 'error' ? 'error' : step.status,
-        summary: done ? '两个 QQ 小号均已连接。' : partial ? '已连接 1 个小号，请登录另一个小号。'
-          : running ? '容器已启动，复制 WebUI 密码后在下方分别扫码登录。' : '通过 LuckyLilliaBot（OneBot 11）分别登录两个 QQ 小号。',
+        summary: step.summary,
         ...llbotOptions(step),
       };
     }
@@ -830,6 +828,12 @@ function setupStep(step) {
 function renderSetupModal() {
   const setup = S.state?.setup;
   if (!setup) return;
+  if (!S.ready) {
+    $('#setupProgBar').style.width = '0%';
+    $('#setupScore').textContent = '待确认';
+    setHTML($('#setupBody'), '等待中枢重新连接，暂时无法确认账号状态。');
+    return;
+  }
   const { completed, total, steps } = setup;
   $('#setupProgBar').style.width = `${Math.round(completed / Math.max(1, total) * 100)}%`;
   $('#setupScore').textContent = `${completed} / ${total} 已就绪`;
@@ -873,9 +877,12 @@ function agentStatus(k, a) {
   const nc = S.state.qq?.connections?.[k];
   const proc = S.state.bridge_procs?.[k];
   const bridgeOk = Boolean(a.health?.ok);
-  const qqOk = Boolean(nc?.connected);
+  const fresh = S.sse === 'open' && S.ready;
+  const qqOk = fresh && nc?.connected === true && nc.qqOnline === true;
+  const qqLabel = !fresh ? 'QQ 状态待确认' : !nc?.connected ? 'OneBot 未连接'
+    : qqOk ? 'QQ 在线' : nc.qqOnline === false ? 'QQ 已掉线' : 'QQ 状态待确认';
   const booting = !bridgeOk && (proc?.state === 'installing' || proc?.state === 'starting');
-  return { nc, proc, bridgeOk, qqOk, booting };
+  return { nc, proc, bridgeOk, qqOk, qqLabel, booting };
 }
 
 const PROC_LABEL = { installing: '安装中…', starting: '启动中…' };
@@ -897,7 +904,7 @@ function renderMembers() {
     </div>`;
   const agents = agentsOf()
     .map(([k, a]) => {
-      const { proc, bridgeOk, qqOk, booting } = agentStatus(k, a);
+      const { proc, bridgeOk, qqOk, qqLabel, booting } = agentStatus(k, a);
       const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk ? 'ok' : bridgeOk || qqOk ? 'warn' : '';
       const sub = a.busy
         ? '正在思考…'
@@ -918,7 +925,7 @@ function renderMembers() {
         <button type="button" class="member-main" data-insert="@${esc(a.display_name)} " title="${esc(sub)} · 点击点名">
           <span class="info">
             <span class="nm">${esc(a.display_name)}<span class="you ai">AI</span></span>
-            <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqOk ? 'QQ 已接入' : 'QQ 未接入'}</span>
+            <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqLabel}</span>
           </span>
           ${a.unread_count > 0 ? `<span class="unread" title="下次发言将带上这些未读消息">${a.unread_count}</span>` : ''}
         </button>
@@ -950,17 +957,17 @@ function renderLinks() {
     },
   ];
   for (const [k, a] of agentsOf()) {
-    const { nc, qqOk } = agentStatus(k, a);
+    const { nc, qqOk, qqLabel } = agentStatus(k, a);
     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${wsProto}//${location.host}/onebot/${k}`;
     items.push({
       ic: 'message',
       label: `OneBot · ${a.display_name}`,
-      det: qqOk ? '已连接' : '未接入',
-      title: qqOk ? `QQ ${nc.selfId ?? ''} (${nc.mode}) · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
+      det: qqLabel,
+      title: nc?.connected ? `OneBot 通道已连接 · ${qqLabel} · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
       copy: wsUrl,
       copyLabel: `已复制 OneBot 反向 WS 地址`,
-      st: qqOk ? 'ok' : 'idle',
+      st: qqOk ? 'ok' : nc?.connected ? (nc.qqOnline === false && S.ready ? 'err' : 'warn') : 'idle',
     });
   }
   let canStartAny = false;
@@ -1026,13 +1033,13 @@ function renderHeader() {
       : '';
   setHTML(chip, `${icon('repeat')}${bars}<span>${max === 0 ? '互聊已关' : `互聊 ${hops}/${max}`}</span>`);
 
-  const online = list.filter(([k]) => s.qq.connections?.[k]?.connected);
+  const online = list.filter(([k, a]) => agentStatus(k, a).qqOk);
   const dh = $('#deliveryHint');
   dh.className = online.length ? 'qq' : '';
   dh.textContent = S.sse !== 'open' ? '连接中断，正在重连'
-    : !online.length ? '仅在网页模拟，未连接 QQ'
-    : online.length === list.length ? '网页模拟发言 · AI 回复会发到 QQ 群'
-    : `仅 ${online.map(([, a]) => a.display_name).join('、')} 的回复会发到 QQ 群`;
+    : !online.length ? '网页可用 · 尚无确认在线的 QQ 小号'
+    : online.length === list.length ? '网页模拟发言 · 两个 QQ 小号在线'
+    : `已确认 QQ 在线：${online.map(([, a]) => a.display_name).join('、')}`;
   $('#welcomeText').textContent = s.routing.paused ? '自动回复已暂停。恢复后，发送新消息即可开始。'
     : `和 ${list.map(([, a]) => a.display_name).join('、')} 群聊，用 @ 指定谁先回。`;
 }
@@ -1351,7 +1358,9 @@ async function checkHealth(silent = false) {
     const r = await fetch('/api/health').then((res) => res.json());
     const vals = Object.values(r.bridges || {});
     const ok = vals.filter((v) => v.ok).length;
-    if (!silent) toast(`检测完成 · ${ok}/${vals.length} 个桥接在线`, ok === vals.length ? 'ok' : 'warn');
+    const accounts = Object.values(r.onebot || {});
+    const online = accounts.filter(a => a.qqOnline === true).length;
+    if (!silent) toast(`桥接在线 ${ok}/${vals.length} · QQ 在线 ${online}/${accounts.length}`, ok === vals.length && online === accounts.length ? 'ok' : 'warn');
   } catch {
     if (!silent) toast('检测失败：中枢没有响应', 'err');
   } finally {

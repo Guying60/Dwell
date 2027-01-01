@@ -173,10 +173,16 @@ export class GroupOrchestrator extends EventEmitter {
     this.approvals.start();
   }
 
+  _canTryQq(key) {
+    const link = this.onebot.getStatus()[key];
+    // Unknown status on older adapters must not disable normal delivery.
+    return link?.connected && link.qqOnline !== false;
+  }
+
   async _sendHubQqNotice(preferredAgentKey, text, images = []) {
     const senderKey =
-      (preferredAgentKey && this.onebot.isConnected(preferredAgentKey) ? preferredAgentKey : null) ||
-      this.agentKeys.find((k) => this.onebot.isConnected(k));
+      (preferredAgentKey && this._canTryQq(preferredAgentKey) ? preferredAgentKey : null) ||
+      this.agentKeys.find((k) => this._canTryQq(k));
     if (!senderKey) return false;
 
     const sendableImages = (images || [])
@@ -748,7 +754,7 @@ export class GroupOrchestrator extends EventEmitter {
       .filter(Boolean);
 
     let deliveredToQq = false;
-    if (this.onebot.isConnected(agentKey)) {
+    if (this._canTryQq(agentKey)) {
       const sendList = chunks.length > 0 ? chunks : [''];
       for (let i = 0; i < sendList.length; i += 1) {
         const chunkText = sendList[i];
@@ -775,6 +781,7 @@ export class GroupOrchestrator extends EventEmitter {
           if (i < sendList.length - 1) await sleep(1200);
         } catch (err) {
           this.recordSystemNotice(`通过 OneBot(${agentKey}) 发送失败: ${err.message}`, 'error');
+          if (!this._canTryQq(agentKey)) break;
         }
       }
     }
@@ -855,7 +862,11 @@ export class GroupOrchestrator extends EventEmitter {
     if (cmd === '/status') {
       const s = this.getState();
       const connSummary = this.agentKeys
-        .map((k) => `${this.config.agents[k].display_name}(${s.qq.connections[k]?.connected ? '已连' : '未连'})`)
+        .map(k => {
+          const link = s.qq.connections[k];
+          const label = !link?.connected ? '通道未连' : link.qqOnline === true ? 'QQ 在线' : link.qqOnline === false ? 'QQ 已掉线' : 'QQ 状态待确认';
+          return `${this.config.agents[k].display_name}(${label})`;
+        })
         .join(' / ');
       reply = [
         '[中枢状态]',
@@ -931,7 +942,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     this.recordSystemNotice(reply, 'info');
     if (!isSimulated) {
-      const senderKey = this.agentKeys.find((k) => this.onebot.isConnected(k));
+      const senderKey = this.agentKeys.find((k) => this._canTryQq(k));
       if (senderKey) {
         this._recordSelfSent(senderKey, reply);
         await this.onebot

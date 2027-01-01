@@ -83,6 +83,9 @@ function connectMockNapCat(wsUrl, selfId) {
     });
     ws.addEventListener('message', (evt) => {
       const data = JSON.parse(String(evt.data));
+      if (data.action === 'get_status') {
+        ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: { online: true, good: true }, echo: data.echo }));
+      }
       if (data.action === 'send_group_msg') {
         const text = Array.isArray(data.params?.message)
           ? data.params.message.map((s) => (s.type === 'text' ? s.data.text : '')).join('')
@@ -912,8 +915,8 @@ test('regressions: dedup consecutive identical msgs, text+image self-echo, epoch
   // 5. Dynamic /status and /call with renamed display_name & aliases
   await orchestrator.handleSimulatedOwnerMessage('/status');
   const statusMsg = orchestrator.transcript.findLast((m) => m.role === 'system');
-  assert.match(statusMsg.text, /小八\(已连\)/);
-  assert.match(statusMsg.text, /小双\(已连\)/);
+  assert.match(statusMsg.text, /小八\(QQ 状态待确认\)/);
+  assert.match(statusMsg.text, /小双\(QQ 状态待确认\)/);
 
   await orchestrator.handleSimulatedOwnerMessage('/call 小双');
   await waitUntil(() => geminiPrompts.length === 1, '/call dynamic display_name triggers gemini');

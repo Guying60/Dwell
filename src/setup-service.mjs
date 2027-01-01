@@ -91,8 +91,9 @@ export class SetupService {
       ? geminiOk
       : geminiExtReady && geminiOk && geminiExtConn === true && geminiLoggedInOk;
 
-    const qqMuse = this.onebot.isConnected('muse');
-    const qqGemini = this.onebot.isConnected('gemini');
+    const accounts = this.onebot.getStatus();
+    const qqMuse = accounts.muse?.qqOnline === true;
+    const qqGemini = accounts.gemini?.qqOnline === true;
     const llbotDone = qqMuse && qqGemini;
     const dockerStatus = this.llbotDocker.getStatus(this.config);
 
@@ -169,13 +170,13 @@ export class SetupService {
             ? 'warn'
             : 'pending',
         done: llbotDone,
-        museConnected: qqMuse,
-        geminiConnected: qqGemini,
+        museConnected: Boolean(accounts.muse?.connected),
+        geminiConnected: Boolean(accounts.gemini?.connected),
         docker: dockerStatus,
         summary: llbotDone
-          ? `${this.config.agents?.muse?.display_name || '八千代'}与 ${this.config.agents?.gemini?.display_name || 'Gemini'} 两个 QQ 小号均已连通`
-          : qqMuse || qqGemini
-            ? `已连入 ${(qqMuse ? 1 : 0) + (qqGemini ? 1 : 0)}/2 个小号`
+          ? '两个 QQ 小号均已在线'
+          : accounts.muse?.connected || accounts.gemini?.connected
+            ? `已确认 ${Number(qqMuse) + Number(qqGemini)}/2 个 QQ 小号在线，请查看各账号状态`
             : dockerStatus.state === 'starting'
               ? dockerStatus.detail
               : dockerStatus.state === 'running'
