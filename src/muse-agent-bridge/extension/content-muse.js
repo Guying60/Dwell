@@ -15,6 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
+  const CONTENT_VERSION = '1.0.1';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -47,7 +48,7 @@
   function diagnoseTurn(taskId, stage, fields = {}) {
     try {
       chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, fields: {
-        hidden: document.hidden, focused: document.hasFocus(), ...fields,
+        hidden: document.hidden, focused: document.hasFocus(), contentVersion: CONTENT_VERSION, ...fields,
       } }).catch(() => {});
     } catch {}
   }
@@ -1313,7 +1314,7 @@
           Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
         const busy = Boolean(activeTaskId || isMuseGenerating() || scanApprovals().length);
         const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft });
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: CONTENT_VERSION });
       } catch { sendResponse({ ok: false }); }
       return false;
     }
@@ -1326,7 +1327,7 @@
     }
 
     if (msg.type === 'BRIDGE_PING') {
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, contentVersion: CONTENT_VERSION });
       return false;
     }
 
@@ -1336,6 +1337,7 @@
           sendResponse({
             ok: true,
             tabUrl: location.href,
+            contentVersion: CONTENT_VERSION,
             authState,
             approvals: scanApprovals(),
           });
@@ -1344,6 +1346,7 @@
           sendResponse({
             ok: true,
             tabUrl: location.href,
+            contentVersion: CONTENT_VERSION,
             authState: detectAuthStateSync(),
             approvals: scanApprovals(),
           });

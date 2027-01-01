@@ -771,6 +771,10 @@
     return { bytes, mimeType, base64: btoa(binary) };
   }
 
+  function diagnoseImageFetch(code) {
+    try { if (activeTaskId) chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId: activeTaskId, stage: 'image_fetch', code }).catch(() => {}); } catch {}
+  }
+
   async function readImageSource(src, limit) {
     if (src.startsWith('data:')) {
       const m = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(src);
@@ -794,11 +798,12 @@
       try {
         if (activeTaskId) {
           const reply = await chrome.runtime.sendMessage({ type: 'READ_GENERATED_IMAGE', taskId: activeTaskId, source: u.href, limit });
+          if (!reply || typeof reply.ok !== 'boolean') diagnoseImageFetch('FETCH_TRANSPORT');
           if (reply?.ok && RASTER_MIME.test(reply.mimeType) && Number.isSafeInteger(reply.bytes) && reply.bytes >= 64 && reply.bytes <= limit && typeof reply.base64 === 'string' && reply.base64.length === Math.ceil(reply.bytes / 3) * 4) return reply;
           if (reply?.code === 'limit' || reply?.code === 'source') throw new Error(reply.code);
           if (reply?.code === 'cancelled') throw new Error('cancelled');
         }
-      } catch (err) { if (['limit', 'source', 'cancelled'].includes(err?.message)) throw err; }
+      } catch (err) { if (['limit', 'source', 'cancelled'].includes(err?.message)) throw err; diagnoseImageFetch('FETCH_TRANSPORT'); }
       // A signed image URL may permit credential-free CORS; do not send cookies unnecessarily.
       try { return await read('omit'); }
       catch (err) { if (err?.message === 'limit' || err?.message === 'source') throw err; }
@@ -1186,7 +1191,7 @@
       if (diagCount++ >= 80 && !['reply_finished','reply_timeout','reply_deadline','content_done','content_error'].includes(stage)) return;
       try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, hidden: document.hidden, focused: document.hasFocus(), ...fields }).catch(() => {}); } catch {}
     };
-    trace('content_received');
+    trace('content_received', { version: '1.0.1' });
     let submitAttempted = false;
     let deliveryAnchored = false;
     const releaseLock = acquireActiveTurnLock();
@@ -1420,7 +1425,7 @@
           Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
         const busy = Boolean(activeTaskId || isAgentGenerating() || scanApprovals().length);
         const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft });
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: '1.0.1' });
       } catch { sendResponse({ ok: false }); }
       return false;
     }
@@ -1435,6 +1440,7 @@
     if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
       sendResponse({
         ok: true,
+        contentVersion: '1.0.1',
         tabUrl: location.href,
         pageMode: getPageMode(),
         authState: detectAuthState(),

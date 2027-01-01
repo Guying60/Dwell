@@ -27,7 +27,9 @@ import { DeliveryReceipts } from '../delivery-receipts.mjs';
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BRIDGE_VERSION = '1.0.0';
+const BRIDGE_VERSION = '1.0.1';
+const EXPECTED_EXTENSION_VERSION = '1.0.1';
+const safeVersion = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
 const WS_SUBPROTOCOL = 'gemini-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -40,7 +42,7 @@ const TURN_DIAG_STAGES = new Set([
   'approval_wait','image_settle_wait','image_fetch','reply_finished','reply_deadline','reply_timeout','content_done','content_error',
   'worker_error','daemon_done','daemon_error','daemon_timeout','socket_lost',
 ]);
-const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST']);
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY']);
 export function formatGeminiTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !TURN_DIAG_STAGES.has(msg.stage)) return null;
   const data = { taskId: msg.taskId, stage: msg.stage };
@@ -51,6 +53,7 @@ export function formatGeminiTurnDiagnostic(msg) {
     if (typeof msg[key] === 'boolean') data[key] = msg[key];
   }
   if (LOG_CODES.has(msg.code)) data.code = msg.code;
+  if (['worker_received','content_received'].includes(msg.stage) && safeVersion(msg.version)) data.version = msg.version;
   return 'TURN_DIAG ' + JSON.stringify(data);
 }
 
@@ -208,6 +211,7 @@ export function createGeminiAgentDaemon({
   let extConn = null;
   let extMeta = {
     version: null,
+    contentVersion: null,
     tabUrl: null,
     pageMode: 'unknown',
     authState: 'UNKNOWN',
@@ -352,13 +356,14 @@ export function createGeminiAgentDaemon({
     }
 
     if (msg.type === 'HELLO') {
-      if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true) {
+      if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true && safeVersion(msg.version) === EXPECTED_EXTENSION_VERSION && safeVersion(msg.contentVersion) === EXPECTED_EXTENSION_VERSION) {
         reloadPending = false;
         reloadCompleted = true;
         reloadUntil = 0;
         reloadConnection = null;
       }
-      extMeta.version = msg.version || '1.0.0';
+      extMeta.version = safeVersion(msg.version);
+      extMeta.contentVersion = safeVersion(msg.contentVersion);
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
       if (msg.pageMode) extMeta.pageMode = msg.pageMode;
       if (msg.authState) extMeta.authState = msg.authState;
@@ -374,6 +379,8 @@ export function createGeminiAgentDaemon({
     }
 
     if (msg.type === 'PONG' || msg.type === 'STATUS') {
+      if (msg.version !== undefined) extMeta.version = safeVersion(msg.version);
+      if (msg.contentVersion !== undefined) extMeta.contentVersion = safeVersion(msg.contentVersion);
       const previousAuth = extMeta.authState;
       const previousApprovals = cachedApprovals.length;
       extMeta.lastPongAt = Date.now();
@@ -588,6 +595,10 @@ export function createGeminiAgentDaemon({
           serverVersion: BRIDGE_VERSION,
           extensionConnected: connected,
           extensionHealthy: connected,
+          extensionVersion: connected ? extMeta.version : null,
+          contentVersion: connected ? extMeta.contentVersion : null,
+          expectedExtensionVersion: EXPECTED_EXTENSION_VERSION,
+          extensionOutdated: connected && (extMeta.version !== EXPECTED_EXTENSION_VERSION || (Boolean(extMeta.tabUrl) && extMeta.contentVersion !== EXPECTED_EXTENSION_VERSION)),
           activeTabUrl: extMeta.tabUrl,
           pageMode: extMeta.pageMode,
           authState: extMeta.authState,
@@ -663,6 +674,10 @@ export function createGeminiAgentDaemon({
           ok: true,
           bridge: 'gemini-agent-bridge',
           extensionConnected: connected,
+          extensionVersion: connected ? extMeta.version : null,
+          contentVersion: connected ? extMeta.contentVersion : null,
+          expectedExtensionVersion: EXPECTED_EXTENSION_VERSION,
+          extensionOutdated: connected && (extMeta.version !== EXPECTED_EXTENSION_VERSION || (Boolean(extMeta.tabUrl) && extMeta.contentVersion !== EXPECTED_EXTENSION_VERSION)),
           extension: {
             connected,
             version: extMeta.version,

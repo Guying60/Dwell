@@ -326,7 +326,7 @@ export class OpenAIBridgeClient {
         ...this._lastHealth,
         ok: true,
         checkedAt: Date.now(),
-        detail: '正常响应',
+        detail: this._lastHealth?.extensionOutdated ? '扩展版本过旧，请重载扩展并刷新原网页' : '正常响应',
         ...(probe === 'muse'
           ? {
               museLoggedIn: true,
@@ -392,6 +392,14 @@ export class OpenAIBridgeClient {
       let detail = models.length > 0 ? `在线 (${models.slice(0, 3).join(', ')})` : '在线';
       let extensionConnected = null;
       let museLoggedIn = null;
+      let extensionVersion = null, contentVersion = null, expectedExtensionVersion = null, extensionOutdated = false;
+      const readVersion = st => {
+        const norm = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
+        extensionVersion = norm(st?.extensionVersion);
+        contentVersion = norm(st?.contentVersion);
+        expectedExtensionVersion = norm(st?.expectedExtensionVersion);
+        extensionOutdated = st?.extensionOutdated === true;
+      };
 
       const probe = this._healthProbe();
       let pageMode = null;
@@ -401,6 +409,7 @@ export class OpenAIBridgeClient {
           const stRes = await fetch(`${baseUrl}/bridge/status`, { headers, signal: controller.signal });
           if (stRes.ok) {
             const st = await stRes.json().catch(() => null);
+            readVersion(st?.extension?.expectedExtensionVersion ? st.extension : st);
             const conn = st?.extension?.connected ?? st?.extensionConnected ?? st?.connected;
             pageMode = st?.extension?.pageMode || st?.pageMode || null;
             authState = st?.extension?.authState || st?.authState || null;
@@ -424,6 +433,7 @@ export class OpenAIBridgeClient {
           const stRes = await fetch(`${origin}/health`, { headers, signal: controller.signal });
           if (stRes.ok) {
             const st = await stRes.json().catch(() => null);
+            readVersion(st);
             if (typeof st?.extensionConnected === 'boolean') {
               extensionConnected = st.extensionConnected;
               authState = st.authState || null;
@@ -445,7 +455,12 @@ export class OpenAIBridgeClient {
         } catch {}
       }
 
-      this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn, pageMode, authState };
+      if (extensionConnected && extensionOutdated) detail = '扩展版本过旧，请重载扩展并刷新原网页';
+      if (expectedExtensionVersion && (this._lastHealth.expectedExtensionVersion !== expectedExtensionVersion || this._lastHealth.extensionVersion !== extensionVersion || this._lastHealth.contentVersion !== contentVersion || this._lastHealth.extensionOutdated !== extensionOutdated)) {
+        logger[extensionOutdated ? 'warn' : 'debug']('bridge', diagnostic('EXTENSION_VERSION', { agent: this.agentKey, extensionVersion, contentVersion, expectedExtensionVersion, extensionOutdated }));
+      }
+      this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn, pageMode, authState,
+        extensionVersion, contentVersion, expectedExtensionVersion, extensionOutdated };
     } catch (err) {
       this._lastHealth = {
         ok: false,

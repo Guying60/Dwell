@@ -156,7 +156,50 @@ test('original image bytes fetched without redirects; credentialed retry only fo
   ]);
   const unexpected = () => { assert.fail('Invalid target was requested'); };
   assert.deepEqual(await downloadGeneratedImage({ ...request, url: 'http://127.0.0.1/private' }, unexpected), { ok: false, code: 'source' });
-  assert.deepEqual(await downloadGeneratedImage(request, async () => { throw new Error('redirect prevented'); }), { ok: false, code: 'fetch' });
+  assert.deepEqual(await downloadGeneratedImage(request, async () => { throw new Error('redirect prevented'); }), { ok: false, code: 'fetch', reason: 'FETCH_NETWORK' });
   assert.deepEqual(await downloadGeneratedImage(request, async () => new Response(new Uint8Array(100), { headers: { 'content-type': 'image/png' } })), { ok: false, code: 'source' });
   assert.deepEqual(await downloadGeneratedImage({ ...request, limit: 65 }, async () => new Response(bytes, { headers: { 'content-type': 'image/png' } })), { ok: false, code: 'limit' });
+});
+
+
+test('CDN transient HTTP 503 gets one bounded retry; permanent HTTP 404/429 are classified without retry', async () => {
+  const request = { url: 'https://lh3.google.com/gg/fixture', limit: 1000 };
+  let calls = 0;
+  const result = await downloadGeneratedImage(request, async () => ++calls === 1 ? new Response(null, { status: 503 }) : new Response(Buffer.from(PNG,'base64'), { headers: { 'content-type': 'image/png' } }));
+  assert.equal(result.ok,true);
+  assert.equal(calls,2);
+  for (const status of [404,429]) {
+    calls=0;
+    const error=await downloadGeneratedImage(request, async () => {calls++;return new Response(null,{status});});
+    assert.deepEqual(error, {ok:false, code:'fetch', reason:'FETCH_HTTP_'+status});
+    assert.equal(calls,1);
+  }
+});
+
+
+test('Gemini daemon health distinguishes stale worker/content revisions and missing tab', async t => {
+  const { createGeminiAgentDaemon, formatGeminiTurnDiagnostic } = await import('../src/gemini-agent-bridge/daemon.mjs');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gemini-version-fixture-'));
+  const token = 'fixture-version-token';
+  const daemon = createGeminiAgentDaemon({host:'127.0.0.1',port:0,token,attachmentsDir:dir,heartbeatIntervalMs:0, logger:()=>{}});
+  const address=await daemon.listen();
+  const socket=new WebSocket('ws://127.0.0.1:'+address.port+'/ws',['gemini-agent-bridge','auth.'+Buffer.from(token).toString('hex')]);
+  t.after(async()=>{socket.close();await daemon.close();await fs.rm(dir,{recursive:true,force:true})});
+  await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true})});
+  const base='http://127.0.0.1:'+address.port;
+  const get=async()=>await fetch(base+'/v1/bridge/status',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json());
+  async function verify(msg,expectedOutdated,expectedContent) {
+    socket.send(JSON.stringify(msg));
+    for(let i=0;i<30;i++) {const h=await get();if(h.extensionVersion===msg.version&&h.contentVersion===expectedContent&&h.extensionOutdated===expectedOutdated) {assert.equal(h.expectedExtensionVersion,'1.0.1');return;}await new Promise(r=>setTimeout(r,10));}
+    assert.fail('version state not updated');
+  }
+  await verify({type:'HELLO',version:'1.0.0',tabUrl:'https://gemini.google.com/agent',authState:'READY'},true,null);
+  await verify({type:'STATUS',version:'1.0.1',contentVersion:null,tabUrl:'https://gemini.google.com/agent'},true,null);
+  await verify({type:'PONG',version:'1.0.1',contentVersion:'1.0.1',tabUrl:'https://gemini.google.com/agent'},false,'1.0.1');
+  await verify({type:'STATUS',version:'1.0.1',contentVersion:null,tabUrl:null},false,null);
+  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'image_fetch',code:'FETCH_HTTP_403'}),/FETCH_HTTP_403/);
+  assert.match(formatGeminiTurnDiagnostic({taskId:'turn_abc_12345678',stage:'worker_received',version:'1.0.1'}),/1\.0\.1/);
 });

@@ -30,6 +30,8 @@ import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
 const BRIDGE_VERSION = '1.0.0';
+const EXPECTED_EXTENSION_VERSION = '1.0.1';
+const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -57,6 +59,10 @@ export function formatTurnDiagnostic(msg) {
   }
   if (['READY', 'LOADING', 'UNKNOWN', 'UNAUTHENTICATED', 'BLOCKED'].includes(msg.authState)) result.authState = msg.authState;
   if (LOG_CODES.has(msg.code)) result.code = msg.code;
+  for (const key of ['extensionVersion', 'contentVersion']) {
+    if (validVersion(msg[key])) result[key] = msg[key];
+    else if (msg[key] === null) result[key] = null;
+  }
   return `TURN_DIAG ${JSON.stringify(result)}`;
 }
 
@@ -274,6 +280,7 @@ export function createMuseAgentDaemon({
   let extConn = null;
   let extMeta = {
     version: null,
+    contentVersion: null,
     tabUrl: null,
     authState: 'UNKNOWN',
     lastSeenAt: 0,
@@ -421,13 +428,16 @@ export function createMuseAgentDaemon({
     }
 
     if (msg.type === 'HELLO') {
-      if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true) {
+      const extensionVersion = validVersion(msg.extensionVersion ?? msg.version);
+      const contentVersion = validVersion(msg.contentVersion);
+      if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true && extensionVersion === EXPECTED_EXTENSION_VERSION && contentVersion === EXPECTED_EXTENSION_VERSION) {
         reloadPending = false;
         reloadCompleted = true;
         reloadUntil = 0;
         reloadConnection = null;
       }
-      extMeta.version = msg.version || '1.0.0';
+      extMeta.version = extensionVersion;
+      extMeta.contentVersion = contentVersion;
       if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
       if (Array.isArray(msg.approvals)) cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
@@ -435,6 +445,7 @@ export function createMuseAgentDaemon({
         stage: 'hello', ready: extMeta.authState === 'READY',
         authState: ['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED'].includes(extMeta.authState) ? extMeta.authState : 'UNKNOWN',
         version: /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(extMeta.version) ? extMeta.version : 'unknown',
+        extensionVersion, contentVersion, expectedExtensionVersion: EXPECTED_EXTENSION_VERSION,
         connected: true, tabBound: Boolean(extMeta.tabUrl), pendingApprovals: cachedApprovals.length,
         reloadPending, reloadCompleted, ...(Number.isSafeInteger(msg.workerStartedAt) ? { workerStartedAt: msg.workerStartedAt } : {}),
       }));
@@ -444,14 +455,18 @@ export function createMuseAgentDaemon({
     if (msg.type === 'PONG' || msg.type === 'STATUS') {
       const previousAuth = extMeta.authState;
       const previousApprovals = cachedApprovals.length;
+      const previousExtensionVersion = extMeta.version;
+      const previousContentVersion = extMeta.contentVersion;
       extMeta.lastPongAt = Date.now();
       if (msg.tabUrl !== undefined) extMeta.tabUrl = msg.tabUrl;
       if (msg.authState) extMeta.authState = msg.authState;
+      if ('extensionVersion' in msg) extMeta.version = validVersion(msg.extensionVersion);
+      if ('contentVersion' in msg) extMeta.contentVersion = validVersion(msg.contentVersion);
       if (Array.isArray(msg.approvals)) {
         cachedApprovals = normalizeApprovals(msg.approvals, extMeta.authState, extMeta.tabUrl);
       }
-      if (previousAuth !== extMeta.authState || previousApprovals !== cachedApprovals.length) {
-        logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'status_changed', authState: ['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED'].includes(extMeta.authState) ? extMeta.authState : 'UNKNOWN', pendingApprovals: cachedApprovals.length }));
+      if (previousAuth !== extMeta.authState || previousApprovals !== cachedApprovals.length || previousExtensionVersion !== extMeta.version || previousContentVersion !== extMeta.contentVersion) {
+        logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'status_changed', authState: ['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED'].includes(extMeta.authState) ? extMeta.authState : 'UNKNOWN', pendingApprovals: cachedApprovals.length, extensionVersion: extMeta.version, contentVersion: extMeta.contentVersion, expectedExtensionVersion: EXPECTED_EXTENSION_VERSION }));
       }
       return;
     }
@@ -658,6 +673,10 @@ export function createMuseAgentDaemon({
           serverVersion: BRIDGE_VERSION,
           extensionConnected: connected,
           extensionHealthy: connected,
+          extensionVersion: extMeta.version,
+          contentVersion: extMeta.contentVersion,
+          expectedExtensionVersion: EXPECTED_EXTENSION_VERSION,
+          extensionOutdated: connected && (extMeta.version !== EXPECTED_EXTENSION_VERSION || Boolean(extMeta.tabUrl) && extMeta.contentVersion !== EXPECTED_EXTENSION_VERSION),
           browserRunning: connected,
           loggedIn,
           activeTabUrl: extMeta.tabUrl,
@@ -735,6 +754,7 @@ export function createMuseAgentDaemon({
           extension: {
             connected,
             version: extMeta.version,
+            contentVersion: extMeta.contentVersion,
             tabUrl: extMeta.tabUrl,
             authState: extMeta.authState,
           },
@@ -969,6 +989,8 @@ export function createMuseAgentDaemon({
       detachExtension('replaced_by_new_connection', { preserveActiveTurn: true });
     }
     extConn = conn;
+    extMeta.version = null;
+    extMeta.contentVersion = null;
     extMeta.lastSeenAt = Date.now();
     extMeta.lastPongAt = Date.now();
 

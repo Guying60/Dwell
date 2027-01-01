@@ -22,7 +22,8 @@ const CHILD_CODES = new Set([
   'MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH',
   'EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE',
   'FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','INVALID_ID','DUPLICATE','CAPACITY','SOCKET_ERROR',
-  'PAYLOAD_LIMIT','PROTOCOL_ERROR','CLOSED','INVALID_HANDSHAKE','INVALID_TOKEN','STARTUP_ERROR','EADDRINUSE','EACCES','ENOENT'
+  'PAYLOAD_LIMIT','PROTOCOL_ERROR','CLOSED','INVALID_HANDSHAKE','INVALID_TOKEN','STARTUP_ERROR','EADDRINUSE','EACCES','ENOENT',
+  'FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_TRANSPORT','FETCH_EMPTY','FETCH_FORMAT','FETCH_RETRY'
 ]);
 const CHILD_STATUS = new Set(['dispatching','anchored','not_sent','unknown','connected','closed']);
 const CHILD_RESULT = new Set(['accepted','rejected','error','success','closed']);
@@ -56,7 +57,9 @@ export function sanitizeBridgeChildLine(line, agent) {
     if (CHILD_REASON.has(data.reason)) fields.reason=data.reason;
     if (event==='RPC_DIAG' && CHILD_RPC.has(data.action)) fields.action=data.action;
     if (CHILD_CODES.has(data.reasonCode||data.code)) fields.reasonCode=data.reasonCode||data.code;
-    if (event==='BRIDGE_STATE' && typeof data.version==='string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(data.version)) fields.version=data.version;
+    if (['BRIDGE_STATE','TURN_DIAG'].includes(event)) for (const key of ['version','extensionVersion','contentVersion','expectedExtensionVersion']) {
+      if (typeof data[key]==='string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(data[key])) fields[key]=data[key];
+    }
     // Shared formatter validates these *internal* IDs (UUID/turn_/rpc_) and drops all other strings.
     fields.requestId=data.requestId||data.request_id||data.reqId;
     fields.taskId=data.taskId||data.task_id;

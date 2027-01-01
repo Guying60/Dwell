@@ -38,18 +38,31 @@ export async function downloadGeneratedImage(request, fetchImage = fetch) {
   const read = credentials => fetchImage(request.url, { credentials, redirect: 'error', referrerPolicy: 'no-referrer',
     headers: { Accept: IMAGE_TYPES.join(', ') }, signal: AbortSignal.timeout(12000) });
   try {
-    let res = await read('omit');
+    let lastCredentials = 'omit';
+    let res = await read(lastCredentials);
     // Some displayed Google images require the existing Google session. No cookies are read or exported.
     if (res.status === 401 || res.status === 403) {
       await res.body?.cancel();
-      res = await read('include');
+      lastCredentials = 'include';
+      res = await read(lastCredentials);
     }
-    if (!res.ok) { await res.body?.cancel(); return { ok: false, code: 'fetch' }; }
+    // One bounded retry only for a transient upstream response. 401/403,
+    // missing files, rate limits, malformed bodies and policy failures are not retried.
+    if ([502, 503, 504].includes(res.status)) {
+      await res.body?.cancel();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      res = await read(lastCredentials);
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      const reason = [401,403,404,429].includes(res.status) ? 'FETCH_HTTP_' + res.status : res.status >= 500 ? 'FETCH_HTTP_5XX' : 'FETCH_HTTP_OTHER';
+      return { ok: false, code: 'fetch', reason };
+    }
     const mime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (!IMAGE_TYPES.includes(mime) && mime !== 'application/octet-stream') { await res.body?.cancel(); return { ok: false, code: 'source' }; }
     if (Number(res.headers.get('content-length')) > request.limit) { await res.body?.cancel(); return { ok: false, code: 'limit' }; }
     const reader = res.body?.getReader();
-    if (!reader) return { ok: false, code: 'fetch' };
+    if (!reader) return { ok: false, code: 'fetch', reason: 'FETCH_EMPTY' };
     let bytes = 0;
     const chunks = [];
     try {
@@ -69,5 +82,5 @@ export async function downloadGeneratedImage(request, fetchImage = fetch) {
     let binary = '';
     for (let i = 0; i < buf.length; i += 0x8000) binary += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
     return { ok: true, bytes, mimeType, base64: btoa(binary) };
-  } catch { return { ok: false, code: 'fetch' }; }
+  } catch (err) { return { ok: false, code: 'fetch', reason: ['AbortError','TimeoutError'].includes(err?.name) ? 'FETCH_TIMEOUT' : 'FETCH_NETWORK' }; }
 }

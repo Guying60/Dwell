@@ -18,6 +18,8 @@ let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
 let cachedApprovals = [];
+let contentVersion = null;
+const extensionVersion = chrome.runtime.getManifest().version;
 // Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
 chrome.tabs.onUpdated?.addListener((id, change) => {
   if (id !== activeTabInfo.tabId) return;
@@ -75,7 +77,7 @@ async function recoverReloadBinding() {
       chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' }),
       new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
     ]).finally(() => clearTimeout(timer));
-    if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url) return false;
+    if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url || result.contentVersion !== extensionVersion) return false;
     const current = await chrome.tabs.get(binding.tabId);
     if (reloadBinding !== binding || current.url !== binding.url || current.discarded || current.frozen || current.status !== 'complete') return false;
     await chrome.storage.local.remove(RELOAD_BINDING_KEY);
@@ -83,6 +85,7 @@ async function recoverReloadBinding() {
     preferredReloadTab = binding;
     reloadBinding = null;
     reloadReady = true;
+    contentVersion = result.contentVersion;
     activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url, authState: 'READY' };
     lastError = null;
     return true;
@@ -90,7 +93,7 @@ async function recoverReloadBinding() {
 }
 
 function sendReloadReadyHello() {
-  sendWs({ type: 'HELLO', version: chrome.runtime.getManifest().version || '1.0.0', reloadReady: true,
+  sendWs({ type: 'HELLO', version: extensionVersion, contentVersion, reloadReady: true,
     tabUrl: activeTabInfo.url, authState: activeTabInfo.authState, approvals: cachedApprovals,
       pageMode: activeTabInfo.pageMode,
   });
@@ -263,6 +266,7 @@ function startKeepalive() {
     if (!connected || !socket || socket.readyState !== WebSocket.OPEN) return;
     sendWs({
       type: 'STATUS',
+      version: extensionVersion, contentVersion,
       ts: Date.now(),
       tabUrl: activeTabInfo.url,
       pageMode: activeTabInfo.pageMode,
@@ -426,6 +430,7 @@ async function captureTabScreenshotIfVisible(tab) {
 async function probeActiveTabStatus() {
   const tab = await findGeminiTab({ openIfMissing: false });
   if (!tab) {
+    contentVersion = null;
     activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
     cachedApprovals = [];
     return;
@@ -433,6 +438,7 @@ async function probeActiveTabStatus() {
   try {
     const res = await sendToTabContent(tab.id, { type: 'GET_STATUS' });
     if (res?.ok) {
+      contentVersion = res.contentVersion || null;
       activeTabInfo = {
         tabId: tab.id,
         url: res.tabUrl || tab.url || null,
@@ -440,8 +446,8 @@ async function probeActiveTabStatus() {
         authState: res.authState || 'UNKNOWN',
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
-    }
-  } catch {}
+    } else contentVersion = null;
+  } catch { contentVersion = null; }
 }
 
 async function handleDaemonMessage(raw) {
@@ -458,6 +464,7 @@ async function handleDaemonMessage(raw) {
     if (await recoverReloadBinding()) sendReloadReadyHello();
     sendWs({
       type: 'PONG',
+      version: extensionVersion, contentVersion,
       ts: Date.now(),
       tabUrl: activeTabInfo.url,
       pageMode: activeTabInfo.pageMode,
@@ -484,7 +491,7 @@ async function handleDaemonMessage(raw) {
     const { taskId, prompt, files, timeoutMs } = msg;
     const startedAt = Date.now();
     const diagnose = (stage, fields = {}) => sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - startedAt, ...fields });
-    diagnose('worker_received');
+    diagnose('worker_received', { version: chrome.runtime.getManifest().version });
     let contentDispatched = false;
     try {
       const tab = await findGeminiTab({ openIfMissing: true });
@@ -619,7 +626,7 @@ function connectSocket() {
     sendWs({
       type: 'HELLO',
       reloadReady,
-      version: chrome.runtime.getManifest().version || '1.0.0',
+      version: extensionVersion, contentVersion,
       tabUrl: activeTabInfo.url,
       pageMode: activeTabInfo.pageMode,
       authState: activeTabInfo.authState,
@@ -682,9 +689,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const result = await downloadGeneratedImage(request);
       if (activeTurnTickers.get(msg.taskId) !== task) return { ok: false, code: 'cancelled' };
       if (result.ok) { task.imageBytes += result.bytes; task.imageCount++; }
-      sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: result.ok ? 'OK' : String(result.code || 'fetch').toUpperCase() });
+      sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: result.ok ? 'OK' : result.reason || String(result.code || 'fetch').toUpperCase() });
       return result;
-    })().then(sendResponse).catch(() => sendResponse({ ok: false, code: 'fetch' })).finally(() => { task.imageInFlight = false; });
+    })().then(sendResponse).catch(() => { sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: 'FETCH_TRANSPORT' }); sendResponse({ ok: false, code: 'fetch' }); }).finally(() => { task.imageInFlight = false; });
     return true;
   }
   if (msg?.type === 'CONTENT_TURN_DIAGNOSTIC' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id && sender?.tab?.id != null) {

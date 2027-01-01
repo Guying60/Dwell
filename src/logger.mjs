@@ -12,7 +12,7 @@ const diagnosticNumbers = new Set(['attempt','count','elapsedMs','statusCode','r
   'at','workerStartedAt','tabId','stableMs','pendingImages','candidates','captured','unready','fetch','limit','unanchored','observedImages','observedPlaceholders','lazyFetched','imageExpected','lateMediaWait','stored','sourceFailures','queueWaitMs','queuedTurns','inputChars','replyChars','attachmentCount','approvalCount','pendingApprovals','pendingRpc']);
 const diagnosticCodes = new Set(['stage','reasonCode','mode','status','result','source','operation','kind','action','method','route','decision','errorCode','authState','reason']);
 const diagnosticFlags = new Set(['hasMore','compact','connected','online','busy','reloading','available','accepted','success','delivered','hasImage','scopeChanged','retryable','enabled',
-  'active','frozen','discarded','minimized','shim','hidden','focused','inputReady','historyReady','sendButton','inputCleared','generating','anchored','pass','stalePass','approval','stop','progress','historicalStop','historicalProgress','currentProgress','ready','tabBound','reloadPending','reloadCompleted','activeTurn','preserveActiveTurn','ok','nativePending','nativeConfirmed']);
+  'active','frozen','discarded','minimized','shim','hidden','focused','inputReady','historyReady','sendButton','inputCleared','generating','anchored','pass','stalePass','approval','stop','progress','historicalStop','historicalProgress','currentProgress','ready','tabBound','reloadPending','reloadCompleted','activeTurn','preserveActiveTurn','ok','nativePending','nativeConfirmed','extensionOutdated']);
 const idPattern = /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:turn|rpc)_[a-z0-9]{1,12}_[a-f0-9]{8})$/i;
 const codePattern = /^[a-z][a-z0-9_-]{0,47}$/i;
 export function diagnostic(code, fields = {}) {
@@ -22,7 +22,7 @@ export function diagnostic(code, fields = {}) {
     else if (diagnosticNumbers.has(key) && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
     else if (diagnosticFlags.has(key) && typeof value === 'boolean') safe[key] = value;
     else if (key === 'agent' && ['muse','gemini'].includes(value)) safe[key] = value;
-    else if (key === 'version' && typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value)) safe[key] = value;
+    else if (['version','extensionVersion','contentVersion','expectedExtensionVersion'].includes(key) && typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value)) safe[key] = value;
     else if (diagnosticCodes.has(key) && typeof value === 'string' && codePattern.test(value)) safe[key] = value;
   }
   return `${/^[A-Z][A-Z0-9_]{0,47}$/.test(code) ? code : 'DIAGNOSTIC'} ${JSON.stringify(safe)}`;

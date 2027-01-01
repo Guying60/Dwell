@@ -6,8 +6,8 @@
 
 1. **消息是否进入中枢**：`WEB_INGRESS` 的 validated/reserved/accepted/deduplicated，`LEDGER_RESERVE`、`LEDGER_ACCEPT`，以及 QQ 接收/过滤诊断。`accepted` 仅表示持久接收，不代表 AI 网站已经发送。
 2. **排队和实际投递**：根据内部 `messageId`、`requestId`、`turnId`、`taskId` 和 `attempt` 查找路由、队列状态、`REPLY_STATE`、桥接 `TURN_DIAG`、投递回执。不同内部编号通过前后事件关联。`unknown` 不是已送达或确认失败，不要盲目重发。
-3. **网站与扩展**：`BRIDGE_STATE`、`RPC_DIAG`、`TURN_DIAG`，关注请求接收、标签页状态、提交、原生发送等待、回复捕获、超时或断线。只有确认网站实际接收才算送达；连接成功不等于发送成功。
-4. **图片和 QQ**：`IMAGE_CAPTURE`、图片收取/存储/转发诊断，`QQ_NETWORK`、账号健康、`QQ_RECOVERY`、`QQ_QUICK_LOGIN`。WebSocket 连通不等于 QQ 账号在线；图片捕获不等于 QQ 已收到。
+3. **网站与扩展**：`EXTENSION_VERSION`、`BRIDGE_STATE`、`RPC_DIAG`、`TURN_DIAG`，先确认守护进程要求的版本、扩展后台与 Agent 网页脚本版本一致，再关注请求接收、标签页状态、提交、原生发送等待、回复捕获、超时或断线。仅重启中枢不等于更新扩展；旧版提示出现时，重载对应扩展并刷新原网页，然后重新检测。只有确认网站实际接收才算送达；连接成功不等于发送成功。
+4. **图片和 QQ**：`IMAGE_CAPTURE`、`TURN_DIAG` 的 `image_fetch`、图片收取/存储/转发诊断，`QQ_NETWORK`、账号健康、`QQ_RECOVERY`、`QQ_QUICK_LOGIN`。有候选图片但 `fetch` 失败时，查 HTTP、权限、作用域、网络或超时错误分类；仅临时 502/503/504 自动重试一次，不重复生成或重发聊天。WebSocket 连通不等于 QQ 账号在线；图片捕获不等于 QQ 已收到。
 5. **页面与其他操作**：`SSE_CONNECTION`、`DRAFT_RECONCILE`、`SQLITE_STARTUP`、`SQLITE_MIGRATION`、`SQLITE_QUERY`、`HISTORY_PAGE`、`HISTORY_EXPORT`、`APPROVAL_STATE`、`EXTENSION_RELOAD`、`CONTROL_ACTION`、`HTTP_REQUEST_FAILED`。查失败原因与实际完成阶段，不要以点击按钮或确认挑战代替操作结果。
 
 结构化事件只记录必要的内部编号、时间、阶段、计数、耗时与固定错误分类，不记录消息正文、原始网页内容、图片数据、账号号码、密钥、签名 URL 或一次性确认凭证。不会上传诊断数据。旧版本已产生的日志不因本次修改重写；分享日志时仍应避免暴露私人信息。心跳、正常轮询及网页状态未变化时不会逐次输出诊断。

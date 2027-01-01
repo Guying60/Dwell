@@ -1140,7 +1140,8 @@ function renderMembers() {
   const agents = agentsOf()
     .map(([k, a]) => {
       const { proc, bridgeOk, qqOk, qqLabel, recovery, booting } = agentStatus(k, a);
-      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk ? 'ok' : bridgeOk || qqOk ? 'warn' : '';
+      const outdated = a.health?.extensionOutdated === true;
+      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated ? 'ok' : bridgeOk || qqOk ? 'warn' : '';
       const sub = a.busy
         ? '正在思考…'
         : booting
@@ -1149,7 +1150,7 @@ function renderMembers() {
             ? proc.detail
             : a.health?.detail || '尚未检测';
       const status = a.busy || booting || proc?.state === 'port_conflict' ? sub
-        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接'
+        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接' : outdated ? '扩展版本过旧'
         : a.health.museLoggedIn === false ? '等待登录' : '桥接在线';
       return `
       <div class="member" style="${toneStyle(k)}">
@@ -1208,6 +1209,7 @@ function renderLinks() {
   let canStartAny = false;
   for (const [k, a] of agentsOf()) {
     const { proc, bridgeOk, booting } = agentStatus(k, a);
+    const outdated = a.health?.extensionOutdated === true;
     const supported = ['muse', 'gemini'].includes(k) && proc?.managed;
     const reloading = pendingExtensionReloads.has(k) || a.reloading_extension;
     const reloadReason = reloading ? '正在重载扩展' : S.state.runtime?.extension_reload_blocker ||
@@ -1216,11 +1218,11 @@ function renderLinks() {
     items.push({
       ic: 'plug',
       label: `${a.display_name} 桥接`,
-      det: reloading ? '重载中' : a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突' : hostOf(a.openai_base_url),
-      title: `${a.openai_base_url} · ${proc?.detail || a.health?.detail || ''}（点击复制地址）`,
+      det: reloading ? '重载中' : a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突' : outdated ? '需重载及刷新' : hostOf(a.openai_base_url),
+      title: `${a.openai_base_url} · ${outdated ? '扩展版本过旧，请重载扩展并刷新原网页' : proc?.detail || a.health?.detail || ''}（点击复制地址）`,
       copy: a.openai_base_url || '',
       copyLabel: `已复制 ${a.display_name} 桥接地址`,
-      st: a.busy || booting ? 'busy' : bridgeOk ? 'ok' : 'err',
+      st: a.busy || booting ? 'busy' : bridgeOk ? outdated ? 'warn' : 'ok' : 'err',
       reloadKey: supported ? k : null,
       reloadReason,
       reloading,

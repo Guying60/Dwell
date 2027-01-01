@@ -60,10 +60,12 @@ export class SetupService {
     const museExtConn = this.bridges.muse?.lastHealth?.extensionConnected;
     const museAuthState = this.bridges.muse?.lastHealth?.authState || null;
     const museLiveLoggedIn = this.bridges.muse?.lastHealth?.museLoggedIn;
+    const museOutdated = this.bridges.muse?.lastHealth?.extensionOutdated === true;
 
     const geminiOk = Boolean(this.bridges.gemini?.lastHealth?.ok);
     const geminiExtConn = this.bridges.gemini?.lastHealth?.extensionConnected;
     const geminiAuthState = this.bridges.gemini?.lastHealth?.authState || null;
+    const geminiOutdated = this.bridges.gemini?.lastHealth?.extensionOutdated === true;
 
     const museProc = bridgeProcs.muse;
     const geminiProc = bridgeProcs.gemini;
@@ -89,13 +91,13 @@ export class SetupService {
     const museLegacyOk = museExtConn == null && museLiveLoggedIn === true;
     const museLoginDone = museCustom
       ? museOk
-      : (museExtReady && museOk && museExtConn === true && museLoggedInOk) || (museOk && museLegacyOk);
+      : !museOutdated && ((museExtReady && museOk && museExtConn === true && museLoggedInOk) || (museOk && museLegacyOk));
 
     const geminiCustom = geminiProc?.managed === false;
     const geminiLoggedInOk = geminiAuthState !== 'UNAUTHENTICATED' && geminiAuthState !== 'BLOCKED';
     const geminiExtDone = geminiCustom
       ? geminiOk
-      : geminiExtReady && geminiOk && geminiExtConn === true && geminiLoggedInOk;
+      : !geminiOutdated && geminiExtReady && geminiOk && geminiExtConn === true && geminiLoggedInOk;
 
     const accounts = this.onebot.getStatus();
     const qqMuse = accounts.muse?.qqOnline === true;
@@ -139,6 +141,7 @@ export class SetupService {
         extensionConnected: museExtConn,
         summary: museLoginDone
           ? '内置 Meta Muse 扩展已连通。'
+          : museOutdated ? '扩展版本过旧，请重载 Meta Muse 扩展并刷新原网页'
           : museExtConn === true && museAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://muse.ai/ 并完成 Meta 登录'
             : museExtConn === true && museAuthState === 'BLOCKED'
@@ -159,6 +162,7 @@ export class SetupService {
         extensionConnected: geminiExtConn,
         summary: geminiExtDone
           ? '内置 Gemini Agent 扩展已连通。'
+          : geminiOutdated ? '扩展版本过旧，请重载 Gemini Agent 扩展并刷新原网页'
           : geminiExtConn === true && geminiAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://gemini.google.com/agent 并完成 Google 登录'
             : geminiExtConn === true && geminiAuthState === 'BLOCKED'

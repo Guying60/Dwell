@@ -17,10 +17,19 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.1';
+let observedContent = null;
+function observeContentVersion(tab, response) {
+  observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
+}
+function versionInfo() {
+  return { extensionVersion: EXTENSION_VERSION, contentVersion: observedContent?.tabId === activeTabInfo.tabId && observedContent?.url === activeTabInfo.url ? observedContent.version : null };
+}
 let cachedApprovals = [];
 // Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
 chrome.tabs.onUpdated?.addListener((id, change) => {
   if (id !== activeTabInfo.tabId) return;
+  if (change.status === 'loading' || change.url !== undefined || change.discarded === true) observedContent = null;
   const state = { type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId: id };
   for (const key of ['frozen', 'discarded']) if (typeof change[key] === 'boolean') state[key] = change[key];
   if ('frozen' in state || 'discarded' in state) sendWs(state);
@@ -75,7 +84,7 @@ async function recoverReloadBinding() {
       chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' }),
       new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
     ]).finally(() => clearTimeout(timer));
-    if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url) return false;
+    if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url || result.contentVersion !== EXTENSION_VERSION) return false;
     const current = await chrome.tabs.get(binding.tabId);
     if (reloadBinding !== binding || current.url !== binding.url || current.discarded || current.frozen || current.status !== 'complete') return false;
     await chrome.storage.local.remove(RELOAD_BINDING_KEY);
@@ -84,13 +93,14 @@ async function recoverReloadBinding() {
     reloadBinding = null;
     reloadReady = true;
     activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url, authState: 'READY' };
+    observeContentVersion(tab, result);
     lastError = null;
     return true;
   } catch { lastError = '页面脚本未恢复，请手动刷新原标签页'; return false; }
 }
 
 function sendReloadReadyHello() {
-  sendWs({ type: 'HELLO', version: chrome.runtime.getManifest().version || '1.0.0', reloadReady: true,
+  sendWs({ type: 'HELLO', version: EXTENSION_VERSION, reloadReady: true, ...versionInfo(),
     tabUrl: activeTabInfo.url, authState: activeTabInfo.authState, approvals: cachedApprovals,
       workerStartedAt,
   });
@@ -99,7 +109,7 @@ const deliveredTaskIds = new Set();
 const activeTurnTickers = new Map();
 
 function diagnose(taskId, stage, fields = {}) {
-  sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, workerStartedAt, at: Date.now(), ...fields });
+  sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, workerStartedAt, at: Date.now(), ...versionInfo(), ...fields });
 }
 
 async function tabState(tab) {
@@ -313,6 +323,7 @@ function startKeepalive() {
     if (!connected || !socket || socket.readyState !== WebSocket.OPEN) return;
     sendWs({
       type: 'STATUS',
+      ...versionInfo(),
       ts: Date.now(),
       tabUrl: activeTabInfo.url,
       authState: activeTabInfo.authState,
@@ -482,11 +493,13 @@ async function probeActiveTabStatus() {
   const tab = await findMuseTab({ openIfMissing: false });
   if (!tab) {
     activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
+    observedContent = null;
     cachedApprovals = [];
     return;
   }
   try {
     const res = await sendToTabContent(tab.id, { type: 'GET_STATUS' });
+    observeContentVersion(tab, res?.ok ? res : null);
     if (res?.ok) {
       activeTabInfo = {
         tabId: tab.id,
@@ -495,7 +508,7 @@ async function probeActiveTabStatus() {
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
     }
-  } catch {}
+  } catch { observeContentVersion(tab, null); }
 }
 
 async function handleDaemonMessage(raw) {
@@ -512,6 +525,7 @@ async function handleDaemonMessage(raw) {
     if (await recoverReloadBinding()) sendReloadReadyHello();
     sendWs({
       type: 'PONG',
+      ...versionInfo(),
       ts: Date.now(),
       tabUrl: activeTabInfo.url,
       authState: activeTabInfo.authState,
@@ -550,6 +564,7 @@ async function handleDaemonMessage(raw) {
       await ensurePageKeepalive(tab.id);
       diagnose(taskId, 'keepalive_ready', { ...state, shim: true });
       const ready = await bounded(sendToTabContent(tab.id, { type: 'BRIDGE_PING' }), 7000, 'CONTENT_PING_TIMEOUT');
+      observeContentVersion(tab, ready?.ok ? ready : null);
       if (!ready?.ok) throw Object.assign(new Error('Muse 页面仍运行旧版扩展脚本，请刷新 Muse 页面'), { code: 'CONTENT_NOT_READY' });
       if (deliveredTaskIds.has(taskId)) return;
       startTurnTicker(taskId, tab.id, timeoutMs);
@@ -686,7 +701,8 @@ function connectSocket() {
     sendWs({
       type: 'HELLO',
       reloadReady,
-      version: chrome.runtime.getManifest().version || '1.0.0',
+      version: EXTENSION_VERSION,
+      ...versionInfo(),
       workerStartedAt,
       tabUrl: activeTabInfo.url,
       authState: activeTabInfo.authState,
