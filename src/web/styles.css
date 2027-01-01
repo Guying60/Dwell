@@ -633,11 +633,7 @@ button:disabled { cursor: default; }
 .send-btn:active:not(:disabled) { transform: scale(.97); }
 .send-btn:disabled { opacity: .55; }
 .send-btn .ico { width: 16px; height: 16px; }
-.composer-hint { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; padding: 0 4px; font-size: 12px; color: var(--text-3); }
-#deliveryHint { display: inline-flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
-#deliveryHint::before { content: ""; width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--accent); }
-#deliveryHint.qq { color: var(--ok); }
-#deliveryHint.qq::before { background: currentColor; }
+.composer-hint { display: flex; justify-content: flex-end; margin-top: 10px; padding: 0 4px; font-size: 12px; color: var(--text-3); }
 
 .palette {
   position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px);
@@ -1294,7 +1290,7 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
   .chat-head { gap: 8px; padding-inline: 12px; }
   .feed-inner { padding: 16px 18px 20px; }
   .composer { padding: 6px 16px max(12px, env(safe-area-inset-bottom)); }
-  .composer-hint span:last-child { display: none; }
+  .composer-hint { display: none; }
 }
 @media (max-width: 620px) {
   .avatar-stack, .hop-chip { display: none; }
@@ -1374,7 +1370,7 @@ input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bo
   .suggests { margin-top: 16px; }
 }
 @media (max-height: 500px) {
-  .welcome, .composer-hint > span:last-child { display: none; }
+  .welcome, .composer-hint { display: none; }
   .composer { padding-block: 4px; }
   .composer-box { padding: 6px; }
   .composer textarea { max-height: 18dvh; }

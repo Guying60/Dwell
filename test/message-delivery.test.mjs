@@ -27,6 +27,20 @@ function fixture(t, send, { transcriptPath = null, mediaStore = null } = {}) {
   return { orch, calls, onebot, bridges };
 }
 const fail = (status) => Object.assign(new Error('fixture failure'), { deliveryStatus: status });
+
+test('redundant composer and simulated-owner labels are absent while delivery/QQ indicators remain', () => {
+  const ui = fs.readFileSync(new URL('../src/web/app.js', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../src/web/styles.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(ui + html + css, /deliveryHint|网页模拟发言|网页模拟'/);
+  assert.match(ui, /已送达/);
+  assert.match(ui, /送达未确认/);
+  assert.match(ui, /data-retry-message/);
+  assert.match(ui, /已发 QQ/);
+  assert.match(ui, /仅网页/);
+  assert.match(ui, /QQ 状态待确认/);
+  assert.match(html, /Enter 发送 · Shift \+ Enter 换行/);
+});
 async function idle(orch) {
   for (let i = 0; i < 100 && orch._activeTurnWork; i++) await new Promise(r => setTimeout(r, 5));
   assert.equal(orch._activeTurnWork, 0);

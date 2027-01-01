@@ -142,7 +142,6 @@ function avatar(role, name, { dot, qq, imgUrl } = {}) {
 function sourceTag(src) {
   if (!src) return null;
   const proactive = src.includes('proactive');
-  if (src === 'simulator') return ['网页模拟', 'sim'];
   if (src === 'qq') return ['QQ', 'qq'];
   if (src === 'qq_external') return ['QQ · 外部', 'qq'];
   if (src.startsWith('qq+')) return [proactive ? '主动 · 已发 QQ' : '已发 QQ', 'qq'];
@@ -1085,13 +1084,6 @@ function renderHeader() {
       : '';
   setHTML(chip, `${icon('repeat')}${bars}<span>${max === 0 ? '互聊已关' : `互聊 ${hops}/${max}`}</span>`);
 
-  const online = list.filter(([k, a]) => agentStatus(k, a).qqOk);
-  const dh = $('#deliveryHint');
-  dh.className = online.length ? 'qq' : '';
-  dh.textContent = S.sse !== 'open' ? '连接中断，正在重连'
-    : !online.length ? '网页可用 · 尚无确认在线的 QQ 小号'
-    : online.length === list.length ? '网页模拟发言 · 两个 QQ 小号在线'
-    : `已确认 QQ 在线：${online.map(([, a]) => a.display_name).join('、')}`;
   $('#welcomeText').textContent = s.routing.paused ? '自动回复已暂停。恢复后，发送新消息即可开始。'
     : `和 ${list.map(([, a]) => a.display_name).join('、')} 群聊，用 @ 指定谁先回。`;
 }
