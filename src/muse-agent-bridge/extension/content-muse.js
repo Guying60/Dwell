@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.3';
+  const CONTENT_VERSION = '1.0.4';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -644,18 +644,23 @@
     }
 
     if (anchorIndex === -1) {
-      return { anchored: false, assistantMessages: [], combinedText: '', hasMedia: false };
+      return { anchored: false, assistantMessages: [], mediaMessages: [], combinedText: '', hasMedia: false, nextUser: false };
     }
 
     const assistantMessages = [];
+    let nextUser=false;
     for (let i = anchorIndex + 1; i < messages.length; i += 1) {
       const m = messages[i];
-      if (m.role === 'user') break;
+      if (m.role === 'user') {nextUser=true;break;}
       if (m.role !== 'assistant') continue;
       if (m.id && snapshot.knownAssistantIds.has(m.id)) continue;
       assistantMessages.push(m);
     }
 
+    // Native Muse user and assistant rows have different turn IDs. The first fresh
+    // assistant response establishes the group; later same-group media rows belong to it.
+    if(!snapshot.assistantTurnId) snapshot.assistantTurnId=assistantMessages.find(m=>m.turnId)?.turnId || '';
+    const nativeTurnId=snapshot.assistantTurnId;
     const texts = assistantMessages.map((m) => m.text).filter(Boolean);
     const nonPassTexts = texts.filter((t) => !PURE_PASS_BUBBLE_RE.test(t));
     const finalTexts = nonPassTexts.length > 0 ? nonPassTexts : texts;
@@ -663,57 +668,104 @@
     return {
       anchored: true,
       assistantMessages,
+      mediaMessages:assistantMessages.filter(m=>!nativeTurnId || m.turnId===nativeTurnId),
+      nextUser,
       combinedText: finalTexts.join('\n\n').trim(),
       hasMedia: assistantMessages.some((m) => m.hasMedia),
     };
   }
 
-  async function extractImagesFromElements(elements) {
-    const out = [];
-    const seenUrls = new Set();
-    for (const root of elements) {
-      const imgs = Array.from(root.querySelectorAll('img')).filter((img) => {
-        if (!isVisible(img)) return false;
-        const rect = img.getBoundingClientRect();
-        const w = Math.max(img.naturalWidth || 0, rect.width || 0);
-        const h = Math.max(img.naturalHeight || 0, rect.height || 0);
-        return w >= 64 && h >= 64;
-      });
-      for (const img of imgs) {
-        if (out.length >= 4) return out;
-        const src = img.currentSrc || img.src || '';
-        if (!src || seenUrls.has(src)) continue;
-        seenUrls.add(src);
-        try {
-          if (src.startsWith('data:image/')) {
-            const m = /^data:(image\/[^;]+);base64,(.+)$/i.exec(src);
-            if (m) {
-              out.push({ filename: `muse_${out.length + 1}.png`, mimeType: m[1], base64: m[2], kind: 'image' });
-            }
-            continue;
-          }
-          const res = await fetch(src, { credentials: 'include' });
-          if (!res.ok) continue;
-          const mime = res.headers.get('content-type') || 'image/png';
-          if (!mime.startsWith('image/')) continue;
-          const buf = new Uint8Array(await res.arrayBuffer());
-          if (buf.length < 64 || buf.length > 15 * 1024 * 1024) continue;
-          let binary = '';
-          const CHUNK = 0x8000;
-          for (let i = 0; i < buf.length; i += CHUNK) {
-            binary += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
-          }
-          const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : '.png';
-          out.push({
-            filename: `muse_${out.length + 1}${ext}`,
-            mimeType: mime.split(';')[0].trim(),
-            base64: btoa(binary),
-            kind: 'image',
-          });
-        } catch {}
+  const MUSE_IMAGE_CARD='[data-testid="hatch-chat-attachment-presentation-image"]';
+  const MUSE_IMAGE_INTENT = /(?:\u751f\u6210(?:\u4e00\u5f20|\u4e00\u5e45|\u51e0\u5f20|\u4e2a|\u65b0\u7684)?(?:\u56fe\u7247|\u56fe\u50cf|\u7167\u7247|\u63d2\u753b|\u56fe)|\u753b(?:\u4e00\u5f20|\u4e00\u5e45|\u5f20|\u5e45|\u4e2a|\u56fe)|\u51fa\u56fe|\u751f\u56fe|\u7ed8\u56fe|\u6765(?:\u4e00)?\u5f20(?:\u56fe|\u7167\u7247)|\u505a(?:\u4e00)?\u5f20(?:\u56fe|\u7167\u7247)|(?:\u627e|\u53d1|\u7ed9|\u4f20)(?:\u6211|\u4f60)?(?:\u4e00)?\u5f20(?:\u56fe|\u7167\u7247|\u5934\u50cf)|(?:\u751f\u6210|\u5236\u4f5c|\u8bbe\u8ba1|\u753b)(?:\u4e00\u4e2a|\u4e00\u5f20)?(?:\u5934\u50cf|logo)|(?:generate|create|draw|render|make|creating|generating|drawing)\s+(?:(?:an?|the|this|your|new|some)\s+){0,3}(?:image|picture|illustration|artwork|photo|poster|logo)s?)/i;
+  const MUSE_IMAGE_BYTES=10*1024*1024;
+  const MUSE_IMAGE_WAIT_MS=35000;
+  const MUSE_RASTER=/^image\/(?:png|jpeg|gif|webp)$/i;
+  const museImageSource=img=>img.currentSrc||img.src||'';
+  const museImageReady=img=>Boolean(museImageSource(img)&&img.complete&&img.naturalWidth>=64&&img.naturalHeight>=64);
+  function inspectMuseMedia(elements) {
+    const images=new Set();let placeholders=0;
+    for(const root of elements){
+      const cards=Array.from(root.querySelectorAll(MUSE_IMAGE_CARD));
+      for(const card of cards){
+        const imgs=Array.from(card.querySelectorAll('img')).filter(img=>!img.hidden&&img.getAttribute('aria-hidden')!=='true');
+        if(!imgs.length)placeholders++;
+        for(const img of imgs)images.add(img);
+      }
+      for(const img of root.querySelectorAll('img')){
+        if(!isVisible(img))continue;
+        const rect=img.getBoundingClientRect();
+        if(Math.max(img.naturalWidth||0,rect.width||0)>=64&&Math.max(img.naturalHeight||0,rect.height||0)>=64)images.add(img);
       }
     }
-    return out;
+    const list=[...images],ready=list.filter(museImageReady).length;
+    return {images:list,candidates:list.length+placeholders,pendingImages:list.length-ready+placeholders,ready,signature:JSON.stringify([placeholders,...list.map(img=>[museImageSource(img),museImageReady(img)])])};
+  }
+  function museMediaWait({resolved,media,prompt,firstAt,now,deadline}) {
+    const pass=PURE_PASS_BUBBLE_RE.test(resolved.combinedText||'');
+    const expected=resolved.anchored&&!pass&&(MUSE_IMAGE_INTENT.test(prompt||'')||MUSE_IMAGE_INTENT.test(resolved.combinedText||''));
+    const eligible=resolved.anchored&&!resolved.nextUser&&!pass&&((expected&&media.ready===0)||media.pendingImages>0);
+    const waiting=eligible&&now<Math.min((firstAt??now)+MUSE_IMAGE_WAIT_MS,deadline);
+    return {expected,waiting};
+  }
+  function museRasterMime(buf) {
+    if(buf.length<64)return null;
+    if(buf[0]===0x89&&buf[1]===0x50&&buf[2]===0x4e&&buf[3]===0x47)return 'image/png';
+    if(buf[0]===0xff&&buf[1]===0xd8&&buf[2]===0xff)return 'image/jpeg';
+    if(String.fromCharCode(...buf.subarray(0,4))==='RIFF'&&String.fromCharCode(...buf.subarray(8,12))==='WEBP')return 'image/webp';
+    if(String.fromCharCode(...buf.subarray(0,4))==='GIF8')return 'image/gif';
+    return null;
+  }
+  function museFetchError(message,code,statusCode){return Object.assign(new Error(message),{code,...(Number.isInteger(statusCode)&&statusCode>=0&&statusCode<=599?{statusCode}:{})});}
+  async function readMuseImage(src,limit,{signal,deadline=Date.now()+12000}={}) {
+    if(signal?.aborted||Date.now()>=deadline)throw museFetchError('fetch','FETCH_TIMEOUT');
+    let bytes,mime,statusCode;
+    if(src.startsWith('data:')){
+      const match=/^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(src);
+      if(!match)throw new Error('source');
+      const size=Math.floor(match[2].length*3/4)-(match[2].match(/=+$/)?.[0].length||0);
+      if(size>limit)throw new Error('limit');
+      bytes=Uint8Array.from(atob(match[2]),c=>c.charCodeAt(0));mime=match[1].toLowerCase();
+    }else{
+      let url;try{url=new URL(src,location.href);}catch{throw new Error('source');}
+      if(url.origin!=='https://muse.ai'||!['https:','blob:'].includes(url.protocol)||url.username||url.password)throw new Error('source');
+      const timeout=AbortSignal.timeout(Math.max(1,Math.min(12000,deadline-Date.now())));
+      const res=await fetch(url.href,{credentials:'include',redirect:'manual',signal:signal?AbortSignal.any([signal,timeout]):timeout});
+      statusCode=res.status;
+      if(res.type==='opaqueredirect'||(statusCode>=300&&statusCode<400)){await res.body?.cancel();throw museFetchError('fetch','FETCH_REDIRECT',statusCode);}
+      if(!res.ok){await res.body?.cancel();throw museFetchError('fetch',[401,403,404,429].includes(statusCode)?'FETCH_HTTP_'+statusCode:statusCode>=500?'FETCH_HTTP_5XX':'FETCH_HTTP_OTHER',statusCode);}
+      mime=(res.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
+      if(!MUSE_RASTER.test(mime)&&mime!=='application/octet-stream'){await res.body?.cancel();throw museFetchError('source','FETCH_FORMAT',statusCode);}
+      if(Number(res.headers.get('content-length'))>limit){await res.body?.cancel();throw new Error('limit');}
+      const reader=res.body?.getReader();if(!reader)throw museFetchError('fetch','FETCH_EMPTY',statusCode);
+      let size=0;const chunks=[];
+      try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>limit){await reader.cancel();throw new Error('limit');}chunks.push(value);}}finally{reader.releaseLock();}
+      bytes=new Uint8Array(size);let pos=0;for(const chunk of chunks){bytes.set(chunk,pos);pos+=chunk.byteLength;}
+    }
+    const actual=museRasterMime(bytes);
+    if(!actual||(mime!=='application/octet-stream'&&mime!==actual))throw museFetchError('source','FETCH_FORMAT',statusCode);
+    if(bytes.length>limit)throw new Error('limit');
+    let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
+    return {mimeType:actual,base64:btoa(binary),bytes:bytes.length,statusCode};
+  }
+  async function extractImagesFromElements(elements,{stats={},signal,deadline=Date.now()+12000,trace=()=>{}}={}) {
+    const out=[],seen=new Set();let remaining=MUSE_IMAGE_BYTES,attempts=0;
+    const media=inspectMuseMedia(elements);
+    Object.assign(stats,{candidates:media.candidates,pendingImages:media.pendingImages,captured:0,fetch:0,limit:0,sourceFailures:0});
+    for(const img of media.images){
+      if(!museImageReady(img))continue;
+      const src=museImageSource(img);if(!src||seen.has(src))continue;seen.add(src);
+      if(out.length>=4||remaining<64||attempts>=8){stats.limit++;continue;}
+      attempts++;
+      try{const res=await readMuseImage(src,remaining,{signal,deadline});remaining-=res.bytes;
+        out.push({filename:'muse_'+(out.length+1)+'.'+res.mimeType.split('/')[1].replace('jpeg','jpg'),mimeType:res.mimeType,base64:res.base64,kind:'image'});
+        trace('image_fetch',{code:'OK',bytes:res.bytes,...(Number.isInteger(res.statusCode)?{statusCode:res.statusCode}:{})});
+      }catch(err){
+        stats[err?.message==='limit'?'limit':err?.message==='source'?'sourceFailures':'fetch']++;
+        const code=err?.code || (err?.message==='limit'?'LIMIT':err?.message==='source'?'SOURCE':['TimeoutError','AbortError'].includes(err?.name)?'FETCH_TIMEOUT':'FETCH_NETWORK');
+        trace('image_fetch',{code,...(Number.isInteger(err?.statusCode)?{statusCode:err.statusCode}:{})});
+      }
+    }
+    stats.captured=out.length;return out;
   }
 
   function classifyApprovalButtonRole(label) {
@@ -1134,6 +1186,7 @@
       let approvalWaiting = false;
       let latestAssistantEls = [];
       let turnError = null;
+      let mediaSignature='',firstMediaOrTextAt=null,observedImages=0,lateMediaLogged=false,imageExpected=false;
 
       while (Date.now() < deadline) {
         if (ctrl.signal.aborted) {
@@ -1167,7 +1220,7 @@
           trace('anchor_observed');
         }
         if (resolved.anchored && resolved.assistantMessages.length > 0) {
-          latestAssistantEls = resolved.assistantMessages.map((m) => m.el);
+          latestAssistantEls = resolved.mediaMessages.map(m=>m.el);
           const combined = resolved.combinedText;
           if (combined !== lastCombinedText) {
             lastCombinedText = combined;
@@ -1188,10 +1241,18 @@
           }
         }
 
-        const idleMs = now - lastChangeAt;
-        const quietThreshold = sawGeneration ? 1400 : 2200;
-        if (!generating && sawNewContent && idleMs >= quietThreshold) {
-          break;
+        const media=inspectMuseMedia(resolved.anchored?resolved.mediaMessages.map(m=>m.el):[]);
+        if(media.signature!==mediaSignature){mediaSignature=media.signature;lastChangeAt=now;}
+        if(media.candidates>0)sawNewContent=true;
+        observedImages=Math.max(observedImages,media.candidates);
+        const mediaWait=museMediaWait({resolved,media,prompt,firstAt:firstMediaOrTextAt,now,deadline});
+        imageExpected=mediaWait.expected;
+        const idleMs=now-lastChangeAt,quietThreshold=sawGeneration?1400:2200;
+        if(resolved.nextUser)break;
+        if(!generating&&sawNewContent&&idleMs>=quietThreshold){
+          if(!mediaWait.waiting)break;
+          if(firstMediaOrTextAt==null)firstMediaOrTextAt=now;
+          if(!lateMediaLogged){lateMediaLogged=true;trace('image_settle_wait',{candidates:media.candidates,pendingImages:media.pendingImages,observedImages,imageExpected:Number(imageExpected),lateMediaWait:1});}
         }
 
         await waitNextTick(300, ctrl.signal);
@@ -1201,14 +1262,15 @@
       const finalMessages = collectMuseMessages();
       observeDelivery(finalMessages, snapshot);
       const finalResolved = resolveAnchoredTurn(finalMessages, snapshot, { prompt, hasFiles });
+      latestAssistantEls=finalResolved.anchored?finalResolved.mediaMessages.map(m=>m.el):[];
       if (finalResolved.anchored && finalResolved.assistantMessages.length > 0) {
-        latestAssistantEls = finalResolved.assistantMessages.map((m) => m.el);
         if (finalResolved.combinedText) lastCombinedText = finalResolved.combinedText;
       }
 
-      const attachments = await extractImagesFromElements(latestAssistantEls);
+      const stats={};
+      const attachments=await extractImagesFromElements(latestAssistantEls,{stats,signal:ctrl.signal,deadline,trace});
       const approvals = pushApprovalsIfChanged(false);
-      trace('media_captured', { attachmentCount: attachments.length });
+      trace('media_captured',{attachmentCount:attachments.length,...stats,observedImages,imageExpected:Number(imageExpected),lateMediaWait:Number(lateMediaLogged)});
 
       if (turnError && !lastCombinedText && attachments.length === 0) {
         throw Object.assign(new Error(turnError), { code: 'MUSE_ERROR' });

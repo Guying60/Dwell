@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.0';
-const EXPECTED_EXTENSION_VERSION = '1.0.3';
+const BRIDGE_VERSION = '1.0.4';
+const EXPECTED_EXTENSION_VERSION = '1.0.4';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -43,19 +43,31 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
+  'generation_observed', 'anchor_observed', 'native_send_state', 'pending_wake', 'assistant_observed', 'delivery_confirmed', 'approval_wait', 'approval_resumed', 'image_wait', 'image_settle_wait', 'image_fetch', 'media_captured', 'reply_deadline', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
-const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','ATTACHMENT_STORE_ERROR','INVALID_REQUEST']);
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST']);
 export function formatTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
   const result = { taskId: msg.taskId, stage: msg.stage };
   for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId', 'queueWaitMs', 'queuedTurns', 'inputChars', 'replyChars', 'attachmentCount', 'approvalCount', 'timeoutMs']) {
     if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
   }
+  if (['image_wait', 'image_settle_wait', 'image_fetch', 'media_captured'].includes(msg.stage)) {
+    for (const key of ['candidates','pendingImages','captured','fetch','limit','sourceFailures','observedImages','observedPlaceholders']) {
+      if (Number.isSafeInteger(msg[key]) && msg[key] >= 0 && msg[key] <= 10000) result[key] = msg[key];
+    }
+    for (const key of ['imageExpected','lateMediaWait']) {
+      if (msg[key] === 0 || msg[key] === 1) result[key] = msg[key];
+    }
+  }
   for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed']) {
     if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
+  }
+  if (msg.stage === 'image_fetch') {
+    if (Number.isSafeInteger(msg.statusCode) && msg.statusCode >= 0 && msg.statusCode <= 599) result.statusCode = msg.statusCode;
+    if (Number.isSafeInteger(msg.bytes) && msg.bytes >= 0 && msg.bytes <= 10*1024*1024) result.bytes = msg.bytes;
   }
   if (['READY', 'LOADING', 'UNKNOWN', 'UNAUTHENTICATED', 'BLOCKED'].includes(msg.authState)) result.authState = msg.authState;
   if (LOG_CODES.has(msg.code)) result.code = msg.code;

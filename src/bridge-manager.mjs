@@ -13,7 +13,7 @@ const CHILD_STAGES = new Set([
   'submit_observed','submit_unconfirmed','generation_observed','generation_state','anchor_observed',
   'native_send_state','pending_wake','assistant_observed','delivery_confirmed','approval_wait','approval_resumed','media_captured',
   'reply_deadline','reply_timeout','reply_finished','first_fresh_reply','pass_candidate','pass_quiet_wait',
-  'image_settle_wait','image_fetch','content_done','content_error','hello','socket_closed','approval_count_changed',
+  'image_wait','image_settle_wait','image_fetch','content_done','content_error','hello','socket_closed','approval_count_changed',
   'status_changed','tab_lifecycle','requested','dispatch_failed','timeout','ack','store_rejected','expired','closing'
 ]);
 const CHILD_CODES = new Set([
