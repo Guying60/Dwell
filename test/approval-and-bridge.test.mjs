@@ -54,7 +54,7 @@ test('extension static CSP/Trusted-Types safety gate: zero innerHTML/outerHTML/e
   const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.minimum_chrome_version, undefined);
-  assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
+  assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*', 'https://lh3.google.com/*']);
   assert.equal(manifest.permissions.includes('cookies'), false);
 
   // Anti-background-throttling contract: Service Worker TURN_TICK + content script wakeup + Web Lock + MAIN-world rAF shim
@@ -74,13 +74,14 @@ test('extension static CSP/Trusted-Types safety gate: zero innerHTML/outerHTML/e
 test('GeminiAgentDaemon: subprotocol auth, uploads security, non-blocking mid-turn approval, attachments & dom-dump', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-gem-daemon-'));
   const token = 'test-gem-secret';
+  const diagnostics = [];
   const daemon = createGeminiAgentDaemon({
     host: '127.0.0.1',
     port: 0,
     token,
     attachmentsDir: path.join(tmpDir, 'att'),
     heartbeatIntervalMs: 0,
-    logger: () => {},
+    logger: (...args) => diagnostics.push(args.join(' ')),
   });
 
   t.after(async () => {
@@ -197,6 +198,7 @@ test('GeminiAgentDaemon: subprotocol auth, uploads security, non-blocking mid-tu
               attachments: [
                 { filename: 'shot.png', mimeType: 'image/png', base64: TINY_PNG.toString('base64'), kind: 'image' },
               ],
+              imageCapture: { candidates: 1, captured: 1, fetch: 0, url: 'private-signed-url', base64: 'private-image-bytes' },
               tabUrl: 'https://gemini.google.com/agent',
               pageMode: 'agent',
             }),
@@ -290,6 +292,8 @@ test('GeminiAgentDaemon: subprotocol auth, uploads security, non-blocking mid-tu
   const chatData = await chatPromise;
   assert.equal(chatData.choices[0].message.content, '草稿已经帮你建好了！');
   assert.equal(chatData.attachments.length, 1);
+  const captureLog = diagnostics.find(line => line.startsWith('IMAGE_CAPTURE '));
+  assert.deepEqual(JSON.parse(captureLog.slice('IMAGE_CAPTURE '.length)), { candidates: 1, captured: 1, fetch: 0, stored: 1 });
 
   // 5. Attachment download requires auth and returns exact PNG
   const dlNoAuth = await fetch(`${base}${chatData.attachments[0].downloadPath}`);

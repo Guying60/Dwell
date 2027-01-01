@@ -1,14 +1,6 @@
-import fs from 'node:fs';
 import { logger } from './logger.mjs';
 
-function isLoopbackOrigin(origin) {
-  try {
-    const host = new URL(origin).hostname;
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-  } catch {
-    return false;
-  }
-}
+const MAX_REPLY_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function isSameOrigin(targetUrl, origin) {
   if (!origin) return false;
@@ -120,37 +112,48 @@ export class OpenAIBridgeClient {
     try {
       origin = new URL(baseUrl).origin;
     } catch {}
-    const allowLocalPath = isLoopbackOrigin(origin);
+    const seenDescriptors = new Set();
+    const seenMedia = new Set();
+    let bytes = 0;
+    const add = (item) => {
+      if (seenMedia.has(item.id) || bytes + item.size > MAX_REPLY_IMAGE_BYTES) return;
+      seenMedia.add(item.id);
+      bytes += item.size;
+      out.push(item);
+    };
 
     const attachments = [
       ...(Array.isArray(data?.choices?.[0]?.message?.attachments) ? data.choices[0].message.attachments : []),
       ...(Array.isArray(data?.attachments) ? data.attachments : []),
     ];
     for (const att of attachments) {
-      if (out.length >= 4) break;
+      if (out.length >= 4 || bytes >= MAX_REPLY_IMAGE_BYTES) break;
       const isImg = att?.kind === 'image' || String(att?.mimeType || '').startsWith('image/');
       if (!isImg) continue;
       try {
-        if (allowLocalPath && att.path && fs.existsSync(att.path)) {
-          out.push(this.mediaStore.saveLocalFile(att.path, att.filename));
-          continue;
-        }
-        const dl = att.downloadUrl || att.localUrl || (att.downloadPath && origin ? `${origin}${att.downloadPath}` : '');
-        if (dl) {
-          const headers = isSameOrigin(dl, origin) ? authHeaders : {};
-          out.push(await this.mediaStore.saveFromUrl(dl, { headers }));
-        }
+        const source = att.downloadUrl || att.downloadPath;
+        if (!source || !origin) continue;
+        const dl = new URL(source, origin);
+        if (!/^https?:$/.test(dl.protocol) || dl.origin !== origin || dl.username || dl.password) continue;
+        dl.hash = '';
+        const idKey = att.id ? `id:${att.id}` : null;
+        if (seenDescriptors.has(dl.href) || (idKey && seenDescriptors.has(idKey))) continue;
+        seenDescriptors.add(dl.href);
+        if (idKey) seenDescriptors.add(idKey);
+        add(await this.mediaStore.saveFromUrl(dl.href, { headers: authHeaders, redirect: 'error' }));
       } catch (err) {
         logger.warn('bridge', `[${this.agentKey}] 回传图片提取失败: ${err.message}`);
       }
     }
 
     for (const match of String(replyText || '').matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/g)) {
-      if (out.length >= 4) break;
+      if (out.length >= 4 || bytes >= MAX_REPLY_IMAGE_BYTES) break;
       const imgUrl = match[1];
       try {
+        if (seenDescriptors.has(imgUrl)) continue;
+        seenDescriptors.add(imgUrl);
         const headers = isSameOrigin(imgUrl, origin) ? authHeaders : {};
-        out.push(await this.mediaStore.saveFromUrl(imgUrl, { headers }));
+        add(await this.mediaStore.saveFromUrl(imgUrl, { headers }));
       } catch (err) {
         logger.debug('bridge', `[${this.agentKey}] Markdown 图片拉取失败: ${err.message}`);
       }

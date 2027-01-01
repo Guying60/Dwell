@@ -1,4 +1,5 @@
 import { DEFAULT_BRIDGE_CONFIG } from './config.js';
+import { MAX_TURN_IMAGE_BYTES, validateImageRequest, downloadGeneratedImage } from './generated-image.js';
 
 const STORAGE_KEY = 'qq_hub_gemini_agent_bridge_cfg';
 const ALARM_NAME = 'gemini-agent-bridge-keepalive';
@@ -43,7 +44,7 @@ function startTurnTicker(taskId, tabId, timeoutMs = 240000) {
     chrome.tabs.sendMessage(tabId, { type: 'TURN_TICK', taskId }).catch(() => {});
   }, 350);
   const safety = setTimeout(() => stopTurnTicker(taskId), (Number(timeoutMs) || 240000) + 15000);
-  activeTurnTickers.set(taskId, { interval, safety });
+  activeTurnTickers.set(taskId, { interval, safety, tabId, imageBytes: 0, imageCount: 0, imageInFlight: false });
 }
 
 function isLoopbackWsUrl(rawUrl) {
@@ -398,6 +399,7 @@ async function handleDaemonMessage(raw) {
       emitTaskDoneOnce(taskId, {
         text: res.text || '',
         attachments: Array.isArray(res.attachments) ? res.attachments : [],
+        imageCapture: res.imageCapture,
         needsApproval: Boolean(res.needsApproval),
         approvals: cachedApprovals,
         tabUrl: activeTabInfo.url,
@@ -532,6 +534,24 @@ function getPopupStatus() {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'READ_GENERATED_IMAGE') {
+    const task = activeTurnTickers.get(msg.taskId);
+    const request = validateImageRequest(msg, sender, task);
+    if (!request) { sendResponse({ ok: false, code: 'scope' }); return false; }
+    if (task.imageInFlight || task.imageCount >= 4 || task.imageBytes >= MAX_TURN_IMAGE_BYTES - 64) {
+      sendResponse({ ok: false, code: 'limit' }); return false;
+    }
+    task.imageInFlight = true;
+    request.limit = Math.min(request.limit, MAX_TURN_IMAGE_BYTES - task.imageBytes);
+    (async () => {
+      if (!await chrome.permissions.contains({ origins: ['https://lh3.google.com/*'] })) return { ok: false, code: 'permission' };
+      const result = await downloadGeneratedImage(request);
+      if (activeTurnTickers.get(msg.taskId) !== task) return { ok: false, code: 'cancelled' };
+      if (result.ok) { task.imageBytes += result.bytes; task.imageCount++; }
+      return result;
+    })().then(sendResponse).catch(() => sendResponse({ ok: false, code: 'fetch' })).finally(() => { task.imageInFlight = false; });
+    return true;
+  }
   if (msg?.type === 'CONTENT_TASK_DONE' && msg.taskId) {
     const tab = sender?.tab;
     if (tab?.id != null) {
@@ -549,6 +569,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       emitTaskDoneOnce(msg.taskId, {
         text: msg.text || '',
         attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+        imageCapture: msg.imageCapture,
         needsApproval: Boolean(msg.needsApproval),
         approvals: cachedApprovals,
         tabUrl: activeTabInfo.url,

@@ -582,6 +582,14 @@ export function createGeminiAgentDaemon({
         const timeoutMs = Math.max(15_000, Math.min(600_000, Number(body.timeout_ms || 240_000)));
         const result = await runTurnSerial(prompt, files, timeoutMs);
         const attachments = persistReplyAttachments(result.attachments);
+        const capture = result.imageCapture;
+        if (capture && (capture.candidates > 0 || capture.unanchored > 0)) {
+          const summary = {};
+          for (const key of ['candidates', 'captured', 'unready', 'source', 'fetch', 'limit', 'unanchored']) {
+            if (Number.isSafeInteger(capture[key]) && capture[key] >= 0 && capture[key] <= 10000) summary[key] = capture[key];
+          }
+          logger(`IMAGE_CAPTURE ${JSON.stringify({ ...summary, stored: attachments.length })}`);
+        }
         const replyText = String(result.text || '').trim();
         const model = String(body.model || 'gemini-agent');
 

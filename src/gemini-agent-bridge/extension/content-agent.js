@@ -14,6 +14,12 @@
   const APPROVE_RE = /^(?:allow|approve|confirm|continue|accept|grant|permit|proceed|run|yes|ok|authorize|允许|同意|确认|授权|继续|执行|批准|接受|好的|通过)(?:\b|\s|[（(]|$)/i;
   const DENY_RE = /^(?:deny|reject|cancel|decline|block|stop|no|dismiss|refuse|don't\s*allow|拒绝|取消|不允许|不同意|拦截|终止|放弃)(?:\b|\s|[（(]|$)/i;
   const IGNORE_BUTTON_RE = /^(?:reply to message|more options|thumbs up|thumbs down|good response|bad response|copy|share|edit|close sidebar|search chats|filter|toggle|open input menu|microphone|voice|use microphone|ask gemini|new chat|agent|library|images|scheduled|students|settings|help|send|send message|stop|stop response|发送|停止回答|答得好|答得不好|复制|分享)$/i;
+  const VEGA_ROW = '[data-testid="vega-bubble-action-row"]';
+  const VEGA_RESPONSE = '[data-testid="vega-response-card"]';
+  const VEGA_IMAGE = '[data-testid="image-media-container"]';
+  // Hub MediaStore caps images at 10 MiB; keep the entire base64 WS turn below 16 MiB.
+  const TURN_IMAGE_BYTES = 10 * 1024 * 1024;
+  const RASTER_MIME = /^(?:image\/(?:png|jpeg|gif|webp))$/i;
 
   const APPROVAL_CONTEXT_RE = /(?:permission|approve|approval|authorize|authorization|confirm|confirmation|allow\s+(?:gemini|access|this|the)|would you like|do you want|take over|action requires|wants to|请求授权|需要授权|是否允许|请确认|确认操作|确认执行|授权访问|接管)/i;
 
@@ -485,9 +491,15 @@
     const mode = getPageMode();
 
     // New /agent DOM (Vega): official [data-testid="vega-bubble-action-row"] rows
-    const vegaRows = Array.from(document.querySelectorAll('[data-testid="vega-bubble-action-row"]')).filter(isVisible);
+    const vegaRows = Array.from(document.querySelectorAll(VEGA_ROW)).filter(isVisible);
     if (vegaRows.length > 0) {
-      return vegaRows.map((row) => {
+      // Nano Banana output is a standalone response card BETWEEN text rows, not a descendant
+      // of either action row. Only assistant response cards with image media qualify here.
+      const rows = Array.from(document.querySelectorAll(`${VEGA_ROW},${VEGA_RESPONSE}`)).filter(el =>
+        isVisible(el) && (el.matches(VEGA_ROW) || (!el.querySelector(VEGA_ROW) && el.querySelector(VEGA_IMAGE))),
+      );
+      return rows.map((row) => {
+        if (row.matches(VEGA_RESPONSE)) return { role: 'assistant', el: row, text: '', imageCard: true };
         const replyBtn = row.querySelector('button[aria-label="Reply to message"]');
         const explicitRole = (row.getAttribute('data-role') || row.getAttribute('data-message-role') || '').toLowerCase();
         let role = 'assistant';
@@ -506,7 +518,9 @@
             role = btnRect.left < rowRect.left + rowRect.width / 2 - 40 ? 'user' : 'assistant';
           }
         }
-        return { role, el: row, text: extractBubbleText(row) };
+        const responseCard = role === 'assistant' ? row.closest(VEGA_RESPONSE) : null;
+        const imageCard = responseCard?.querySelectorAll(VEGA_ROW).length === 1 && responseCard.querySelector(VEGA_IMAGE);
+        return { role, el: imageCard ? responseCard : row, text: extractBubbleText(row), imageCard: Boolean(imageCard) };
       });
     }
 
@@ -600,52 +614,156 @@
     });
   }
 
-  async function extractImagesFromElements(elements) {
-    const out = [];
-    const seenUrls = new Set();
-    for (const root of elements) {
-      const imgs = Array.from(root.querySelectorAll('img')).filter((img) => {
-        if (!isVisible(img)) return false;
-        const rect = img.getBoundingClientRect();
-        const w = Math.max(img.naturalWidth || 0, rect.width || 0);
-        const h = Math.max(img.naturalHeight || 0, rect.height || 0);
-        return w >= 64 && h >= 64;
-      });
-      for (const img of imgs) {
-        if (out.length >= 4) return out;
-        const src = img.currentSrc || img.src || '';
-        if (!src || seenUrls.has(src)) continue;
-        seenUrls.add(src);
-        try {
-          if (src.startsWith('data:image/')) {
-            const m = /^data:(image\/[^;]+);base64,(.+)$/i.exec(src);
-            if (m) {
-              out.push({ filename: `gemini_${out.length + 1}.png`, mimeType: m[1], base64: m[2], kind: 'image' });
-            }
-            continue;
-          }
-          const res = await fetch(src, { credentials: 'include' });
-          if (!res.ok) continue;
-          const mime = res.headers.get('content-type') || 'image/png';
-          if (!mime.startsWith('image/')) continue;
-          const buf = new Uint8Array(await res.arrayBuffer());
-          if (buf.length < 64 || buf.length > 15 * 1024 * 1024) continue;
-          let binary = '';
-          const CHUNK = 0x8000;
-          for (let i = 0; i < buf.length; i += CHUNK) {
-            binary += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
-          }
-          const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : '.png';
-          out.push({
-            filename: `gemini_${out.length + 1}${ext}`,
-            mimeType: mime.split(';')[0].trim(),
-            base64: btoa(binary),
-            kind: 'image',
-          });
-        } catch {}
+  function collectImageCandidates(bubbles) {
+    const images = new Set();
+    let placeholders = 0;
+    for (const bubble of bubbles) {
+      if (bubble.role !== 'assistant') continue;
+      const containers = bubble.imageCard ? Array.from(bubble.el.querySelectorAll(VEGA_IMAGE)) : [];
+      if (containers.length) {
+        for (const container of containers) {
+          const imgs = Array.from(container.querySelectorAll('img')).filter(isVisible);
+          if (!imgs.length) placeholders++;
+          for (const img of imgs) images.add(img);
+        }
+      } else {
+        for (const img of bubble.el.querySelectorAll('img')) {
+          const rect = img.getBoundingClientRect();
+          // Avoid avatars, reaction emoji and other small decorative assets.
+          if (isVisible(img) && rect.width >= 64 && rect.height >= 64) images.add(img);
+        }
       }
     }
-    return out;
+    return { images: [...images], placeholders };
+  }
+
+  const imageSource = img => img.currentSrc || img.src || '';
+  const imageReady = img => Boolean(imageSource(img) && img.complete && img.naturalWidth >= 64 && img.naturalHeight >= 64);
+
+  function snapshotReply(bubbles, expectedPrompt) {
+    const assistants = bubbles.filter(b => b.role === 'assistant');
+    const users = bubbles.filter(b => b.role === 'user');
+    return { assistants, users, expectedPrompt, priorImages: new Set(collectImageCandidates(assistants).images.map(imageSource)) };
+  }
+
+  function freshReply(bubbles, snapshot) {
+    if (snapshot.expectedPrompt !== undefined) {
+      const normalize = s => String(s || '').replace(/\s+/g, ' ').trim();
+      const expected = normalize(snapshot.expectedPrompt);
+      const oldLast = snapshot.users.at(-1);
+      const oldIndex = bubbles.findIndex(b => b.el === oldLast?.el);
+      const currentUsers = bubbles.filter(b => b.role === 'user');
+      const newCount = currentUsers.length;
+      const i = bubbles.findIndex((b, index) => {
+        if (b.role !== 'user' || snapshot.users.some(old => old.el === b.el) || index <= oldIndex) return false;
+        if (oldIndex < 0 && b !== currentUsers.at(-1)) return false;
+        const text = normalize(b.text);
+        const matches = !expected || text.includes(expected) || (expected.length > 96 && text.includes(expected.slice(0, 48)) && text.includes(expected.slice(-48)));
+        return matches && (oldIndex >= 0 || newCount > snapshot.users.length || (expected && text !== normalize(oldLast?.text)));
+      });
+      if (i >= 0) {
+        const next = bubbles.findIndex((b, j) => j > i && b.role === 'user');
+        const fresh = bubbles.slice(i + 1, next === -1 ? undefined : next).filter(b => b.role === 'assistant');
+        return { textBubbles: fresh, imageBubbles: fresh, unanchored: 0 };
+      }
+    }
+    const assistants = bubbles.filter(b => b.role === 'assistant');
+    const latest = assistants.at(-1);
+    const fresh = assistants.length > snapshot.assistants.length ? assistants.slice(snapshot.assistants.length)
+      : latest?.text && latest.text !== snapshot.assistants.at(-1)?.text ? [latest] : [];
+    // Retain the text fallback on a changing DOM, but never forward old/private images
+    // for an unanchored new user turn. Approval follow-ups reuse the current turn.
+    const latestUser = bubbles.filter(b => b.role === 'user').at(-1);
+    const approvalSameUser = Boolean(latestUser && latestUser.el === snapshot.users.at(-1)?.el);
+    const safe = snapshot.expectedPrompt === undefined && approvalSameUser;
+    const unanchored = safe ? 0 : collectImageCandidates(fresh).images.length;
+    return { textBubbles: fresh, imageBubbles: safe ? fresh : [], unanchored };
+  }
+
+  async function readImageResponse(res, limit) {
+    if (!res.ok) throw new Error('fetch');
+    const mimeType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!RASTER_MIME.test(mimeType)) throw new Error('source');
+    if (Number(res.headers.get('content-length')) > limit) { await res.body?.cancel(); throw new Error('limit'); }
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error('fetch');
+    let bytes = 0;
+    const chunks = [];
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > limit) { await reader.cancel(); throw new Error('limit'); }
+        chunks.push(value);
+      }
+    } finally { reader.releaseLock(); }
+    if (bytes < 64) throw new Error('fetch');
+    let binary = '';
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length; i += 0x8000) binary += String.fromCharCode.apply(null, chunk.subarray(i, i + 0x8000));
+    }
+    return { bytes, mimeType, base64: btoa(binary) };
+  }
+
+  async function readImageSource(src, limit) {
+    if (src.startsWith('data:')) {
+      const m = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(src);
+      if (!m) throw new Error('source');
+      const bytes = Math.floor(m[2].length * 3 / 4) - (m[2].match(/=+$/)?.[0].length || 0);
+      if (bytes > limit) throw new Error('limit');
+      if (bytes < 64) throw new Error('source');
+      return { bytes, mimeType: m[1].toLowerCase(), base64: m[2] };
+    }
+    const u = new URL(src, location.origin);
+    const local = u.origin === location.origin && (u.protocol === 'https:' || u.protocol === 'blob:');
+    const generated = u.origin === 'https://lh3.google.com' && /^\/gg(?:\/|$)/.test(u.pathname);
+    if ((!local && !generated) || u.username || u.password) throw new Error('source');
+    // Never fetch arbitrary URLs found in model-generated HTML or send its link back to the Hub.
+    const read = async credentials => readImageResponse(await fetch(u.href, {
+      credentials, redirect: 'error', signal: AbortSignal.timeout(12000),
+    }), limit);
+    if (generated) {
+      // The SW has the user-approved permission for the exact Google CDN. A bound turn can
+      // fetch the original bytes across origins without trying to bypass page-level CORS.
+      try {
+        if (activeTaskId) {
+          const reply = await chrome.runtime.sendMessage({ type: 'READ_GENERATED_IMAGE', taskId: activeTaskId, source: u.href, limit });
+          if (reply?.ok && RASTER_MIME.test(reply.mimeType) && Number.isSafeInteger(reply.bytes) && reply.bytes >= 64 && reply.bytes <= limit && typeof reply.base64 === 'string' && reply.base64.length === Math.ceil(reply.bytes / 3) * 4) return reply;
+          if (reply?.code === 'limit' || reply?.code === 'source') throw new Error(reply.code);
+          if (reply?.code === 'cancelled') throw new Error('cancelled');
+        }
+      } catch (err) { if (['limit', 'source', 'cancelled'].includes(err?.message)) throw err; }
+      // A signed image URL may permit credential-free CORS; do not send cookies unnecessarily.
+      try { return await read('omit'); }
+      catch (err) { if (err?.message === 'limit' || err?.message === 'source') throw err; }
+    }
+    return read('include');
+  }
+
+  async function extractImagesFromBubbles(bubbles, skipSources = new Set()) {
+    const { images, placeholders } = collectImageCandidates(bubbles);
+    const attachments = [];
+    const stats = { candidates: images.length + placeholders, captured: 0, unready: placeholders, source: 0, fetch: 0, limit: 0 };
+    const seenUrls = new Set(skipSources);
+    let remaining = TURN_IMAGE_BYTES;
+    for (const img of images) {
+      if (!imageReady(img)) { stats.unready++; continue; }
+      const src = imageSource(img);
+      if (seenUrls.has(src)) continue;
+      seenUrls.add(src);
+      if (attachments.length >= 4 || remaining < 64) { stats.limit++; continue; }
+      try {
+        const result = await readImageSource(src, remaining);
+        const ext = result.mimeType.split('/')[1].replace('jpeg', 'jpg');
+        attachments.push({ filename: `gemini_${attachments.length + 1}.${ext}`, mimeType: result.mimeType, base64: result.base64, kind: 'image' });
+        remaining -= result.bytes;
+      } catch (err) {
+        stats[err?.message === 'limit' ? 'limit' : err?.message === 'source' ? 'source' : 'fetch']++;
+      }
+    }
+    stats.captured = attachments.length;
+    return { attachments, imageCapture: stats };
   }
 
   function classifyApprovalButtonRole(label) {
@@ -807,9 +925,7 @@
       return { ok: false, error: '未在审批卡片中找到匹配的操作按钮' };
     }
 
-    const beforeBubbles = collectConversationBubbles();
-    const beforeAssistantCount = beforeBubbles.filter((b) => b.role === 'assistant').length;
-    const beforeLastAssistantText = beforeBubbles.filter((b) => b.role === 'assistant').at(-1)?.text || '';
+    const replySnapshot = snapshotReply(collectConversationBubbles());
 
     const clicked = reliableClick(chosen.el);
     if (!clicked) {
@@ -823,8 +939,7 @@
     let attachments = [];
     if (waitFollowUp && decision !== 'deny') {
       const waitRes = await waitForAssistantCompletion({
-        beforeAssistantCount,
-        beforeLastAssistantText,
+        replySnapshot,
         timeoutMs: 25_000,
         quietWindowMs: 1800,
         signal: null,
@@ -844,8 +959,7 @@
   }
 
   async function waitForAssistantCompletion({
-    beforeAssistantCount,
-    beforeLastAssistantText,
+    replySnapshot,
     timeoutMs = 240_000,
     quietWindowMs = 2000,
     signal = null,
@@ -859,6 +973,9 @@
     let sawNewContent = false;
     let sawApproval = false;
     let lastApprovalCheck = 0;
+    let lastImageState = '';
+    let pendingImageSince = 0;
+    const skipSources = replySnapshot.expectedPrompt === undefined ? replySnapshot.priorImages : new Set();
 
     while (Date.now() < deadline) {
       if (signal?.aborted) {
@@ -882,33 +999,26 @@
         }
       }
 
-      const bubbles = collectConversationBubbles();
-      const assistantBubbles = bubbles.filter((b) => b.role === 'assistant');
-      let newBubbles = [];
-      if (assistantBubbles.length > beforeAssistantCount) {
-        newBubbles = assistantBubbles.slice(beforeAssistantCount);
-      } else if (assistantBubbles.length > 0) {
-        const last = assistantBubbles[assistantBubbles.length - 1];
-        if (last.text && last.text !== beforeLastAssistantText) {
-          newBubbles = [last];
-        }
-      }
-
-      const combined = newBubbles.map((b) => b.text).filter(Boolean).join('\n\n').trim();
-      const hasNewImgs = newBubbles.some((b) => b.el.querySelector('img'));
-      if (combined !== lastCombinedText) {
+      const fresh = freshReply(collectConversationBubbles(), replySnapshot);
+      const combined = fresh.textBubbles.map((b) => b.text).filter(Boolean).join('\n\n').trim();
+      const { images, placeholders } = collectImageCandidates(fresh.imageBubbles);
+      const newImgs = images.filter(img => !skipSources.has(imageSource(img)));
+      const pending = placeholders + newImgs.filter(img => !imageReady(img)).length;
+      const imageState = JSON.stringify([placeholders, newImgs.map(img => [imageSource(img), imageReady(img)])]);
+      if (pending && !pendingImageSince) pendingImageSince = now;
+      else if (!pending) pendingImageSince = 0;
+      if (combined !== lastCombinedText || imageState !== lastImageState) {
         lastCombinedText = combined;
+        lastImageState = imageState;
         lastChangeAt = now;
-        if (combined.length > 0) sawNewContent = true;
-      } else if (hasNewImgs && !sawNewContent) {
-        sawNewContent = true;
-        lastChangeAt = now;
+        if (combined.length > 0 || newImgs.some(imageReady)) sawNewContent = true;
       }
 
       const idleMs = now - lastChangeAt;
-      if (!generating && sawNewContent && idleMs >= quietWindowMs) {
-        const attachments = await extractImagesFromElements(newBubbles.map((b) => b.el));
-        return { text: lastCombinedText, attachments, needsApproval: false };
+      if (!generating && sawNewContent && idleMs >= quietWindowMs && (!pending || now - pendingImageSince >= 12000)) {
+        const imageResult = await extractImagesFromBubbles(fresh.imageBubbles, skipSources);
+        imageResult.imageCapture.unanchored = fresh.unanchored;
+        return { text: lastCombinedText, ...imageResult, needsApproval: false };
       }
       if (allowEmptyOnIdle && !generating && !sawGeneration && !sawApproval && now - startAt >= 4500) {
         return { text: '', attachments: [], needsApproval: false };
@@ -918,12 +1028,11 @@
     }
 
     const finalApprovals = pushApprovalsIfChanged(true);
-    const bubbles = collectConversationBubbles();
-    const assistantBubbles = bubbles.filter((b) => b.role === 'assistant');
-    const newBubbles = assistantBubbles.length > beforeAssistantCount ? assistantBubbles.slice(beforeAssistantCount) : [];
-    const attachments = await extractImagesFromElements(newBubbles.map((b) => b.el));
-    if (lastCombinedText || attachments.length > 0 || finalApprovals.length > 0) {
-      return { text: lastCombinedText, attachments, needsApproval: finalApprovals.length > 0 };
+    const latest = freshReply(collectConversationBubbles(), replySnapshot);
+    const imageResult = await extractImagesFromBubbles(latest.imageBubbles, skipSources);
+    imageResult.imageCapture.unanchored = latest.unanchored;
+    if (lastCombinedText || imageResult.attachments.length > 0 || finalApprovals.length > 0) {
+      return { text: lastCombinedText, ...imageResult, needsApproval: finalApprovals.length > 0 };
     }
     throw Object.assign(new Error(`Gemini Agent 响应超时 (${Math.round(timeoutMs / 1000)}s)`), { code: 'TIMEOUT' });
   }
@@ -983,9 +1092,7 @@
       activeTaskId = taskId;
 
       const composerRoot = findComposerContainer(input);
-      const beforeBubbles = collectConversationBubbles();
-      const beforeAssistantCount = beforeBubbles.filter((b) => b.role === 'assistant').length;
-      const beforeLastAssistantText = beforeBubbles.filter((b) => b.role === 'assistant').at(-1)?.text || '';
+      const replySnapshot = snapshotReply(collectConversationBubbles(), prompt);
 
       if (files.length > 0) {
         await attachFilesToComposer(input, composerRoot, files);
@@ -1026,8 +1133,7 @@
       }
 
       const result = await waitForAssistantCompletion({
-        beforeAssistantCount,
-        beforeLastAssistantText,
+        replySnapshot,
         timeoutMs,
         signal: ctrl.signal,
       });
@@ -1037,6 +1143,7 @@
         ok: true,
         text: result.text,
         attachments: result.attachments,
+        imageCapture: result.imageCapture,
         needsApproval: result.needsApproval || approvals.length > 0,
         approvals,
         tabUrl: location.href,

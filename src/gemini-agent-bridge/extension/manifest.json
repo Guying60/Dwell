@@ -10,7 +10,8 @@
     "scripting"
   ],
   "host_permissions": [
-    "https://gemini.google.com/*"
+    "https://gemini.google.com/*",
+    "https://lh3.google.com/*"
   ],
   "action": {
     "default_title": "Gemini Agent Bridge",

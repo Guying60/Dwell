@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import vm from 'node:vm';
+import { validateImageRequest, downloadGeneratedImage, MAX_TURN_IMAGE_BYTES } from '../src/gemini-agent-bridge/extension/generated-image.js';
+
+const src = await readFile(new URL('../src/gemini-agent-bridge/extension/content-agent.js', import.meta.url), 'utf8');
+const from = src.indexOf('  function collectConversationBubbles(');
+const to = src.indexOf('  function classifyApprovalButtonRole(', from);
+const fixtureCode = `${src.slice(from, to)}\n({ collectConversationBubbles, snapshotReply, freshReply, collectImageCandidates, imageReady, extractImagesFromBubbles, readImageSource, readImageResponse })`;
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+
+class Element {
+  constructor(tag, attrs = {}, text = '', children = []) {
+    this.tagName = tag.toUpperCase(); this.attrs = attrs; this.text = text;
+    this.children = children; children.forEach(c => { c.parentElement = this; });
+  }
+  getAttribute(name) { return this.attrs[name] ?? null; }
+  matches(sel) {
+    if (sel === 'img') return this.tagName === 'IMG';
+    const m = sel.match(/^\[([^=\]]+)(?:="([^"]+)")?\]$/);
+    return Boolean(m && this.getAttribute(m[1]) !== null && (m[2] === undefined || this.getAttribute(m[1]) === m[2]));
+  }
+  querySelectorAll(sel) {
+    const matches = sel.split(',').map(s => s.trim());
+    const out = [];
+    for (const c of this.children) { if (matches.some(s => c.matches(s))) out.push(c); out.push(...c.querySelectorAll(sel)); }
+    return out;
+  }
+  querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+  closest(s) { for (let n = this; n; n = n.parentElement) if (n.matches(s)) return n; return null; }
+  getBoundingClientRect() { return { width: 200, height: 200 }; }
+}
+const el = (tag, attrs, text, ...children) => new Element(tag, attrs, text, children);
+const row = (role, text, ...children) => el('div', { 'data-testid': 'vega-bubble-action-row', 'data-role': role }, text, ...children);
+const img = (source = `data:image/png;base64,${PNG}`, ready = true) => Object.assign(el('img', {}, ''), { src: source, currentSrc: source, complete: ready, naturalWidth: ready ? 2048 : 0, naturalHeight: ready ? 2048 : 0 });
+const card = (...images) => el('div', { 'data-testid': 'vega-response-card' }, '', el('div', { 'data-testid': 'image-media-container' }, '', ...images));
+
+function harness(root, fetch = async () => { throw new Error('unexpected fetch'); }) {
+  return vm.runInNewContext(fixtureCode, {
+    VEGA_ROW: '[data-testid="vega-bubble-action-row"]', VEGA_RESPONSE: '[data-testid="vega-response-card"]', VEGA_IMAGE: '[data-testid="image-media-container"]',
+    TURN_IMAGE_BYTES: 10 * 1024 * 1024, RASTER_MIME: /^(?:image\/(?:png|jpeg|gif|webp))$/i,
+    document: root, location: { origin: 'https://gemini.google.com' }, HTMLElement: Element,
+    getPageMode: () => 'agent', extractBubbleText: e => e.text, isVisible: () => true,
+    URL, AbortSignal, fetch, btoa, Uint8Array,
+  });
+}
+
+test('captures actual Vega standalone generated image card within only the anchored user turn', async () => {
+  const old = row('user', 'old request');
+  const oldImage = img('data:image/png;base64,AAAA'), prior = card(oldImage);
+  const root = el('main', {}, '', old, row('assistant', 'old response'), prior);
+  const api = harness(root);
+  const snapshot = api.snapshotReply(api.collectConversationBubbles(), 'new logo');
+  const generated = img();
+  const uploaded = img('data:image/png;base64,BBBB');
+  const unrelated = img('data:image/png;base64,CCCC');
+  root.children.push(row('user', 'new logo', uploaded), row('assistant', 'here'), card(generated, img()), row('assistant', 'done'), row('user', 'other user turn'), card(unrelated));
+  const fresh = api.freshReply(api.collectConversationBubbles(), snapshot);
+  assert.deepEqual([...fresh.textBubbles.map(b => b.text)], ['here', '', 'done']);
+  const result = await api.extractImagesFromBubbles(fresh.imageBubbles);
+  assert.equal(result.imageCapture.candidates, 2);
+  assert.equal(result.attachments.length, 1);
+  assert.equal(result.attachments[0].base64, PNG);
+  assert.equal(result.imageCapture.captured, 1);
+  assert.ok(!api.collectImageCandidates(fresh.imageBubbles).images.includes(uploaded));
+  assert.ok(!api.collectImageCandidates(fresh.imageBubbles).images.includes(oldImage));
+  assert.ok(!api.collectImageCandidates(fresh.imageBubbles).images.includes(unrelated));
+});
+
+test('not-yet-loaded image is recognized as pending; unanchored conversation cannot leak it', async () => {
+  const root = el('main', {}, '', row('user', 'previous'));
+  const api = harness(root);
+  const snap = api.snapshotReply(api.collectConversationBubbles(), 'requested image');
+  const pending = img(undefined, false);
+  root.children.push(row('user', 'unrelated manual input'), card(pending));
+  assert.equal(api.freshReply(api.collectConversationBubbles(), snap).imageBubbles.length, 0);
+  root.children.pop(); root.children.pop();
+  root.children.push(row('user', 'requested image'), card(pending));
+  const fresh = api.freshReply(api.collectConversationBubbles(), snap);
+  assert.equal(api.collectImageCandidates(fresh.imageBubbles).images.length, 1);
+  assert.equal(api.imageReady(pending), false);
+  assert.equal((await api.extractImagesFromBubbles(fresh.imageBubbles)).imageCapture.unready, 1);
+});
+
+test('image URL and raw-byte budget reject arbitrary URLs and oversized media', async () => {
+  const calls = [];
+  const api = harness(el('main', {}, ''), async (url, options) => {
+    calls.push({ url, options });
+    return new Response(Buffer.from(PNG, 'base64'), { headers: { 'content-type': 'image/png' } });
+  });
+  await assert.rejects(api.readImageSource('file:///private.png', 1000), /source/);
+  await assert.rejects(api.readImageSource('https://evil.invalid/pic.png', 1000), /source/);
+  await assert.rejects(api.readImageSource(`data:image/png;base64,${PNG}`, 5), /limit/);
+  assert.equal(calls.length, 0);
+  const result = await api.readImageSource('https://gemini.google.com/fixture.png', 1000);
+  assert.equal(result.base64, PNG);
+  assert.equal(calls[0].options.redirect, 'error');
+  await assert.rejects(api.readImageResponse(new Response(new Uint8Array(1000), { headers: { 'content-type': 'image/png' } }), 100), /limit/);
+});
+
+test('privileged generated image read is restricted to the current top-level Gemini tab and CDN path', () => {
+  const source = 'https://lh3.google.com/gg/fixture?signature=fake';
+  const request = { source, limit: 1000, taskId: 'test-turn' };
+  const sender = { tab: { id: 7, url: 'https://gemini.google.com/agent' }, url: 'https://gemini.google.com/agent', frameId: 0 };
+  const task = { tabId: 7 };
+  assert.deepEqual(validateImageRequest(request, sender, task), { url: source, limit: 1000 });
+  assert.equal(validateImageRequest(request, sender, null), null);
+  assert.equal(validateImageRequest(request, { ...sender, frameId: 1 }, task), null);
+  assert.equal(validateImageRequest(request, sender, { tabId: 8 }), null);
+  assert.equal(validateImageRequest(request, { ...sender, url: 'https://example.invalid/agent' }, task), null);
+  for (const invalid of ['https://evil.invalid/gg/1', 'https://lh3.google.com/other/path', 'https://lh3.google.com:444/gg/1', 'https://user:pass@lh3.google.com/gg/1', 'https://lh3.google.com/gg/a%2f..%2fadmin', 'file:///private.png']) {
+    assert.equal(validateImageRequest({ ...request, source: invalid }, sender, task), null);
+  }
+  assert.equal(validateImageRequest({ ...request, limit: MAX_TURN_IMAGE_BYTES + 1 }, sender, task), null);
+});
+
+test('original image bytes fetched without redirects; credentialed retry only for 401/403', async () => {
+  const url = 'https://lh3.google.com/gg/fixture';
+  const request = { url, limit: 1000 };
+  const bytes = Buffer.from(PNG, 'base64');
+  const calls = [];
+  const result = await downloadGeneratedImage(request, async (source, opts) => {
+    calls.push({ source, credentials: opts.credentials, redirect: opts.redirect, referrerPolicy: opts.referrerPolicy });
+    return calls.length === 1 ? new Response(null, { status: 403 }) : new Response(bytes, { headers: { 'content-type': 'image/png' } });
+  });
+  assert.deepEqual(result, { ok: true, bytes: bytes.length, mimeType: 'image/png', base64: PNG });
+  assert.deepEqual(calls, [
+    { source: url, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' },
+    { source: url, credentials: 'include', redirect: 'error', referrerPolicy: 'no-referrer' },
+  ]);
+  const unexpected = () => { assert.fail('Invalid target was requested'); };
+  assert.deepEqual(await downloadGeneratedImage({ ...request, url: 'http://127.0.0.1/private' }, unexpected), { ok: false, code: 'source' });
+  assert.deepEqual(await downloadGeneratedImage(request, async () => { throw new Error('redirect prevented'); }), { ok: false, code: 'fetch' });
+  assert.deepEqual(await downloadGeneratedImage(request, async () => new Response(new Uint8Array(100), { headers: { 'content-type': 'image/png' } })), { ok: false, code: 'source' });
+  assert.deepEqual(await downloadGeneratedImage({ ...request, limit: 65 }, async () => new Response(bytes, { headers: { 'content-type': 'image/png' } })), { ok: false, code: 'limit' });
+});

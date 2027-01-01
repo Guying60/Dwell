@@ -205,6 +205,7 @@ qunxi/
 - **开启后台主动消息转发**：在 `config.json` 中将对应 Agent 的 `proactive_poll.enabled` 设为 `true`（Muse 默认端点 `/v1/muse/chat?max=5`，Gemini Agent 默认端点 `/v1/agent/messages?max=5`）。该功能会读取桥接页面的最新 AI 回复，请只对明确用于 QQ 群聊的会话开启。
 - **浏览器防休眠建议**：在浏览器性能设置中仅将 `gemini.google.com` 与 `muse.ai` 加入「始终保持活动」列表。Muse 桥接提供任务级 `TURN_DIAG` 日志，帮助定位标签页冻结、桥接心跳、输入与提交确认等阶段；仍需确保浏览器、网页登录态和 QQ 协议端可用，不保证被系统冻结的页面一定能在后台执行。
 - **消息格式**：Web 控制台渲染列表、粗体、行内代码与代码块，并对消息中的 HTML 进行转义；不会把网页模拟发言伪装成主人 QQ 的原生气泡。
+- **Gemini 生成图片**：Gemini 扩展需额外获得 `https://lh3.google.com/*` 主机访问权限，以读取该 Agent 当前回合生成的 Google `/gg/` 图像。桥接只读取绑定标签页的对应回合，拒绝其他来源与重定向，最多传输 4 张、合计 10 MiB；可查看 `IMAGE_CAPTURE` 日志定位图片采集失败。更新扩展后需在扩展管理页重新加载并刷新 Gemini Agent 网页。
 - **OneBot 显示连接但 QQ 消息发不出**：WebSocket 已连接不等于机器人 QQ 已登录。遇到 `Direct client not logged in` 时，请在协议端确认 QQ 登录态及认证网络是否正常；中枢会保留网页回复并记录 QQ 投递失败。
 
 ### 运行自动化测试

@@ -128,11 +128,11 @@ export class MediaStore {
     return this.saveBuffer(Buffer.from(b64, 'base64'), origName);
   }
 
-  async saveFromUrl(remoteUrl, { headers = {}, timeoutMs = 15000 } = {}) {
+  async saveFromUrl(remoteUrl, { headers = {}, timeoutMs = 15000, redirect = 'follow' } = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(remoteUrl, { headers, signal: controller.signal });
+      const res = await fetch(remoteUrl, { headers, signal: controller.signal, redirect });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = await readResponseWithLimit(res, MAX_IMAGE_BYTES);
       let urlName = 'image';
