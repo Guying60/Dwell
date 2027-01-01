@@ -742,6 +742,7 @@ export class GroupOrchestrator extends EventEmitter {
         required: true,
         allowFollowUp: true,
         isBotToBotTurn: false,
+        followUpOwnerDirected: true,
         epoch,
       });
       return;
@@ -789,6 +790,7 @@ export class GroupOrchestrator extends EventEmitter {
         required: false,
         allowFollowUp: true,
         isBotToBotTurn: true,
+        ownerDirectedToOther: Boolean(opts.followUpOwnerDirected),
         epoch: opts.epoch,
       });
     }
@@ -839,7 +841,7 @@ export class GroupOrchestrator extends EventEmitter {
     return { ok: true };
   }
 
-  async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch, retryEntry = null }) {
+  async _executeSingleTurn(agentKey, { required, allowFollowUp, isBotToBotTurn, epoch, retryEntry = null, ownerDirectedToOther = false }) {
     if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
       routeDiag('TURN_QUEUE',{agent:agentKey,result:'skipped',reasonCode:'ROUTING_CHANGED'});
       if (retryEntry) this._updateDeliveries([retryEntry], agentKey, { state: 'not_sent', code: 'ROUTING_CHANGED' });
@@ -864,7 +866,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     const agentCfg = this.config.agents[agentKey];
     const bridge = this.bridges[agentKey];
-    const prompt = this.buildPrompt(agentKey, items, { required });
+    const prompt = this.buildPrompt(agentKey, items, { required, ownerDirectedToOther });
     const batchImages = items.flatMap((m) => m.images || []).slice(-4);
     const tracked = this._deliveryEntries(agentKey, items);
     const requestId = tracked.length ? randomUUID() : null;
@@ -1072,15 +1074,24 @@ export class GroupOrchestrator extends EventEmitter {
   /**
    * Builds a natural-language Chinese message envelope that labels every speaker clearly.
    */
-  buildPrompt(agentKey, items, { required }) {
+  buildPrompt(agentKey, items, { required, ownerDirectedToOther = false } = {}) {
     const ownerName = this.config.qq.owner_name;
     const otherKey = this._getOtherAgentKey(agentKey);
     const otherName = otherKey ? this.config.agents[otherKey].display_name : '另一位AI';
     const body = items.map((m) => `${m.senderName}：${m.text}`).join('\n');
+    const hasOwnerMessage = items.some((m) => m.senderRole === 'owner');
+    const hasOtherAgent = Boolean(otherKey && items.some((m) => m.senderRole === otherKey));
 
-    const footer = required
-      ? `（上面是群里最新对话，请区分发言人不要把 ${otherName} 的观点当成 ${ownerName} 本人的记忆。直接用你平时的自然口吻回复群里即可，不需要加名字前缀。）`
-      : `（上面是 ${otherName} 在群里刚发的新消息。默认鼓励你像真人群友一样自然接茬——简短回应、接梗、吐槽、补充细节或汇报进度都可以，不要带名字前缀；只有在话题已经彻底结束、继续接话会明显重复兜圈时，才只回复 [PASS]。）`;
+    let footer;
+    if (required || (hasOwnerMessage && !ownerDirectedToOther && !hasOtherAgent)) {
+      footer = `（上面是群里最新对话，请区分发言人不要把 ${otherName} 的观点当成 ${ownerName} 本人的记忆。直接用你平时的自然口吻回复群里即可，不需要加名字前缀。）`;
+    } else if (hasOwnerMessage && !ownerDirectedToOther) {
+      footer = `（上面是 ${ownerName} 刚在群里发的新消息，${otherName} 先回了一句，这一轮你还没说过话。请区分发言人，不要把 ${otherName} 的观点当成 ${ownerName} 本人的记忆；像真人群友一样顺口回一句——哪怕只是简短表态、附和、补一句细节或接个梗都很自然，不要带名字前缀。）`;
+    } else if (hasOwnerMessage && ownerDirectedToOther) {
+      footer = `（上面是 ${ownerName} 在群里点名和 ${otherName} 的对话${hasOtherAgent ? `，${otherName} 已先回复` : ''}。如果你有补充、能帮忙或适合顺口搭腔，请区分发言人直接自然接一句，不要带名字前缀；如果这轮只涉及他们俩、不需要你插话，就只回复 [PASS]。）`;
+    } else {
+      footer = `（上面是 ${otherName} 在群里刚发的新消息。默认鼓励你像真人群友一样自然接茬——简短回应、接梗、吐槽、补充细节或汇报进度都可以，不要带名字前缀；只有在双方已经来回客套收尾、再接话明显没新内容时，才只回复 [PASS]。）`;
+    }
 
     return [`【QQ三人小群消息同步（群成员：${ownerName}、你、${otherName}）】`, body, '', footer].join('\n');
   }
