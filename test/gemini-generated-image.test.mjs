@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { validateImageRequest, downloadGeneratedImage, MAX_TURN_IMAGE_BYTES } from '../src/gemini-agent-bridge/extension/generated-image.js';
 
 const src = await readFile(new URL('../src/gemini-agent-bridge/extension/content-agent.js', import.meta.url), 'utf8');
-const from = src.indexOf('  function collectConversationBubbles(');
+const from = src.indexOf('  function approvedGeneratedSource(');
 const to = src.indexOf('  function classifyApprovalButtonRole(', from);
 const fixtureCode = `${src.slice(from, to)}\n({ collectConversationBubbles, snapshotReply, freshReply, collectImageCandidates, imageReady, extractImagesFromBubbles, readImageSource, readImageResponse })`;
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
@@ -38,7 +38,7 @@ const card = (...images) => el('div', { 'data-testid': 'vega-response-card' }, '
 
 function harness(root, fetch = async () => { throw new Error('unexpected fetch'); }) {
   return vm.runInNewContext(fixtureCode, {
-    VEGA_ROW: '[data-testid="vega-bubble-action-row"]', VEGA_RESPONSE: '[data-testid="vega-response-card"]', VEGA_IMAGE: '[data-testid="image-media-container"]',
+    VEGA_ROW: '[data-testid="vega-bubble-action-row"]', VEGA_RESPONSE: '[data-testid="vega-response-card"]', VEGA_IMAGE: '[data-testid="image-media-container"]', VEGA_ASSISTANT_STACK: '[data-testid="vega-assistant-turn-stack"]',
     TURN_IMAGE_BYTES: 10 * 1024 * 1024, RASTER_MIME: /^(?:image\/(?:png|jpeg|gif|webp))$/i,
     document: root, location: { origin: 'https://gemini.google.com' }, HTMLElement: Element,
     getPageMode: () => 'agent', extractBubbleText: e => e.text, isVisible: () => true,
@@ -81,6 +81,31 @@ test('not-yet-loaded image is recognized as pending; unanchored conversation can
   assert.equal(api.collectImageCandidates(fresh.imageBubbles).images.length, 1);
   assert.equal(api.imageReady(pending), false);
   assert.equal((await api.extractImagesFromBubbles(fresh.imageBubbles)).imageCapture.unready, 1);
+});
+
+test('assistant-stack skeleton waits for lazy approved CDN media, never another user turn', async () => {
+  const earlier=card(img('data:image/png;base64,AAAA'));
+  const root=el('main',{},'',row('user','earlier'),row('assistant','earlier reply'),earlier);
+  const api=harness(root,async()=>new Response(Buffer.from(PNG,'base64'),{headers:{'content-type':'image/png'}}));
+  const snapshot=api.snapshotReply(api.collectConversationBubbles(),'draw an image');
+  const pending=el('div',{'data-testid':'vega-response-card'},'');
+  const stack=el('div',{'data-testid':'vega-assistant-turn-stack'},'',row('assistant','working'),pending,row('assistant','done'));
+  root.children.push(row('user','draw an image'),stack,row('user','next user'),card(img()));
+  let fresh=api.freshReply(api.collectConversationBubbles(),snapshot);
+  assert.equal(api.collectImageCandidates(fresh.imageBubbles).placeholders,0,'generic tool shell alone is not an image');
+  assert.equal(api.collectImageCandidates(fresh.imageBubbles,true).placeholders,1,'anchored image intent waits for assistant card shell');
+  const generated=img('https://lh3.google.com/gg/fixture',false);
+  generated.getBoundingClientRect=()=>({width:0,height:0});
+  pending.children.push(generated);generated.parentElement=pending;
+  fresh=api.freshReply(api.collectConversationBubbles(),snapshot);
+  const candidates=api.collectImageCandidates(fresh.imageBubbles);
+  assert.equal(candidates.placeholders,0);
+  assert.deepEqual([...candidates.images],[generated]);
+  pending.children.push(img('https://arbitrary.invalid/fixture',false));
+  const result=await api.extractImagesFromBubbles(fresh.imageBubbles);
+  assert.equal(result.imageCapture.captured,1);
+  assert.equal(result.imageCapture.lazyFetched,1);
+  assert.equal(result.attachments[0].base64,PNG);
 });
 
 test('image URL and raw-byte budget reject arbitrary URLs and oversized media', async () => {

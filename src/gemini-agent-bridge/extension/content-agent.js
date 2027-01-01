@@ -18,6 +18,8 @@
   const VEGA_ROW = '[data-testid="vega-bubble-action-row"]';
   const VEGA_RESPONSE = '[data-testid="vega-response-card"]';
   const VEGA_IMAGE = '[data-testid="image-media-container"]';
+  const VEGA_ASSISTANT_STACK = '[data-testid="vega-assistant-turn-stack"]';
+  const LATE_MEDIA_SETTLE_MS = 10000;
   // Hub MediaStore caps images at 10 MiB; keep the entire base64 WS turn below 16 MiB.
   const TURN_IMAGE_BYTES = 10 * 1024 * 1024;
   const RASTER_MIME = /^(?:image\/(?:png|jpeg|gif|webp))$/i;
@@ -494,6 +496,26 @@
    * Lists ordered chat bubbles on either /agent (React + Base UI "Vega") or /app (Angular).
    * Returns Array<{ role: 'user' | 'assistant', el: HTMLElement, text: string }>.
    */
+  function approvedGeneratedSource(src) {
+    if (!src) return false;
+    try {
+      const u = new URL(src, location.origin);
+      return u.origin === 'https://lh3.google.com' && /^\/gg(?:\/|$)/.test(u.pathname) && !u.username && !u.password;
+    } catch { return false; }
+  }
+
+  function approvedSrcset(img) {
+    return [...new Set((img.getAttribute('srcset') || '').split(',').map(s => s.trim().split(/\s+/)[0]).filter(approvedGeneratedSource))];
+  }
+
+  function approvedGeneratedImage(img) {
+    return approvedGeneratedSource(img.currentSrc || img.src) || approvedSrcset(img).length > 0;
+  }
+
+  function hasGeneratedMedia(root) {
+    return Boolean(root.querySelector(VEGA_IMAGE) || Array.from(root.querySelectorAll('img')).some(approvedGeneratedImage));
+  }
+
   function collectConversationBubbles() {
     const mode = getPageMode();
 
@@ -502,17 +524,22 @@
     if (vegaRows.length > 0) {
       // Nano Banana output is a standalone response card BETWEEN text rows, not a descendant
       // of either action row. Only assistant response cards with image media qualify here.
-      const rows = Array.from(document.querySelectorAll(`${VEGA_ROW},${VEGA_RESPONSE}`)).filter(el =>
-        isVisible(el) && (el.matches(VEGA_ROW) || (!el.querySelector(VEGA_ROW) && el.querySelector(VEGA_IMAGE))),
-      );
+      const rows = Array.from(document.querySelectorAll(`${VEGA_ROW},${VEGA_RESPONSE}`)).filter(el => {
+        if (el.matches(VEGA_ROW)) return isVisible(el);
+        // The current Vega card may initially have no media child or no layout box while
+        // hydrated in a background tab. The assistant-turn stack is the ownership signal.
+        if (el.querySelector(VEGA_ROW)) return false;
+        const inStack = Boolean(el.closest(VEGA_ASSISTANT_STACK));
+        return (inStack || hasGeneratedMedia(el)) && (isVisible(el) || inStack && !el.hidden && el.getAttribute('aria-hidden') !== 'true');
+      });
       return rows.map((row) => {
-        if (row.matches(VEGA_RESPONSE)) return { role: 'assistant', el: row, text: '', imageCard: true };
+        if (row.matches(VEGA_RESPONSE)) return { role: 'assistant', el: row, text: '', imageCard: hasGeneratedMedia(row), mediaShell: true };
         const replyBtn = row.querySelector('button[aria-label="Reply to message"]');
         const explicitRole = (row.getAttribute('data-role') || row.getAttribute('data-message-role') || '').toLowerCase();
         let role = 'assistant';
         if (explicitRole === 'user' || explicitRole === 'human') {
           role = 'user';
-        } else if (explicitRole === 'assistant' || explicitRole === 'model') {
+        } else if (explicitRole === 'assistant' || explicitRole === 'model' || row.closest(VEGA_ASSISTANT_STACK)) {
           role = 'assistant';
         } else if (replyBtn && isVisible(replyBtn)) {
           const btnRect = replyBtn.getBoundingClientRect();
@@ -526,7 +553,7 @@
           }
         }
         const responseCard = role === 'assistant' ? row.closest(VEGA_RESPONSE) : null;
-        const imageCard = responseCard?.querySelectorAll(VEGA_ROW).length === 1 && responseCard.querySelector(VEGA_IMAGE);
+        const imageCard = responseCard?.querySelectorAll(VEGA_ROW).length === 1 && hasGeneratedMedia(responseCard);
         return { role, el: imageCard ? responseCard : row, text: extractBubbleText(row), imageCard: Boolean(imageCard) };
       });
     }
@@ -621,30 +648,48 @@
     });
   }
 
-  function collectImageCandidates(bubbles) {
+  function collectImageCandidates(bubbles, includeGenericShells = false) {
     const images = new Set();
     let placeholders = 0;
     for (const bubble of bubbles) {
       if (bubble.role !== 'assistant') continue;
+      // A generic standalone tool/card shell may not be media at all. Only an explicit
+      // anchored image-intent turn treats a still-unmaterialized shell as a placeholder.
+      if (bubble.mediaShell && !bubble.imageCard) {
+        const generated = Array.from(bubble.el.querySelectorAll('img')).filter(approvedGeneratedImage);
+        for (const img of generated) images.add(img);
+        if (!generated.length && includeGenericShells) placeholders++;
+        continue;
+      }
       const containers = bubble.imageCard ? Array.from(bubble.el.querySelectorAll(VEGA_IMAGE)) : [];
       if (containers.length) {
         for (const container of containers) {
-          const imgs = Array.from(container.querySelectorAll('img')).filter(isVisible);
+          const imgs = Array.from(container.querySelectorAll('img')).filter(img => !img.hidden && img.getAttribute('aria-hidden') !== 'true');
           if (!imgs.length) placeholders++;
           for (const img of imgs) images.add(img);
         }
       } else {
+        let found = false;
         for (const img of bubble.el.querySelectorAll('img')) {
           const rect = img.getBoundingClientRect();
-          // Avoid avatars, reaction emoji and other small decorative assets.
-          if (isVisible(img) && rect.width >= 64 && rect.height >= 64) images.add(img);
+          // An exact approved generated CDN source is a stronger media signal than layout
+          // dimensions. Other assets still require the existing visible, non-icon size.
+          if (approvedGeneratedImage(img) || isVisible(img) && rect.width >= 64 && rect.height >= 64) {
+            images.add(img); found = true;
+          }
         }
+        if (bubble.imageCard && !found) placeholders++;
       }
     }
     return { images: [...images], placeholders };
   }
 
-  const imageSource = img => img.currentSrc || img.src || '';
+  const imageSource = img => {
+    const selected = img.currentSrc || img.src;
+    if (selected) return selected;
+    const choices = approvedSrcset(img);
+    return choices.length === 1 ? choices[0] : '';
+  };
   const imageReady = img => Boolean(imageSource(img) && img.complete && img.naturalWidth >= 64 && img.naturalHeight >= 64);
 
   function snapshotReply(bubbles, expectedPrompt) {
@@ -761,20 +806,22 @@
     return read('include');
   }
 
-  async function extractImagesFromBubbles(bubbles, skipSources = new Set()) {
-    const { images, placeholders } = collectImageCandidates(bubbles);
+  async function extractImagesFromBubbles(bubbles, skipSources = new Set(), includeGenericShells = false) {
+    const { images, placeholders } = collectImageCandidates(bubbles, includeGenericShells);
     const attachments = [];
-    const stats = { candidates: images.length + placeholders, captured: 0, unready: placeholders, source: 0, fetch: 0, limit: 0 };
+    const stats = { candidates: images.length + placeholders, captured: 0, unready: placeholders, source: 0, fetch: 0, limit: 0, lazyFetched: 0 };
     const seenUrls = new Set(skipSources);
     let remaining = TURN_IMAGE_BYTES;
     for (const img of images) {
-      if (!imageReady(img)) { stats.unready++; continue; }
       const src = imageSource(img);
+      const lazy = !imageReady(img);
+      if (lazy && !approvedGeneratedSource(src)) { stats.unready++; continue; }
       if (seenUrls.has(src)) continue;
       seenUrls.add(src);
       if (attachments.length >= 4 || remaining < 64) { stats.limit++; continue; }
       try {
         const result = await readImageSource(src, remaining);
+        if (lazy) stats.lazyFetched++;
         const ext = result.mimeType.split('/')[1].replace('jpeg', 'jpg');
         attachments.push({ filename: `gemini_${attachments.length + 1}.${ext}`, mimeType: result.mimeType, base64: result.base64, kind: 'image' });
         remaining -= result.bytes;
@@ -987,6 +1034,9 @@
     return { text: stalePass ? '' : raw, pass, stalePass };
   }
 
+  const IMAGE_INTENT_RE = /(?:生成(?:一张|一幅|几张|新的)?(?:图片|图像|照片|插画|配图)|图像生成|图片生成|生图|出图|画(?:一张|一幅|个|张|给|出来)|(?:帮我|给我|为你|为我)画|绘制|制作(?:一张|一幅)?(?:图片|插画|海报|头像)|(?:generate|create|draw|render|make|creating|generating|drawing)\s+(?:(?:an?|the|this|your|new|some)\s+){0,3}(?:image|picture|illustration|artwork|photo|poster|logo)s?)/i;
+  function expectsImage(prompt, reply) { return IMAGE_INTENT_RE.test(String(prompt || '')) || IMAGE_INTENT_RE.test(String(reply || '')); }
+
   async function waitForAssistantCompletion({
     replySnapshot,
     timeoutMs = 240_000,
@@ -1006,6 +1056,7 @@
     let lastApprovalCheck = 0;
     let lastImageState = '';
     let pendingImageSince = 0;
+    let lastGeneratingAt = 0, lateMediaLogged = false, observedImageCandidates = 0, observedPlaceholders = 0;
     const skipSources = replySnapshot.expectedPrompt === undefined ? replySnapshot.priorImages : new Set();
     const historical = [...replySnapshot.users, ...replySnapshot.assistants].map(b => b.el);
     let priorSignals = '', firstReply = false, previousPass = '', quietLogged = false, approvalLogged = false;
@@ -1023,7 +1074,7 @@
         priorSignals = signalsKey;
         trace('generation_state', signals);
       }
-      if (generating) sawGeneration = true;
+      if (generating) { sawGeneration = true; lastGeneratingAt = now; }
 
       const bubbles = collectConversationBubbles();
       observeDelivery(bubbles);
@@ -1052,8 +1103,11 @@
       const passKey = reply.pass ? String(fresh.anchored) : '';
       if (passKey && passKey !== previousPass) trace('pass_candidate', { anchored: fresh.anchored, stalePass: reply.stalePass, ...signals });
       previousPass = passKey;
-      const { images, placeholders } = collectImageCandidates(fresh.imageBubbles);
+      const imageExpected = fresh.anchored && !reply.pass && expectsImage(replySnapshot.expectedPrompt, combined);
+      const { images, placeholders } = collectImageCandidates(fresh.imageBubbles, imageExpected);
       const newImgs = images.filter(img => !skipSources.has(imageSource(img)));
+      observedImageCandidates = Math.max(observedImageCandidates, newImgs.length);
+      observedPlaceholders = Math.max(observedPlaceholders, placeholders);
       const pending = placeholders + newImgs.filter(img => !imageReady(img)).length;
       const imageState = JSON.stringify([placeholders, newImgs.map(img => [imageSource(img), imageReady(img)])]);
       if (pending && !pendingImageSince) pendingImageSince = now;
@@ -1062,7 +1116,7 @@
         lastCombinedText = combined;
         lastImageState = imageState;
         lastChangeAt = now;
-        if (combined.length > 0 || newImgs.some(imageReady)) sawNewContent = true;
+        if (combined.length > 0 || newImgs.some(img => imageReady(img) || approvedGeneratedSource(imageSource(img)))) sawNewContent = true;
       }
 
       const idleMs = now - lastChangeAt;
@@ -1070,9 +1124,15 @@
         quietLogged = true;
         trace('pass_quiet_wait', { anchored: fresh.anchored, stableMs: idleMs, pendingImages: pending });
       }
-      if (!generating && sawNewContent && (combined.length > 0 || newImgs.some(imageReady)) && idleMs >= quietWindowMs && (!pending || now - pendingImageSince >= 12000)) {
-        const imageResult = await extractImagesFromBubbles(fresh.imageBubbles, skipSources);
-        imageResult.imageCapture.unanchored = fresh.unanchored;
+      const lateMediaWait = imageExpected && observedImageCandidates === 0 && observedPlaceholders === 0 &&
+        now - Math.max(lastChangeAt, lastGeneratingAt) < LATE_MEDIA_SETTLE_MS;
+      if (!generating && sawNewContent && lateMediaWait && idleMs >= quietWindowMs && !lateMediaLogged) {
+        lateMediaLogged = true;
+        trace('image_settle_wait', { anchored: true, stableMs: idleMs, pendingImages: pending });
+      }
+      if (!generating && sawNewContent && (combined.length > 0 || newImgs.some(img => imageReady(img) || approvedGeneratedSource(imageSource(img)))) && idleMs >= quietWindowMs && !lateMediaWait && (!pending || now - pendingImageSince >= 12000)) {
+        const imageResult = await extractImagesFromBubbles(fresh.imageBubbles, skipSources, imageExpected);
+        Object.assign(imageResult.imageCapture, { unanchored: fresh.unanchored, observedImages: observedImageCandidates, observedPlaceholders, imageExpected: Number(imageExpected), lateMediaWait: Number(lateMediaLogged) });
         trace('reply_finished', { anchored: fresh.anchored, pass: reply.pass, stableMs: idleMs, pendingImages: pending });
         return { text: lastCombinedText, ...imageResult, needsApproval: false };
       }
@@ -1088,8 +1148,9 @@
     const finalBubbles = collectConversationBubbles();
     observeDelivery(finalBubbles);
     const latest = freshReply(finalBubbles, replySnapshot);
-    const imageResult = await extractImagesFromBubbles(latest.imageBubbles, skipSources);
-    imageResult.imageCapture.unanchored = latest.unanchored;
+    const finalImageExpected = latest.anchored && !CONTROL_PASS_RE.test(lastCombinedText) && expectsImage(replySnapshot.expectedPrompt, lastCombinedText);
+    const imageResult = await extractImagesFromBubbles(latest.imageBubbles, skipSources, finalImageExpected);
+    Object.assign(imageResult.imageCapture, { unanchored: latest.unanchored, observedImages: observedImageCandidates, observedPlaceholders, imageExpected: Number(finalImageExpected), lateMediaWait: Number(lateMediaLogged) });
     const finalReply = freshReplyText(latest, replySnapshot);
     // An old unanchored PASS, or a PASS still accompanied by actual generation at deadline,
     // is not proof of a completed turn. Retain ordinary reply/image/approval behavior.

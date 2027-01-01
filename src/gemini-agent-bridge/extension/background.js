@@ -655,17 +655,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'READ_GENERATED_IMAGE') {
     const task = activeTurnTickers.get(msg.taskId);
     const request = validateImageRequest(msg, sender, task);
-    if (!request) { sendResponse({ ok: false, code: 'scope' }); return false; }
+    if (!request) {
+      if (task && task.tabId === sender?.tab?.id) sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: 'SCOPE' });
+      sendResponse({ ok: false, code: 'scope' }); return false;
+    }
     if (task.imageInFlight || task.imageCount >= 4 || task.imageBytes >= MAX_TURN_IMAGE_BYTES - 64) {
       sendResponse({ ok: false, code: 'limit' }); return false;
     }
     task.imageInFlight = true;
     request.limit = Math.min(request.limit, MAX_TURN_IMAGE_BYTES - task.imageBytes);
     (async () => {
-      if (!await chrome.permissions.contains({ origins: ['https://lh3.google.com/*'] })) return { ok: false, code: 'permission' };
+      if (!await chrome.permissions.contains({ origins: ['https://lh3.google.com/*'] })) {
+        sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: 'PERMISSION' });
+        return { ok: false, code: 'permission' };
+      }
       const result = await downloadGeneratedImage(request);
       if (activeTurnTickers.get(msg.taskId) !== task) return { ok: false, code: 'cancelled' };
       if (result.ok) { task.imageBytes += result.bytes; task.imageCount++; }
+      sendWs({ type: 'TURN_DIAGNOSTIC', taskId: msg.taskId, stage: 'image_fetch', code: result.ok ? 'OK' : String(result.code || 'fetch').toUpperCase() });
       return result;
     })().then(sendResponse).catch(() => sendResponse({ ok: false, code: 'fetch' })).finally(() => { task.imageInFlight = false; });
     return true;

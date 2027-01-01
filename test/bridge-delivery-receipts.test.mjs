@@ -97,7 +97,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
   test(`${name}: delivery proof requires new exact user anchor and media if present`,async()=>{
     const file=name==='muse'?'content-muse.js':'content-agent.js';
     const source=await fs.readFile(new URL(`../src/${name}-agent-bridge/extension/${file}`,import.meta.url),'utf8');
-    const start=source.indexOf('  function hasDeliveryAnchor('),end=source.indexOf('\n  }',start)+4;
+    const anchorStart=source.indexOf('  function hasDeliveryAnchor('),start=name==='muse'?source.indexOf('  function isMeaningfulNativeAssistant('):anchorStart,end=source.indexOf('\n  }',anchorStart)+4;
     const normalize=s=>String(s||'').replace(/\s+/g,' ').trim();
     const ctx=vm.createContext({normalizePromptText:normalize,Set});
     vm.runInContext(source.slice(start,end),ctx);
@@ -107,8 +107,16 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     const proof=(b,f=false)=>name==='muse'?ctx.hasDeliveryAnchor(b,snapshot,'fixture',f):ctx.hasDeliveryAnchor(b,snapshot,f);
     assert.equal(proof([old]),false);
     assert.equal(proof([old,{...fresh,text:'different'}]),false);
-    assert.equal(proof([old,fresh]),true);
+    assert.equal(proof([old,fresh]),name!=='muse');
     assert.equal(proof([old,fresh],true),false);
-    assert.equal(proof([old,{...fresh,hasMedia:true,el:{querySelector:()=>({})}}],true),true);
+    assert.equal(proof([old,{...fresh,hasMedia:true,el:{querySelector:()=>({})}}],true),name!=='muse');
+    if(name==='muse') {
+      const assistant={role:'assistant',id:'reply',text:'answer',hasMedia:false};
+      assert.equal(proof([old,{...fresh,sendState:'pending'},assistant]),false,'pending UI is not proof');
+      assert.equal(proof([old,{...fresh,sendState:'sent'}]),true,'native explicit acknowledgement');
+      assert.equal(proof([old,fresh,assistant]),true,'new assistant content proves delivery');
+      assert.equal(proof([old,fresh,{...assistant,text:'Thinking…'}]),false,'placeholder is not proof');
+      assert.equal(proof([old,{...fresh,hasMedia:true},assistant],true),true);
+    }
   });
 }

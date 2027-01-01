@@ -41,7 +41,7 @@ const DIAG_STAGES = new Set([
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
-  'generation_observed', 'anchor_observed', 'content_done', 'content_error',
+  'generation_observed', 'anchor_observed', 'native_send_state', 'assistant_observed', 'delivery_confirmed', 'content_done', 'content_error',
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
@@ -51,7 +51,7 @@ export function formatTurnDiagnostic(msg) {
   for (const key of ['at', 'workerStartedAt', 'elapsedMs', 'tabId']) {
     if (Number.isSafeInteger(msg[key]) && msg[key] >= 0) result[key] = msg[key];
   }
-  for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored']) {
+  for (const key of ['active', 'discarded', 'frozen', 'minimized', 'shim', 'hidden', 'focused', 'inputReady', 'historyReady', 'sendButton', 'inputCleared', 'generating', 'anchored', 'nativePending', 'nativeConfirmed']) {
     if (typeof msg[key] === 'boolean' || msg[key] === null) result[key] = msg[key];
   }
   if (['READY', 'LOADING', 'UNKNOWN', 'UNAUTHENTICATED', 'BLOCKED'].includes(msg.authState)) result.authState = msg.authState;

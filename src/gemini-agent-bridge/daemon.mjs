@@ -37,7 +37,7 @@ const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
 const TURN_DIAG_STAGES = new Set([
   'daemon_dispatched','worker_received','tab_selected','content_dispatched','content_received','composer_ready',
   'submit_attempt','anchor_observed','first_fresh_reply','generation_state','pass_candidate','pass_quiet_wait',
-  'approval_wait','reply_finished','reply_deadline','reply_timeout','content_done','content_error',
+  'approval_wait','image_settle_wait','image_fetch','reply_finished','reply_deadline','reply_timeout','content_done','content_error',
   'worker_error','daemon_done','daemon_error','daemon_timeout','socket_lost',
 ]);
 export function formatGeminiTurnDiagnostic(msg) {
@@ -699,9 +699,9 @@ export function createGeminiAgentDaemon({
         const result = await runTurnSerial(prompt, files, timeoutMs, receipt);
         const attachments = persistReplyAttachments(result.attachments);
         const capture = result.imageCapture;
-        if (capture && (capture.candidates > 0 || capture.unanchored > 0)) {
+        if (capture) {
           const summary = {};
-          for (const key of ['candidates', 'captured', 'unready', 'source', 'fetch', 'limit', 'unanchored']) {
+          for (const key of ['candidates', 'captured', 'unready', 'source', 'fetch', 'limit', 'unanchored', 'observedImages', 'observedPlaceholders', 'lazyFetched', 'imageExpected', 'lateMediaWait']) {
             if (Number.isSafeInteger(capture[key]) && capture[key] >= 0 && capture[key] <= 10000) summary[key] = capture[key];
           }
           logger(`IMAGE_CAPTURE ${JSON.stringify({ ...summary, stored: attachments.length })}`);

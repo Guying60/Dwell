@@ -515,6 +515,28 @@
     return '';
   }
 
+  // Optimistic user bubbles can have a client-side ID before Muse actually sends them.
+  function readNativeSendState(el) {
+    const pendingLabel = /^(?:仍在发送中|正在发送中?|发送中|等待发送|Still sending|Sending(?: message)?|Waiting to send)[.…。\s]*$/i;
+    const attrs = ['data-message-status', 'data-send-status', 'data-delivery-status'];
+    const parent = el.parentElement;
+    const scopes = parent && parent.querySelectorAll(SELECTORS.message).length === 1 ? [el, parent] : [el];
+    let sent = false;
+    for (const scope of scopes) {
+      const statusNodes = [scope, ...scope.querySelectorAll('[data-message-status],[data-send-status],[data-delivery-status],[role="status"],[aria-live],[aria-label],[title],[data-testid*="send-status"],[data-testid*="message-status"],[data-testid*="delivery-status"]')];
+      for (const node of statusNodes) {
+        for (const attr of attrs) {
+          const value = (node.getAttribute(attr) || '').trim();
+          if (/^(?:pending|sending|queued|optimistic|submitting)$/i.test(value)) return 'pending';
+          if (node === el && /^(?:sent|delivered|acknowledged|confirmed)$/i.test(value)) sent = true;
+        }
+        if (['aria-label', 'title'].some(attr => pendingLabel.test((node.getAttribute(attr) || '').trim()))) return 'pending';
+        if (node.matches('[role="status"],[aria-live],[data-testid*="send-status"],[data-testid*="message-status"],[data-testid*="delivery-status"]') && pendingLabel.test((node.textContent || '').trim())) return 'pending';
+      }
+    }
+    return sent ? 'sent' : 'unknown';
+  }
+
   function collectMuseMessages() {
     return Array.from(document.querySelectorAll(SELECTORS.message)).map((el, index) => ({
       index,
@@ -524,6 +546,7 @@
       el,
       text: extractMuseMessageText(el),
       hasMedia: Boolean(el.querySelector('img[src], video[src]')),
+      sendState: (el.getAttribute('data-message-role') || '').toLowerCase() === 'user' ? readNativeSendState(el) : null,
     }));
   }
 
@@ -549,6 +572,12 @@
     };
   }
 
+  function isMeaningfulNativeAssistant(reply, snapshot) {
+    const text = normalizePromptText(reply.text);
+    return reply.role === 'assistant' && !!reply.id && !snapshot.knownAssistantIds?.has(reply.id) &&
+      (reply.hasMedia || (text && !/^(?:正在思考|思考中|生成中|Thinking|Generating|Loading|Processing)[.…。\s]*$/i.test(text)));
+  }
+
   function hasDeliveryAnchor(messages, snapshot, prompt, hasFiles) {
     const users = messages.filter(m => m.role === 'user');
     const expected = normalizePromptText(prompt);
@@ -558,7 +587,8 @@
       !snapshot.knownUserEls.has(m.el) &&
       !!m.id && !snapshot.knownUserIds.has(m.id) &&
       normalizePromptText(m.text) === expected &&
-      (!hasFiles || m.hasMedia)
+      (!hasFiles || m.hasMedia) && m.sendState !== 'pending' &&
+      (m.sendState === 'sent' || messages.slice(messages.indexOf(m) + 1).some(reply => isMeaningfulNativeAssistant(reply, snapshot)))
     );
   }
 
@@ -945,9 +975,30 @@
     trace('content_received');
     let submitAttempted = false;
     let deliveryAnchored = false;
+    let lastNativeState = null;
+    let lastNativeVisibility = null;
+    let lastNativeTraceAt = 0;
+    let sawAssistant = false;
     const observeDelivery = (messages, snapshot) => {
+      if (submitAttempted) {
+        const visual = resolveAnchoredTurn(messages, snapshot, { prompt, hasFiles });
+        const user = messages.find(m => m.role === 'user' && !!snapshot.anchorUserId && m.id === snapshot.anchorUserId);
+        const state = user?.sendState || 'unknown';
+        const visibility = `${document.hidden}:${document.hasFocus()}`;
+        if (state !== lastNativeState || visibility !== lastNativeVisibility || Date.now() - lastNativeTraceAt >= 10000 && !deliveryAnchored) {
+          lastNativeState = state;
+          lastNativeVisibility = visibility;
+          lastNativeTraceAt = Date.now();
+          trace('native_send_state', { anchored: visual.anchored, nativePending: state === 'pending', nativeConfirmed: state === 'sent' });
+        }
+        if (!sawAssistant && visual.assistantMessages.some(m => isMeaningfulNativeAssistant(m, snapshot))) {
+          sawAssistant = true;
+          trace('assistant_observed', { nativePending: state === 'pending' });
+        }
+      }
       if (deliveryAnchored || !submitAttempted || !hasDeliveryAnchor(messages, snapshot, prompt, hasFiles)) return;
       deliveryAnchored = true;
+      trace('delivery_confirmed');
       chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DELIVERY', taskId, state: 'anchored' }).catch(() => {});
     };
 
