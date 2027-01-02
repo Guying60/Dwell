@@ -7,6 +7,7 @@
   <title>Dwell · QQ 群聊中枢</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/history-search.css" />
   <script>
     try { document.documentElement.dataset.theme = localStorage.getItem('hub-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch {}
   </script>
@@ -93,19 +94,11 @@
           <div class="t2" id="chatSub">正在连接中枢…</div>
         </div>
         <div class="head-actions">
-          <button class="icon-btn" id="searchBtn" title="搜索当前聊天记录 (Ctrl+K)" aria-controls="searchBar" aria-expanded="false"><span data-icon="search"></span></button>
+          <button class="icon-btn" id="searchBtn" title="搜索聊天记录 (Ctrl+K)" aria-controls="historySearchPanel" aria-expanded="false"><span data-icon="search"></span></button>
           <button class="icon-btn only-mid" id="openRight" title="控制中心"></button>
         </div>
       </header>
 
-      <div class="search-bar" id="searchBar" role="search" hidden>
-        <span data-icon="search"></span>
-        <input type="search" id="searchInput" placeholder="搜索消息或成员" aria-label="搜索当前聊天记录" autocomplete="off" />
-        <output id="searchCount" aria-live="polite"></output>
-        <button class="icon-btn" id="searchPrev" title="上一条 (Shift+Enter)" disabled><span data-icon="up"></span></button>
-        <button class="icon-btn" id="searchNext" title="下一条 (Enter)" disabled><span data-icon="down"></span></button>
-        <button class="icon-btn" id="searchClose" title="关闭搜索 (Esc)"><span data-icon="x"></span></button>
-      </div>
       <div class="feed-wrap">
         <div class="feed" id="feed">
           <div class="feed-inner">
@@ -130,6 +123,7 @@
             </div>
             <button id="historyMore" type="button" class="history-more" hidden>加载更早记录</button>
             <div class="list" id="list" role="log" aria-label="群聊消息" aria-relevant="additions"></div>
+            <button id="historyNewer" type="button" class="history-more" hidden>加载较新记录</button>
             <div id="typing"></div>
           </div>
         </div>
@@ -233,6 +227,23 @@
       <button class="btn danger-ghost" id="resetBtn"><span data-icon="rotate"></span>重置互聊轮数与未读队列</button>
       <button class="btn danger-ghost" id="shutdownBtn"><span data-icon="power"></span>关闭中枢服务</button>
     </aside>
+    <aside class="history-search-panel" id="historySearchPanel" role="search" aria-label="搜索聊天记录" hidden>
+      <header class="history-search-head"><h2>搜索聊天记录</h2><button type="button" class="icon-btn" id="historySearchClose" aria-label="关闭搜索" title="关闭搜索 (Esc)"><span data-icon="x"></span></button></header>
+      <div class="history-search-filters">
+        <div class="history-search-input"><span data-icon="search"></span><input type="search" id="historySearchInput" placeholder="搜索消息内容" aria-label="搜索关键词" maxlength="200" autocomplete="off" /></div>
+        <div class="history-search-tabs" role="group" aria-label="消息类型"><button type="button" data-mode="all" aria-pressed="true">全部</button><button type="button" data-mode="text" aria-pressed="false">文字</button><button type="button" data-mode="image" aria-pressed="false">图片</button></div>
+        <label class="history-search-field">发送者<select id="historySearchSender"><option value="all">所有成员</option></select></label>
+        <div class="history-search-dates"><label class="history-search-field">起始日期<input type="date" id="historySearchFrom" /></label><label class="history-search-field">结束日期<input type="date" id="historySearchTo" /></label></div>
+        <div class="history-search-tools"><span>图片按消息查找，不识别图片内文字。</span><button type="button" id="historySearchRefresh" class="text-btn">刷新</button><button type="button" id="historySearchReset" class="text-btn">重置</button></div>
+      </div>
+      <div class="history-search-scroll" id="historySearchScroll" tabindex="0" aria-label="搜索结果">
+        <div id="historySearchStatus" class="history-search-status" role="status" aria-live="polite"></div>
+        <div id="historySearchResults" class="history-search-results" role="list"></div>
+        <button type="button" class="history-search-more" id="historySearchMore" hidden>加载更多结果</button>
+        <button type="button" class="history-search-more" id="historySearchRetry" hidden>重试</button>
+      </div>
+    </aside>
+    <button type="button" class="history-search-backdrop" id="historySearchBackdrop" aria-label="关闭搜索" tabindex="-1" hidden></button>
   </div>
 
   <div class="scrim" id="scrim"></div>

@@ -17,7 +17,7 @@ const WEB_DIR = path.join(__dirname, 'web');
 const tracedRoutes = new Map([
   ['/api/simulate','simulate'], ['/api/simulate/status','draft_status'],
   ['/api/messages/retry','message_retry'], ['/api/history','history_page'],
-  ['/api/history/export','history_export'], ['/api/approvals/respond','approval_respond'],
+  ['/api/history/export','history_export'], ['/api/history/search','history_search'], ['/api/approvals/respond','approval_respond'],
   ['/api/control/confirm','control_confirm'], ['/api/action','control_action'],
   ['/api/setup/action','setup_action'], ['/api/shutdown','shutdown'],
   ['/api/bridge/reload-extension','extension_reload'], ['/api/config','save_config'],
@@ -80,6 +80,20 @@ class HttpError extends Error {
     super(message);
     this.statusCode = statusCode;
   }
+}
+
+function historyNumber(params, name, minimum) {
+  const raw = params.get(name);
+  if (raw === null) return null;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < minimum) throw new HttpError(400, 'Invalid history parameter');
+  return value;
+}
+
+function checkHistoryVersion(params, transcript, required) {
+  const version = historyNumber(params, 'historyVersion', 0);
+  if (version === null && required) throw new HttpError(400, 'Missing history version');
+  if (version !== null && version !== transcript.historyVersion) throw new HttpError(409, 'History changed');
 }
 
 async function serveStatic(req, res, relPath) {
@@ -635,18 +649,51 @@ export function createHubServer({
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/history/search') {
+      if (!isLocalReadRequest(req, 'history-search')) throw new HttpError(403, '仅允许本机同源控制台读取群聊历史');
+      const owner = url.searchParams.get('ownerQq'), group = url.searchParams.get('groupId');
+      if (!/^\d+$/.test(owner || '') || !/^\d+$/.test(group || '')) throw new HttpError(400, '缺少历史记录归属');
+      validateSimulationScope({ ownerQq: Number(owner), groupId: Number(group) }, cfg);
+
+      const params = url.searchParams;
+      const q = params.get('q') ?? '';
+      const mode = params.get('mode') ?? 'all';
+      const sender = params.get('sender') ?? 'all';
+      const before = historyNumber(params, 'before', 1);
+      const from = historyNumber(params, 'from', 0);
+      const to = historyNumber(params, 'to', 0);
+      const limit = Math.min(50, historyNumber(params, 'limit', 1) ?? 40);
+      if (q.length > 200 || !['all','text','image'].includes(mode) ||
+          !['all','owner','muse','gemini','other'].includes(sender) ||
+          (from !== null && to !== null && from >= to)) throw new HttpError(400, 'Invalid history search');
+      const transcript = orchestrator.transcriptStore;
+      checkHistoryVersion(params, transcript, before !== null);
+      const page = transcript.search({ q, mode, sender, before, from, to, limit });
+      trace('HISTORY_SEARCH', { result: 'ok', pageSize: limit, count: page.items.length, hasMore: page.hasMore });
+      sendJson(res, 200, { ok: true, ...page });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/history') {
       if (!isLocalReadRequest(req, 'history')) throw new HttpError(403, '仅允许本机同源控制台读取群聊历史');
       const owner = url.searchParams.get('ownerQq'), group = url.searchParams.get('groupId');
       if (!/^\d+$/.test(owner || '') || !/^\d+$/.test(group || '')) throw new HttpError(400, '缺少历史记录归属');
       validateSimulationScope({ ownerQq: Number(owner), groupId: Number(group) }, cfg);
-      const rawBefore = url.searchParams.get('before'), rawLimit = url.searchParams.get('limit');
-      const before = rawBefore === null ? null : Number(rawBefore);
-      const limit = rawLimit === null ? 80 : Number(rawLimit);
-      if ((before !== null && (!Number.isSafeInteger(before) || before < 1)) ||
-          !Number.isSafeInteger(limit) || limit < 1) throw new HttpError(400, '无效历史分页参数');
-      const page = orchestrator.transcriptStore.page({ before, limit: Math.min(100, limit) });
-      trace('HISTORY_PAGE', { result: 'ok', pageSize: Math.min(100, limit), count: page.entries.length, hasMore: page.hasMore });
+
+      const params = url.searchParams;
+      const before = historyNumber(params, 'before', 1);
+      const around = historyNumber(params, 'around', 1);
+      const after = historyNumber(params, 'after', 1);
+      const limit = historyNumber(params, 'limit', 1) ?? 80;
+      if ([before, around, after].filter(n => n !== null).length > 1) throw new HttpError(400, 'Conflicting history cursors');
+      const transcript = orchestrator.transcriptStore;
+      checkHistoryVersion(params, transcript, around !== null || after !== null);
+      const location = around !== null || after !== null || params.has('historyVersion');
+      const bounded = Math.min(location ? 80 : 100, limit);
+      const page = location ? transcript.locationPage({ before, around, after, limit: bounded })
+        : transcript.page({ before, limit: bounded });
+      if (!page) throw new HttpError(404, 'History message not found');
+      trace('HISTORY_PAGE', { result: 'ok', pageSize: bounded, count: page.entries.length, hasMore: page.hasMore });
       sendJson(res, 200, { ok: true, ...page });
       return;
     }

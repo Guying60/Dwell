@@ -1,10 +1,11 @@
 /* Dwell · QQ 群聊中枢 — Web UI（零依赖，原生 ES Module） */
 import { md } from './markdown.js';
 import { ComposerDraft, claimDraftTab, composerScope, openDraftImages, DRAFT_TTL } from './composer-draft.js';
-import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, mergeReconnect } from './history-window.js';
+import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, appendHistory, mergeReconnect } from './history-window.js';
 import { animateLiveBatch, contentRevealClass, replyingAgents } from './message-motion.js';
 import { runConfirmedControl } from './control-actions.js';
 import { HistoryMediaUpdates } from './history-media.js';
+import { createHistorySearch } from './history-search.js';
 import { mentionAt, replaceMention } from './composer-mention.js';
 
 const historyMedia = new HistoryMediaUpdates();
@@ -195,17 +196,19 @@ const S = {
   historyScope: null,
   historyVersion: null,
   historyHasMore: false,
+  historyHasNewer: false,
+  historyFocusSeq: null,
+  historyAbort: null,
   historyLoading: false,
   historyGeneration: 0,
   historyDetached: false,
   historyEnabled: false,
   historyFetchingLatest: false,
   historyLiveBuffer: [],
+  historyBufferOverflow: false,
   historyHighWater: 0,
   transcript: [],
   incoming: [],
-  matches: [],
-  matchIndex: -1,
   failedAvatars: new Set(),
   avatarBusy: false,
   settingsTab: 'general',
@@ -232,16 +235,14 @@ const el = {
   draftCheck: $('#draftCheck'),
   draftEdit: $('#draftEdit'),
   historyMore: $('#historyMore'),
+  historyNewer: $('#historyNewer'),
   palette: $('#palette'),
   jump: $('#jumpBtn'),
   toasts: $('#toasts'),
-  search: $('#searchBar'),
-  query: $('#searchInput'),
-  searchPrev: $('#searchPrev'),
-  searchNext: $('#searchNext'),
-  searchCount: $('#searchCount'),
+  search: $('#historySearchPanel'),
 };
 
+let historySearch = null;
 const agentsOf = () => Object.entries(S.state?.agents || {});
 const agentName = (k) => S.state?.agents?.[k]?.display_name || k;
 const ownerName = () => S.state?.qq?.owner_name || '主人';
@@ -315,6 +316,9 @@ function connect() {
     webDiagnostic('SSE', 'reconnecting');
     S.sse = 'reconnecting';
     S.ready = false; // re-render full transcript when the stream comes back
+    S.historyAbort?.abort(); S.historyAbort = null; ++S.historyGeneration;
+    S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; S.historyBufferOverflow = false;
+    historySearch?.refreshScope();
     if (S.state) scheduleState(S.state);
   };
   es.onmessage = (e) => {
@@ -327,9 +331,10 @@ function connect() {
       const historyScope = scopeKey(evt.payload.qq);
       const changedScope = S.historyScope !== historyScope;
       const changedVersion = S.historyVersion != null && evt.payload.historyVersion != null && S.historyVersion !== evt.payload.historyVersion;
-      if (changedScope || changedVersion) historyMedia.clear();
+      if (changedScope || changedVersion) { historyMedia.clear(); historySearch?.invalidate(); }
       else if (Array.isArray(evt.payload.transcript)) historyMedia.apply(evt.payload.transcript, composerScope(evt.payload.qq), evt.payload.historyVersion);
       S.historyEnabled = typeof evt.payload.historyHasMore === 'boolean';
+      let needLatest = false;
       if (!S.ready) {
         S.ready = true;
         S.state = evt.payload;
@@ -337,9 +342,13 @@ function connect() {
           const viewingOlder = S.historyDetached || !nearBottom();
           const merged = mergeReconnect(S.transcript, evt.payload.transcript, { reading: viewingOlder, detached: S.historyDetached });
           S.historyHighWater = Math.max(S.historyHighWater, evt.payload.transcript.at(-1)?.historySeq || 0);
-          S.historyDetached = merged.detached;
+          S.historyHasNewer = S.historyHighWater > (merged.entries.at(-1)?.historySeq || 0);
+          S.historyDetached = merged.detached || S.historyHasNewer;
+          if (!viewingOlder) S.historyFocusSeq = null;
           if (!viewingOlder) S.historyHasMore = evt.payload.historyHasMore || merged.entries.length > evt.payload.transcript.length;
-          if (viewingOlder) redrawAtAnchor(merged.entries);
+          // The durable reconnect snapshot covers buffered pre-disconnect
+          // events. Any gap is reached through the newer cursor, not replayed.
+          if (viewingOlder) { S.incoming = []; redrawAtAnchor(merged.entries); }
           else renderTranscript(merged.entries);
         } else resetHistory(evt.payload.transcript || [], evt.payload.historyHasMore);
         if (!S.healthChecked) {
@@ -348,11 +357,14 @@ function connect() {
         }
       } else if (changedScope || changedVersion || evt.payload.transcript?.length === 0 && (S.transcript.length || S.incoming.length)) {
         resetHistory(evt.payload.transcript || [], evt.payload.historyHasMore);
-        if ((changedScope || changedVersion) && !Array.isArray(evt.payload.transcript) && S.historyEnabled) void loadLatestHistory(evt.payload.qq);
+        needLatest = (changedScope || changedVersion) && !Array.isArray(evt.payload.transcript) && S.historyEnabled;
       }
       S.historyScope = historyScope;
       S.historyVersion = evt.payload.historyVersion ?? null;
       scheduleState(evt.payload);
+      historySearch?.refreshScope();
+      if (reconnected && !changedScope && !changedVersion) historySearch?.refreshIfOpen();
+      if (needLatest) void loadLatestHistory(evt.payload.qq);
       void ensureComposerScope(evt.payload.qq, reconnected);
     } else if (evt.type === 'message' && S.ready) {
       onLiveMessage(evt.payload);
@@ -426,11 +438,10 @@ function renderTranscript(list, { keepIncoming = false, keepPosition = false } =
   if (!keepPosition) S.unseen = 0;
   for (const m of S.transcript) appendEntry(m, false, fragment);
   el.list.replaceChildren(fragment);
-  if (!el.search.hidden) findMessages(keepPosition);
   updateEmpty();
   updateJump(keepPosition);
   updateHistoryButton();
-  if (!keepPosition && !S.matches.length) scrollBottom(false);
+  if (!keepPosition) scrollBottom(false);
 }
 
 function scopeKey(qq) { const s = composerScope(qq); return s ? `${s.ownerQq}:${s.groupId}` : null; }
@@ -438,11 +449,14 @@ function scopeKey(qq) { const s = composerScope(qq); return s ? `${s.ownerQq}:${
 function resetHistory(entries, hasMore) {
   historyMedia.clear();
   ++S.historyGeneration;
+  S.historyAbort?.abort(); S.historyAbort = null;
   S.historyLoading = false;
   S.historyFetchingLatest = false;
-  S.historyLiveBuffer = [];
+  S.historyLiveBuffer = []; S.historyBufferOverflow = false;
   S.historyHighWater = entries.at(-1)?.historySeq || 0;
   S.historyDetached = false;
+  S.historyHasNewer = false;
+  S.historyFocusSeq = null;
   S.historyHasMore = Boolean(hasMore);
   renderTranscript(entries);
 }
@@ -452,6 +466,13 @@ function updateHistoryButton() {
   button.hidden = !S.historyEnabled || !S.historyHasMore;
   button.disabled = S.historyLoading || S.sse !== 'open';
   button.textContent = S.historyLoading ? '正在加载…' : '加载更早记录';
+  el.historyNewer.hidden = !S.historyEnabled || !S.historyDetached || !hasNewerHistory();
+  el.historyNewer.disabled = S.historyLoading || S.sse !== 'open';
+  el.historyNewer.textContent = S.historyLoading ? '正在加载…' : '加载较新记录';
+}
+
+function hasNewerHistory() {
+  return S.historyHasNewer || S.historyHighWater > (S.transcript.at(-1)?.historySeq || 0);
 }
 
 function visibleHistoryAnchor() {
@@ -473,51 +494,141 @@ function redrawAtAnchor(entries) {
   else el.feed.scrollTop = previousTop;
 }
 
-async function requestHistory(qq, before = null) {
+async function requestHistory(qq, { before = null, after = null, around = null, version = null, signal } = {}) {
   const scope = composerScope(qq);
   if (!scope) throw new Error('当前群聊未就绪');
   const query = new URLSearchParams({ ownerQq: String(scope.ownerQq), groupId: String(scope.groupId), limit: String(HISTORY_PAGE_SIZE) });
   if (before != null) query.set('before', String(before));
-  const res = await fetch(`/api/history?${query}`, { headers: { 'X-Dwell-Action': 'history' }, cache: 'no-store' });
+  if (after != null) query.set('after', String(after));
+  if (around != null) query.set('around', String(around));
+  if (Number.isSafeInteger(version)) query.set('historyVersion', String(version));
+  const res = await fetch('/api/history?' + query, { headers: { 'X-Dwell-Action': 'history' }, cache: 'no-store', signal });
   const data = await res.json();
-  if (!res.ok || data.ok !== true || !Array.isArray(data.entries)) throw new Error(data.error || '读取聊天记录失败');
+  if (!res.ok || data.ok !== true || !Array.isArray(data.entries)) throw new Error(res.status === 404 ? '原消息已不存在' : res.status === 409 ? '聊天记录已变更，请重新搜索' : '读取聊天记录失败');
   return data;
+}
+
+function beginHistoryRequest(qq, { supersede = false, bufferLive = false } = {}) {
+  if (supersede) ++S.historyGeneration;
+  S.historyAbort?.abort();
+  const controller = new AbortController();
+  S.historyAbort = controller;
+  S.historyLoading = true;
+  S.historyFetchingLatest = bufferLive;
+  S.historyLiveBuffer = [];
+  S.historyBufferOverflow = false;
+  const request = { generation: S.historyGeneration, scope: scopeKey(qq), version: S.historyVersion, controller };
+  updateHistoryButton();
+  return request;
+}
+
+function currentHistoryRequest(request, page) {
+  return request.generation === S.historyGeneration && request.controller === S.historyAbort && !request.controller.signal.aborted &&
+    request.scope === S.historyScope && request.version === S.historyVersion &&
+    (!page || page.historyVersion === request.version || request.version == null);
+}
+
+function endHistoryRequest(request) {
+  if (request.controller !== S.historyAbort) return;
+  S.historyAbort = null;
+  S.historyLoading = false;
+  S.historyFetchingLatest = false;
+  S.historyLiveBuffer = [];
+  S.historyBufferOverflow = false;
+  updateHistoryButton();
 }
 
 async function loadOlderHistory() {
   const before = S.transcript[0]?.historySeq;
   if (!S.historyEnabled || !S.historyHasMore || S.historyLoading || S.sse !== 'open' || !Number.isSafeInteger(before)) return;
-  const generation = S.historyGeneration, scope = S.historyScope;
-  S.historyLoading = true; updateHistoryButton();
+  const request = beginHistoryRequest(S.state.qq);
   try {
-    const page = await requestHistory(S.state.qq, before);
-    if (generation !== S.historyGeneration || scope !== S.historyScope) return;
+    const page = await requestHistory(S.state.qq, { before, version: request.version, signal: request.controller.signal });
+    if (!currentHistoryRequest(request, page)) return;
     historyMedia.apply(page.entries, composerScope(S.state.qq), S.historyVersion);
     const merged = prependHistory(S.transcript, page.entries.filter(e => e.historySeq < before));
     S.historyHasMore = Boolean(page.hasMore);
     S.historyDetached ||= merged.detached;
+    S.historyHasNewer ||= merged.detached;
     redrawAtAnchor(merged.entries);
-  } catch (err) { if (generation === S.historyGeneration) toast(`加载历史失败：${err.message}`, 'err'); }
-  finally { if (generation === S.historyGeneration) { S.historyLoading = false; updateHistoryButton(); } }
+  } catch (err) { if (currentHistoryRequest(request)) toast('加载历史失败：' + err.message, 'err'); }
+  finally { endHistoryRequest(request); }
+}
+
+async function loadNewerHistory() {
+  const after = S.transcript.at(-1)?.historySeq;
+  if (!S.historyEnabled || !S.historyDetached || !hasNewerHistory() || S.historyLoading || S.sse !== 'open' || !Number.isSafeInteger(after)) return;
+  const request = beginHistoryRequest(S.state.qq);
+  try {
+    const page = await requestHistory(S.state.qq, { after, version: request.version, signal: request.controller.signal });
+    if (!currentHistoryRequest(request, page)) return;
+    historyMedia.apply(page.entries, composerScope(S.state.qq), S.historyVersion);
+    const merged = appendHistory(S.transcript, page.entries.filter(e => e.historySeq > after));
+    const newest = merged.entries.at(-1)?.historySeq || 0;
+    S.historyHighWater = Math.max(S.historyHighWater, newest);
+    S.historyHasMore ||= merged.trimmed;
+    S.historyHasNewer = Boolean(page.hasNewer) || S.historyHighWater > newest;
+    S.historyDetached = S.historyHasNewer;
+    redrawAtAnchor(merged.entries);
+  } catch (err) { if (currentHistoryRequest(request)) toast('加载较新记录失败：' + err.message, 'err'); }
+  finally { endHistoryRequest(request); }
 }
 
 async function loadLatestHistory(qq = S.state?.qq) {
-  const generation = ++S.historyGeneration, scope = scopeKey(qq);
-  S.historyLoading = true; S.historyFetchingLatest = true; S.historyLiveBuffer = []; updateHistoryButton();
+  const request = beginHistoryRequest(qq, { supersede: true, bufferLive: true });
   try {
-    const page = await requestHistory(qq);
-    if (generation !== S.historyGeneration || scope !== S.historyScope) return;
+    const page = await requestHistory(qq, { version: request.version, signal: request.controller.signal });
+    if (!currentHistoryRequest(request, page)) return;
     historyMedia.apply(page.entries, composerScope(qq), S.historyVersion);
-    // Include live messages received after the database page snapshot, without replaying overlaps.
+    // Only include newer buffered rows when no earlier events were dropped.
     const newest = page.entries.at(-1)?.historySeq ?? 0;
-    const later = S.historyLiveBuffer.filter(e => e.historySeq > newest);
+    const later = S.historyBufferOverflow ? [] : S.historyLiveBuffer.filter(e => e.historySeq > newest);
     const joined = mergeHistory(page.entries, later);
-    S.historyHighWater = Math.max(S.historyHighWater, joined.at(-1)?.historySeq || 0);
+    const last = joined.at(-1)?.historySeq || 0;
+    S.historyHighWater = Math.max(S.historyHighWater, last);
     S.historyHasMore = Boolean(page.hasMore) || joined.length > CHAT_LIMIT;
-    S.historyDetached = false;
+    S.historyHasNewer = S.historyHighWater > last;
+    S.historyDetached = S.historyHasNewer;
+    S.historyFocusSeq = null;
     renderTranscript(joined.slice(-CHAT_LIMIT));
-  } catch (err) { if (generation === S.historyGeneration) toast(`读取最新消息失败：${err.message}`, 'err'); }
-  finally { if (generation === S.historyGeneration) { S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; updateHistoryButton(); } }
+  } catch (err) { if (currentHistoryRequest(request)) toast('读取最新消息失败：' + err.message, 'err'); }
+  finally { endHistoryRequest(request); }
+}
+
+function focusHistoryMessage(seq, focus = false) {
+  const node = el.list.querySelector('.bubble[data-history-seq="' + seq + '"]');
+  if (!node) return false;
+  stopSmoothScroll();
+  node.classList.add('found');
+  node.scrollIntoView({ block: 'center' });
+  if (focus) { node.tabIndex = -1; node.focus({ preventScroll: true }); }
+  return true;
+}
+
+async function locateHistory(seq, version, stillCurrent = () => true) {
+  if (!S.historyEnabled || !S.ready || S.sse !== 'open' || !Number.isSafeInteger(seq) || seq < 1 ||
+      !Number.isSafeInteger(version) || version !== S.historyVersion || !stillCurrent()) return false;
+  const request = beginHistoryRequest(S.state.qq, { supersede: true });
+  try {
+    const page = await requestHistory(S.state.qq, { around: seq, version, signal: request.controller.signal });
+    if (!currentHistoryRequest(request, page) || !stillCurrent()) return false;
+    if (!page.entries.some(m => m.historySeq === seq && m.role !== 'system')) throw new Error('原消息已不存在');
+    historyMedia.apply(page.entries, composerScope(S.state.qq), S.historyVersion);
+    const last = page.entries.at(-1)?.historySeq || 0;
+    S.historyHighWater = Math.max(S.historyHighWater, last);
+    S.historyHasMore = Boolean(page.hasMore);
+    S.historyHasNewer = Boolean(page.hasNewer) || S.historyHighWater > last;
+    // Keep the located context stable even if it includes the newest row.
+    S.historyDetached = true;
+    S.historyFocusSeq = seq;
+    renderTranscript(page.entries, { keepPosition: true });
+    focusHistoryMessage(seq);
+    requestAnimationFrame(() => {
+      if (request.generation === S.historyGeneration && request.scope === S.historyScope && S.historyFocusSeq === seq) focusHistoryMessage(seq, true);
+    });
+    return true;
+  } catch (err) { if (currentHistoryRequest(request) && stillCurrent()) toast(err.message, 'err'); return false; }
+  finally { endHistoryRequest(request); }
 }
 
 function deliveryMarkup(m) {
@@ -556,11 +667,12 @@ function onDeliveryUpdate(update) {
 function onMessageMedia(update) {
   const scope = composerScope(S.state?.qq);
   if (!historyMedia.accept(update, scope, S.historyVersion, [S.transcript, S.incoming, S.historyLiveBuffer])) return;
+  historySearch?.markMedia(update);
   const m = S.transcript.find(entry => entry.historySeq === update.historySeq &&
     entry.historyScope?.ownerQq === scope.ownerQq && entry.historyScope?.groupId === scope.groupId);
   const bubble = m && el.list.querySelector(`.bubble[data-history-seq="${update.historySeq}"]`);
   if (!bubble) return;
-  const follow = nearBottom() && !S.historyDetached && !S.historyLoading && !S.matches.length;
+  const follow = nearBottom() && !S.historyDetached && !S.historyLoading;
   const anchor = follow ? null : visibleHistoryAnchor();
   let media = bubble.querySelector('.msg-imgs');
   if (!media) {
@@ -647,7 +759,7 @@ function appendEntry(m, live, target = el.list) {
     }${imgs}${m.deliveries ? `<div class="delivery-status">${deliveryMarkup(m)}</div>` : ''}<button class="act" data-copy title="复制">${icon('copy')}</button></div>`,
   );
   bubble._raw = m.text;
-  bubble._search = `${m.text || ''}\n${m.senderName || ''}`.toLowerCase();
+  if (m.historySeq === S.historyFocusSeq) bubble.classList.add('found');
   body.append(bubble);
   if (live) {
     // Shell and ink use independent classes; shell completion must not cancel
@@ -705,16 +817,18 @@ function onLiveMessage(m) {
     if (m.historySeq <= S.historyHighWater) return;
     S.historyHighWater = m.historySeq;
   }
+  if (m.role !== 'system') historySearch?.markNewMessage();
   if (document.hidden && m.role !== 'system' && m.role !== 'owner') {
     S.hiddenUnread += 1;
     document.title = `(${S.hiddenUnread}) ${m.senderName}：${String(m.text).slice(0, 24)}`;
   }
   if (S.historyFetchingLatest) {
     S.historyLiveBuffer.push(m);
-    if (S.historyLiveBuffer.length > CHAT_LIMIT) S.historyLiveBuffer.shift();
+    if (S.historyLiveBuffer.length > CHAT_LIMIT) { S.historyBufferOverflow = true; S.historyLiveBuffer.shift(); }
   }
   if (S.historyDetached) {
-    // Keep the historical window stable; return-to-latest fetches durable recent history.
+    // Keep the historical window stable; the newer cursor reads durable history.
+    if (!S.historyHasNewer) { S.historyHasNewer = true; updateHistoryButton(); }
     S.unseen += isVisibleEntry(m) ? 1 : 0;
     updateJump(true);
     return;
@@ -724,6 +838,7 @@ function onLiveMessage(m) {
     if (S.historyEnabled) {
       // A throttled/background renderer must never silently splice a gap into history.
       S.historyDetached = true;
+      S.historyHasNewer = true;
       S.unseen += S.incoming.filter(isVisibleEntry).length;
       S.incoming = [];
       updateJump(true);
@@ -744,7 +859,7 @@ function flushMessages() {
     updateJump(true);
     return;
   }
-  const follow = !S.matches.length && !S.historyLoading && !S.historyDetached && (autoScrolling || nearBottom());
+  const follow = !S.historyLoading && !S.historyDetached && (autoScrolling || nearBottom());
   const animate = animateLiveBatch({ following: follow, visible: !document.hidden, count: batch.length, reducedMotion: reducedMotion.matches });
   // Atomically retire any typing indicator whose real reply arrived in this batch,
   // so there is zero double-height flash or premature collapse gap.
@@ -766,6 +881,7 @@ function flushMessages() {
   for (const m of batch) {
     if (S.historyEnabled && S.transcript.length >= CHAT_LIMIT && !follow) {
       S.historyDetached = true;
+      S.historyHasNewer = true;
       if (isVisibleEntry(m)) visible++;
       continue;
     }
@@ -777,7 +893,6 @@ function flushMessages() {
   S.handoffRoles = null;
   updateEmpty();
   updateHistoryButton();
-  if (!el.search.hidden) findMessages(true);
   if (follow) {
     S.unseen = 0;
     if (visible > 0) scrollBottom(animate, true);
@@ -797,45 +912,13 @@ function updateJump(away = false) {
   setHTML(el.jump, `${icon('down')}${S.unseen ? S.unseen + ' 条新消息' : S.historyDetached ? '回到最新' : '回到底部'}`);
 }
 
-function toggleSearch(open) {
-  el.search.hidden = !open;
-  $('#searchBtn').setAttribute('aria-expanded', String(open));
-  if (open) {
-    el.query.focus();
-    el.query.select();
-  } else {
-    el.query.value = '';
-    findMessages();
-    $('#searchBtn').focus();
-  }
-}
-
-function findMessages(preserve = false) {
-  const query = el.query.value.trim().toLowerCase();
-  const current = S.matches[S.matchIndex];
-  current?.classList.remove('found');
-  S.matches = query ? [...el.list.querySelectorAll('.bubble')].filter(b =>
-    (b._search ?? `${b._raw || ''}\n${b.closest('.mg')?.querySelector('.name')?.textContent || ''}`.toLowerCase()).includes(query)
-  ) : [];
-  const previous = preserve ? S.matches.indexOf(current) : -1;
-  S.matchIndex = previous >= 0 ? previous : S.matches.length - 1;
-  showMatch(0, !preserve);
-}
-
-function showMatch(direction, scroll = true) {
-  const count = S.matches.length;
-  el.searchPrev.disabled = el.searchNext.disabled = count < 2;
-  if (count) {
-    S.matches[S.matchIndex]?.classList.remove('found');
-    S.matchIndex = (S.matchIndex + direction + count) % count;
-    const bubble = S.matches[S.matchIndex];
-    bubble.classList.add('found');
-    if (scroll) {
-      stopSmoothScroll();
-      bubble.scrollIntoView({ block: 'center' });
-    }
-  }
-  el.searchCount.textContent = el.query.value.trim() ? `${S.matchIndex + 1} / ${count}` : '';
+function searchScope() {
+  const scope = composerScope(S.state?.qq);
+  if (!scope || scopeKey(S.state?.qq) !== S.historyScope || !S.historyEnabled || !Number.isSafeInteger(S.historyVersion)) return null;
+  return {
+    ...scope, historyVersion: S.historyVersion,
+    senders: [{ key: 'owner', label: ownerName() }, ...agentsOf().map(([key, a]) => ({ key, label: a.display_name })), { key: 'other', label: '其他成员' }],
+  };
 }
 
 function renderTyping() {
@@ -879,7 +962,7 @@ function renderTyping() {
     );
     added = true;
   }
-  if (near && added && !S.matches.length && !S.historyDetached && !S.historyLoading) scrollBottom(true, true);
+  if (near && added && !S.historyDetached && !S.historyLoading) scrollBottom(true, true);
 }
 
 /* ─────────────────────────── State → UI ─────────────────────────── */
@@ -2896,6 +2979,7 @@ function hideDialog(dialog) {
 }
 
 function openDrawer(which) {
+  historySearch?.close({ preserve: true, restoreFocus: false });
   closeDrawers();
   const drawer = $(which === 'left' ? '#railLeft' : '#railRight');
   drawer.classList.add('open');
@@ -2949,29 +3033,12 @@ function bind() {
   });
   updateJump();
 
-  $('#searchBtn').onclick = () => toggleSearch(el.search.hidden);
-  $('#searchClose').onclick = () => toggleSearch(false);
-  el.searchPrev.onclick = () => showMatch(-1);
-  el.searchNext.onclick = () => showMatch(1);
-  let searchTimer = 0, searchComposing = false;
-  const runSearchNow = () => {
-    if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
-    findMessages();
-  };
-  el.query.addEventListener('compositionstart', () => { searchComposing = true; });
-  el.query.addEventListener('compositionend', () => { searchComposing = false; runSearchNow(); });
-  el.query.oninput = () => {
-    if (searchComposing) return;
-    if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(runSearchNow, 80);
-  };
-  el.query.onkeydown = (e) => {
-    if (e.key === 'Enter' && !e.isComposing) {
-      e.preventDefault();
-      if (searchTimer) runSearchNow();
-      else showMatch(e.shiftKey ? -1 : 1);
-    }
-  };
+  historySearch = createHistorySearch({
+    panel: el.search, trigger: $('#searchBtn'), getScope: searchScope,
+    onLocate: locateHistory, renderAvatar: (role, name) => h(avatar(role, name)),
+    formatTime: fullTime,
+  });
+  $('#searchBtn').onclick = () => historySearch.toggle();
 
   // Composer
   $('#commandsBtn').onclick = () => {
@@ -3444,9 +3511,9 @@ function bind() {
 
   // Follow the bottom through resizing, keyboard changes and late image loads.
   // A reader looking through older messages keeps their place.
-  let pinned = true;
+  let pinned = true, previousScrollTop = el.feed.scrollTop;
   const keepPinned = () => {
-    if (pinned && !autoScrolling && !S.historyDetached && !S.historyLoading && !S.matches.length) scrollBottom(false);
+    if (pinned && !autoScrolling && !S.historyDetached && !S.historyLoading) scrollBottom(false);
   };
   new ResizeObserver(keepPinned).observe(el.feed);
   el.list.addEventListener('load', keepPinned, true);
@@ -3458,6 +3525,8 @@ function bind() {
   el.feed.addEventListener(
     'scroll',
     () => {
+      const down = el.feed.scrollTop > previousScrollTop;
+      previousScrollTop = el.feed.scrollTop;
       if (autoScrolling) {
         pinned = true;
         S.unseen = 0;
@@ -3468,20 +3537,24 @@ function bind() {
       pinned = !away;
       if (pinned) S.unseen = 0;
       if (away === el.jump.hidden) updateJump(away);
-      if (el.feed.scrollTop < 100 && !pinned && !S.matches.length) void loadOlderHistory();
+      if (el.feed.scrollTop < 100 && !pinned) void loadOlderHistory();
+      else if (down && S.historyDetached && nearBottom()) void loadNewerHistory();
     },
     { passive: true },
   );
   el.jump.onclick = () => {
-    if (!el.search.hidden) toggleSearch(false);
+    historySearch?.close({ preserve: true, restoreFocus: false });
     pinned = true;
+    S.historyFocusSeq = null;
+    el.list.querySelector('.bubble.found')?.classList.remove('found');
     if (S.historyDetached) { void loadLatestHistory(); return; }
-    if (S.historyLoading) { ++S.historyGeneration; S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; updateHistoryButton(); }
+    if (S.historyLoading) { ++S.historyGeneration; S.historyAbort?.abort(); S.historyAbort = null; S.historyLoading = false; S.historyFetchingLatest = false; S.historyLiveBuffer = []; S.historyBufferOverflow = false; updateHistoryButton(); }
     S.unseen = 0;
     updateJump();
     scrollBottom(true, true);
   };
   $('#historyMore').onclick = () => loadOlderHistory();
+  el.historyNewer.onclick = () => loadNewerHistory();
 
   // Global keys
   document.addEventListener('keydown', (e) => {
@@ -3491,13 +3564,13 @@ function bind() {
       if (!$('#lightbox').hidden) hideDialog($('#lightbox'));
       else if (!$('#settingsModal').hidden) closeSettings();
       else if ($('.rail.open')) closeDrawers();
-      else if (!el.search.hidden) toggleSearch(false);
+      else if (historySearch?.isOpen()) historySearch.close();
       return;
     }
     if ($('.app').inert || $('.rail.open')) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      toggleSearch(true);
+      historySearch.open();
     }
     if (!typing && e.key === '/' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();

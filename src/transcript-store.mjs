@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { writeJsonAtomicSync } from './config-store.mjs';
 import { diagnostic, logger } from './logger.mjs';
+import { hasHistoryImage, searchHistoryRows } from './history-search.mjs';
 
 const RECENT_LIMIT = 150;
 const PAGE_LIMIT = 100;
@@ -47,6 +48,8 @@ export class TranscriptStore {
       this._latest = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? ORDER BY seq DESC LIMIT ?');
       this._hasAny = this.db.prepare('SELECT 1 FROM history WHERE owner = ? AND group_id = ? LIMIT 1');
       this._hasMore = this.db.prepare('SELECT 1 FROM history WHERE owner = ? AND group_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?');
+      this.db.function('history_has_image', { deterministic: true }, hasHistoryImage);
+      this._after = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?');
       this._before = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?');
       this._find = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND delivery_id = ?');
       this._findBySeq = this.db.prepare('SELECT seq, entry FROM history WHERE owner = ? AND group_id = ? AND seq = ?');
@@ -151,6 +154,38 @@ export class TranscriptStore {
 
   page({ before = null, limit = 80 } = {}) {
     return this._read(Math.max(1, Math.min(PAGE_LIMIT, Number(limit) || 80)), before);
+  }
+
+  search(filters) {
+    const scope = this._scope();
+    return { ...searchHistoryRows(this.db, scope, filters), historyVersion: this.historyVersion };
+  }
+
+  locationPage({ around = null, after = null, before = null, limit = 80 }) {
+    const { ownerQq, groupId } = this._scope();
+    const bounded = Math.max(1, Math.min(80, limit));
+    const older = seq => this._before.get(ownerQq, groupId, seq, 1);
+    const newer = seq => this._after.get(ownerQq, groupId, seq, 1);
+    let rows;
+    if (around !== null) {
+      const anchor = this._findBySeq.get(ownerQq, groupId, around);
+      if (!anchor) return null;
+      const left = this._before.all(ownerQq, groupId, around, Math.floor((bounded - 1) / 2));
+      const right = this._after.all(ownerQq, groupId, around, bounded - 1 - left.length);
+      if (left.length + right.length + 1 < bounded) {
+        rows = [...this._before.all(ownerQq, groupId, around, bounded - 1 - right.length).reverse(), anchor, ...right];
+      } else rows = [...left.reverse(), anchor, ...right];
+    } else if (after !== null) rows = this._after.all(ownerQq, groupId, after, bounded);
+    else rows = (before === null ? this._latest.all(ownerQq, groupId, bounded) : this._before.all(ownerQq, groupId, before, bounded)).reverse();
+    const first = rows[0]?.seq ?? null, last = rows.at(-1)?.seq ?? null;
+    return {
+      entries: rows.map(row => this._decode(row)),
+      hasMore: first !== null ? Boolean(older(first)) : after !== null && Boolean(older(after)),
+      before: first,
+      hasNewer: last !== null ? Boolean(newer(last)) : before !== null && Boolean(newer(before)),
+      after: last,
+      historyVersion: this.historyVersion,
+    };
   }
 
   compactMeta(limit = 80) {

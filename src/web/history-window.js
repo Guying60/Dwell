@@ -14,6 +14,13 @@ export function prependHistory(current, older, limit = HISTORY_WINDOW_LIMIT) {
   return { entries: merged.slice(0, limit), detached: merged.length > limit };
 }
 
+export function appendHistory(current, newer, limit = HISTORY_WINDOW_LIMIT) {
+  // A forward page extends the same contiguous window. Keep current snapshots
+  // for overlaps (delivery/media updates may be newer), trim only oldest rows.
+  const merged = mergeHistory(newer, current);
+  return { entries: merged.slice(-limit), trimmed: merged.length > limit };
+}
+
 export function mergeReconnect(current, latest, { reading, detached, limit = HISTORY_WINDOW_LIMIT } = {}) {
   if (!current.length || !reading) return { entries: latest.slice(-limit), detached: false };
   const visibleSeqs = new Set(current.map(e => e.historySeq));
