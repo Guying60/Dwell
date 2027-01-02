@@ -308,17 +308,38 @@ function pageModeOf(url) {
   return 'unknown';
 }
 
+let runtimeDefaultConfig = { ...DEFAULT_BRIDGE_CONFIG };
+
+async function loadDefaultConfig() {
+  try {
+    const url = chrome.runtime?.getURL?.('config.local.json');
+    if (url && typeof fetch === 'function') {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (res?.ok) {
+        const local = await res.json();
+        if (local && typeof local === 'object') {
+          runtimeDefaultConfig = { ...DEFAULT_BRIDGE_CONFIG, ...local };
+          return runtimeDefaultConfig;
+        }
+      }
+    }
+  } catch {}
+  runtimeDefaultConfig = { ...DEFAULT_BRIDGE_CONFIG };
+  return runtimeDefaultConfig;
+}
+
 async function loadConfig() {
+  const base = await loadDefaultConfig();
   try {
     const res = await chrome.storage.local.get(STORAGE_KEY);
     const saved = res?.[STORAGE_KEY] || {};
-    const wsUrl = sanitizeWsUrl(saved.wsUrl) || sanitizeWsUrl(DEFAULT_BRIDGE_CONFIG.wsUrl) || 'ws://127.0.0.1:8765/ws';
-    const token = typeof saved.token === 'string' && saved.token.trim() ? saved.token.trim() : DEFAULT_BRIDGE_CONFIG.token;
-    const enabled = typeof saved.enabled === 'boolean' ? saved.enabled : DEFAULT_BRIDGE_CONFIG.enabled;
-    const preferMode = saved.preferMode === 'app' ? 'app' : DEFAULT_BRIDGE_CONFIG.preferMode || 'agent';
+    const wsUrl = sanitizeWsUrl(saved.wsUrl) || sanitizeWsUrl(base.wsUrl) || 'ws://127.0.0.1:8765/ws';
+    const token = typeof saved.token === 'string' && saved.token.trim() ? saved.token.trim() : base.token;
+    const enabled = typeof saved.enabled === 'boolean' ? saved.enabled : base.enabled;
+    const preferMode = saved.preferMode === 'app' ? 'app' : base.preferMode || 'agent';
     config = { enabled, wsUrl, token, preferMode };
   } catch {
-    config = { ...DEFAULT_BRIDGE_CONFIG };
+    config = { ...base };
   }
   return config;
 }
@@ -335,7 +356,7 @@ async function saveConfig(next) {
   config = {
     enabled: Boolean(next.enabled),
     wsUrl,
-    token: String(next.token || '').trim() || DEFAULT_BRIDGE_CONFIG.token,
+    token: String(next.token || '').trim() || runtimeDefaultConfig.token || DEFAULT_BRIDGE_CONFIG.token,
     preferMode: next.preferMode === 'app' ? 'app' : 'agent',
   };
   await chrome.storage.local.set({ [STORAGE_KEY]: config });

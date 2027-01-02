@@ -541,16 +541,18 @@ function isolatedBridgeRoot() {
   return root;
 }
 
-test('BridgeManager builtin Gemini Agent bridge boots with zero vendor dir and prepareGeminiExtension writes config.js', async (t) => {
+test('BridgeManager builtin Gemini Agent bridge boots with zero vendor dir and prepareGeminiExtension writes config.local.json without mutating config.js', async (t) => {
   const tmpExt = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-ext-prep-'));
   t.after(() => fs.rmSync(tmpExt, { recursive: true, force: true }));
 
-  fs.writeFileSync(path.join(tmpExt, 'config.js'), 'export const DEFAULT_BRIDGE_CONFIG = {};\n');
+  const defaultConfigJs = 'export const DEFAULT_BRIDGE_CONFIG = {};\n';
+  fs.writeFileSync(path.join(tmpExt, 'config.js'), defaultConfigJs);
   assert.equal(prepareGeminiExtension(tmpExt, 18999, 'tok-xyz'), true);
-  const written = fs.readFileSync(path.join(tmpExt, 'config.js'), 'utf8');
-  assert.match(written, /ws:\/\/127\.0\.0\.1:18999\/ws/);
-  assert.match(written, /"token": "tok-xyz"/);
-  assert.match(written, /"preferMode": "agent"/);
+  assert.equal(fs.readFileSync(path.join(tmpExt, 'config.js'), 'utf8'), defaultConfigJs);
+  const written = JSON.parse(fs.readFileSync(path.join(tmpExt, 'config.local.json'), 'utf8'));
+  assert.equal(written.wsUrl, 'ws://127.0.0.1:18999/ws');
+  assert.equal(written.token, 'tok-xyz');
+  assert.equal(written.preferMode, 'agent');
 
   // Boot the actual built-in daemon through BridgeManager on an ephemeral port
   const freePort = await new Promise((resolve) => {
@@ -1002,11 +1004,13 @@ test('BridgeManager + SetupService builtin Muse bridge boots with zero vendor di
   const tmpExt = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-hub-muse-ext-prep-'));
   t.after(() => fs.rmSync(tmpExt, { recursive: true, force: true }));
 
-  fs.writeFileSync(path.join(tmpExt, 'config.js'), 'export const DEFAULT_BRIDGE_CONFIG = {};\n');
+  const defaultConfigJs = 'export const DEFAULT_BRIDGE_CONFIG = {};\n';
+  fs.writeFileSync(path.join(tmpExt, 'config.js'), defaultConfigJs);
   assert.equal(prepareMuseExtension(tmpExt, 18998, 'muse-tok'), true);
-  const written = fs.readFileSync(path.join(tmpExt, 'config.js'), 'utf8');
-  assert.match(written, /ws:\/\/127\.0\.0\.1:18998\/ws/);
-  assert.match(written, /"token": "muse-tok"/);
+  assert.equal(fs.readFileSync(path.join(tmpExt, 'config.js'), 'utf8'), defaultConfigJs);
+  const written = JSON.parse(fs.readFileSync(path.join(tmpExt, 'config.local.json'), 'utf8'));
+  assert.equal(written.wsUrl, 'ws://127.0.0.1:18998/ws');
+  assert.equal(written.token, 'muse-tok');
 
   const freePort = await new Promise((resolve) => {
     const s = http.createServer();

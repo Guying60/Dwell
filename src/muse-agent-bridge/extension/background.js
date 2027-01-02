@@ -312,7 +312,28 @@ function resolveTargetThreadUrl(chat) {
   return null;
 }
 
+let runtimeDefaultConfig = { ...DEFAULT_BRIDGE_CONFIG };
+
+async function loadDefaultConfig() {
+  try {
+    const url = chrome.runtime?.getURL?.('config.local.json');
+    if (url && typeof fetch === 'function') {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (res?.ok) {
+        const local = await res.json();
+        if (local && typeof local === 'object') {
+          runtimeDefaultConfig = { ...DEFAULT_BRIDGE_CONFIG, ...local };
+          return runtimeDefaultConfig;
+        }
+      }
+    }
+  } catch {}
+  runtimeDefaultConfig = { ...DEFAULT_BRIDGE_CONFIG };
+  return runtimeDefaultConfig;
+}
+
 async function loadConfig() {
+  const base = await loadDefaultConfig();
   try {
     const res = await chrome.storage.local.get([STORAGE_KEY, FOCUS_PREF_KEY]);
     nativeFocusEnabled = res?.[FOCUS_PREF_KEY] !== false;
@@ -320,16 +341,16 @@ async function loadConfig() {
     const useSaved = saved.userCustomized === true;
     const wsUrl =
       (useSaved ? sanitizeWsUrl(saved.wsUrl) : '') ||
-      sanitizeWsUrl(DEFAULT_BRIDGE_CONFIG.wsUrl) ||
+      sanitizeWsUrl(base.wsUrl) ||
       'ws://127.0.0.1:8787/ws';
     const token =
       useSaved && typeof saved.token === 'string' && saved.token.trim()
         ? saved.token.trim()
-        : DEFAULT_BRIDGE_CONFIG.token;
-    const enabled = useSaved && typeof saved.enabled === 'boolean' ? saved.enabled : DEFAULT_BRIDGE_CONFIG.enabled;
+        : base.token;
+    const enabled = useSaved && typeof saved.enabled === 'boolean' ? saved.enabled : base.enabled;
     config = { enabled, wsUrl, token };
   } catch {
-    config = { ...DEFAULT_BRIDGE_CONFIG };
+    config = { ...base };
   }
   return config;
 }
@@ -346,7 +367,7 @@ async function saveConfig(next) {
   config = {
     enabled: Boolean(next.enabled),
     wsUrl,
-    token: String(next.token || '').trim() || DEFAULT_BRIDGE_CONFIG.token,
+    token: String(next.token || '').trim() || runtimeDefaultConfig.token || DEFAULT_BRIDGE_CONFIG.token,
   };
   await chrome.storage.local.set({ [STORAGE_KEY]: { ...config, userCustomized: true } });
   disconnectSocket();

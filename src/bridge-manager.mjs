@@ -159,41 +159,37 @@ export function detectMuseChannel() {
 }
 
 /**
- * Pre-configures the built-in Gemini Agent browser extension (`config.js`) so it
- * auto-enables and connects directly to our local port & token without manual popup setup.
+ * Pre-configures the built-in Gemini Agent browser extension via a gitignored
+ * `config.local.json` override so local port & token stay out of tracked `config.js`.
  */
 export function prepareGeminiExtension(extDir, port, token) {
-  const cfgPath = path.join(extDir, 'config.js');
-  if (!fs.existsSync(cfgPath)) return false;
+  if (!fs.existsSync(path.join(extDir, 'manifest.json')) && !fs.existsSync(path.join(extDir, 'config.js'))) {
+    return false;
+  }
 
+  const cfgPath = path.join(extDir, 'config.local.json');
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'gemini-bridge');
-  const next = [
-    '// Auto-managed by Dwell BridgeManager / SetupService.',
-    `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok, preferMode: 'agent' }, null, 2)};`,
-    '',
-  ].join('\n');
-  const orig = fs.readFileSync(cfgPath, 'utf8');
+  const next = JSON.stringify({ enabled: true, wsUrl, token: tok, preferMode: 'agent' }, null, 2) + '\n';
+  const orig = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
   if (next !== orig) fs.writeFileSync(cfgPath, next, 'utf8');
   return true;
 }
 
 /**
- * Pre-configures the built-in Meta Muse browser extension (`config.js`) so it
- * auto-enables and connects directly to our local port & token without manual popup setup.
+ * Pre-configures the built-in Meta Muse browser extension via a gitignored
+ * `config.local.json` override so local port & token stay out of tracked `config.js`.
  */
 export function prepareMuseExtension(extDir, port, token) {
-  const cfgPath = path.join(extDir, 'config.js');
-  if (!fs.existsSync(cfgPath)) return false;
+  if (!fs.existsSync(path.join(extDir, 'manifest.json')) && !fs.existsSync(path.join(extDir, 'config.js'))) {
+    return false;
+  }
 
+  const cfgPath = path.join(extDir, 'config.local.json');
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
   const tok = String(token || 'muse-local');
-  const next = [
-    '// Auto-managed by Dwell BridgeManager / SetupService.',
-    `export const DEFAULT_BRIDGE_CONFIG = ${JSON.stringify({ enabled: true, wsUrl, token: tok }, null, 2)};`,
-    '',
-  ].join('\n');
-  const orig = fs.readFileSync(cfgPath, 'utf8');
+  const next = JSON.stringify({ enabled: true, wsUrl, token: tok }, null, 2) + '\n';
+  const orig = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
   if (next !== orig) fs.writeFileSync(cfgPath, next, 'utf8');
   return true;
 }

@@ -286,3 +286,41 @@ test('diagnostic formatter allows only structured stage metadata', () => {
   assert.deepEqual(JSON.parse(line.slice('TURN_DIAG '.length)), { taskId, stage: 'submit_observed', elapsedMs: 350, hidden: false, anchored: true });
   assert.equal(formatTurnDiagnostic({ taskId, stage: 'private-text' }), null);
 });
+
+test('loadConfig reads gitignored config.local.json override and falls back to DEFAULT_BRIDGE_CONFIG when absent', async () => {
+  let localPayload = { enabled: true, wsUrl: 'ws://127.0.0.1:18787/ws', token: 'custom-tok' };
+  const sandbox = {
+    URL, setTimeout, clearTimeout, Date, createNativeFocus,
+    setInterval() { return 1; }, clearInterval() {},
+    DEFAULT_BRIDGE_CONFIG: { enabled: true, wsUrl: 'ws://127.0.0.1:8787/ws', token: 'muse-local' },
+    WebSocket: { OPEN: 1 },
+    fetch: async (url) => {
+      assert.equal(url, 'chrome-extension://test-ext/config.local.json');
+      if (!localPayload) return { ok: false, status: 404 };
+      return { ok: true, json: async () => localPayload };
+    },
+    chrome: {
+      runtime: { getManifest: () => ({ version }), getURL: (p) => `chrome-extension://test-ext/${p}` },
+      storage: { local: { get: async () => ({}) } },
+      tabs: {},
+      windows: {},
+      scripting: {},
+    },
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(worker, ctx);
+  const overridden = await vm.runInContext('loadConfig()', ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(overridden)), {
+    enabled: true,
+    wsUrl: 'ws://127.0.0.1:18787/ws',
+    token: 'custom-tok',
+  });
+
+  localPayload = null;
+  const fallback = await vm.runInContext('loadConfig()', ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(fallback)), {
+    enabled: true,
+    wsUrl: 'ws://127.0.0.1:8787/ws',
+    token: 'muse-local',
+  });
+});
