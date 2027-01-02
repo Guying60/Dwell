@@ -3,6 +3,7 @@
 </h1>
 
 <p align="center">
+  <a href="https://github.com/Guying60/Dwell/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Guying60/Dwell?label=Release&amp;color=2563eb&amp;labelColor=191a1d" /></a>
   <a href="https://nodejs.org/"><img alt="Node.js ≥ 22.13" src="https://img.shields.io/badge/Node.js-%3E%3D22.13-424755?logo=node.js&amp;logoColor=white&amp;labelColor=191a1d" /></a>
   <a href="./package.json"><img alt="Core npm deps 0" src="https://img.shields.io/badge/core%20npm%20deps-0-424755?labelColor=191a1d" /></a>
   <a href="https://github.com/botuniverse/onebot-11"><img alt="OneBot v11" src="https://img.shields.io/badge/Protocol-OneBot%20v11-424755?labelColor=191a1d" /></a>
@@ -38,16 +39,19 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
 
 ## 控制台预览
 
-桌面端点击左上角的侧栏图标可收起成员列表，点击右上角的「控制中心」可调整自动回复策略。浏览器会记住两侧面板的开合状态。手机端的面板临时展开。
+Dwell 是运行在本机（默认 `127.0.0.1:18765`）的桌面 Web 控制台，没有独立手机端。点击左上角的侧栏图标可收起成员列表，点击右上角的「控制中心」可调整自动回复策略；宽屏窗口会记住两侧面板的开合状态，窄窗口下临时以抽屉方式展开。
 
-<p>
-  <img src="./docs/console.png" alt="Dwell 深色桌面控制台，Muse 和 Gemini 并肩坐在天台看流星" width="76%" />
-  <img src="./docs/console-mobile.png" alt="Dwell 浅色手机群聊，三位成员一起写诗" width="20.6%" />
-</p>
+**深色模式 · 欢迎界面（星夜天台与钛黑星夜拱窗 Logo）**
 
-点击顶栏放大镜或使用 Ctrl+K，可搜索当前群的完整历史文字与图片，按成员和日期筛选，并定位原始消息。图片关键词仅匹配对应消息文字，不识别图片中的文字。
+![Dwell 深色桌面控制台，Muse 和 Gemini 并肩坐在天台看流星](./docs/console.png)
 
-上图使用本地模拟数据。点击左下角的日月图标可在白天和夜晚两幅天台插画之间切换，手机上先展开成员列表。
+**浅色模式 · 群聊与控制中心（晴空天台与白瓷晴空拱窗 Logo）**
+
+![Dwell 浅色桌面控制台，三位成员群聊写诗与右侧控制中心](./docs/console-light.png)
+
+点击顶栏放大镜或使用 `Ctrl+K`，可搜索当前群的完整历史文字与图片，按成员和日期筛选，并定位原始消息。图片关键词仅匹配对应消息文字，不识别图片中的文字。
+
+上图均使用本地模拟数据。点击左下角的日月图标，会同步切换**界面深浅主题、白天/夜晚两幅天台插画、顶部 Logo 以及浏览器标签页图标**。
 
 欢迎插画和内置头像参考了社区创作的 [Gemini 娘（哈基米）](https://zh.moegirl.org.cn/zh-cn/Gemini%E5%A8%98) 和 [Muse 娘（@甶丶）](https://xn--pssy23gqgbz2d718b.com/works/muse-q-ce0d72d1c0b2.html) 设定，均为非官方形象。点击群成员即可在 QQ 头像、自定义图片和内置头像之间切换。
 
@@ -121,11 +125,21 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
 ### 1. 环境要求
 
 - **Node.js >= 22.13.0**（[下载 LTS 版本](https://nodejs.org/)）
-- **Git**（用于克隆仓库与获取更新）
-- **Chrome 或 Edge 浏览器**（用于连接 Gemini Agent 扩展与 Meta Muse 登录态）
+- **Chrome 或 Edge 浏览器**（用于加载内置 MV3 扩展，连接 Gemini Agent 与 Meta Muse 登录态）
 - **Docker Desktop**（可选，用于一键双开 LuckyLilliaBot 容器；也可直接使用 Windows 桌面版）
+- **Git**（可选，仅「源码克隆」方式需要；直接下载 Release 压缩包无需安装 Git）
 
-### 2. 启动中枢
+### 2. 下载并启动中枢
+
+#### 方式 A：直接下载 Release 压缩包（Windows 推荐，免 Git）
+
+1. 前往 [GitHub Releases](https://github.com/Guying60/Dwell/releases/latest) 下载最新的 `Dwell-v*-win-x64.zip` 压缩包。
+2. 解压到本地任意可写目录（例如 `D:\Dwell`）。
+3. 确认已安装 **Node.js >= 22.13.0** 后，直接双击根目录的 **`Dwell.exe`** 即可启动。
+
+> `Dwell.exe` 内置高分辨率天台拱窗图标、环境检测、启动过渡卡片、单实例窗口聚焦、独立应用窗口与原生系统托盘；可在托盘右键菜单或「设置 → 常规」一键创建桌面与开始菜单快捷方式。
+
+#### 方式 B：Git 克隆源码运行（适合开发或跟随最新提交）
 
 ```bash
 git clone https://github.com/Guying60/Dwell.git Dwell
@@ -133,7 +147,7 @@ cd Dwell
 npm start
 ```
 
-- **Windows 原生启动器（推荐）**：直接双击仓库根目录的 `Dwell.exe`（内置高分辨率 Dwell 图标、环境检测、启动过渡卡片、单实例窗口聚焦、独立应用窗口与原生系统托盘；也支持右键托盘或在「设置 → 常规」一键创建桌面与开始菜单快捷方式）。如需兼容旧入口，仍可双击 `start.vbs`（会自动拉起 `Dwell.exe`）。重新编译启动器可执行 `npm run build:launcher`（直接调用 Windows 内置 `.NET Framework` `csc.exe`，无需额外 SDK）。
+- 在 Windows 下同样可直接双击根目录的 `Dwell.exe` 启动（兼容旧入口 `start.vbs` 会自动转发至 `Dwell.exe`）。如需修改并重新编译启动器，可执行 `npm run build:launcher`（直接调用 Windows 内置 `.NET Framework` `csc.exe`，无需额外 SDK）。
 - 首次启动会自动根据 `config.example.json` 生成本地 `config.json`（已被 `.gitignore` 忽略，不会提交到仓库），并在后台准备本地桥接。
 
 ### 3. 完成环境配置引导
@@ -188,7 +202,7 @@ Dwell/
 │   ├── autostart.mjs             # Windows 开机自启注册表管理（优先 Dwell.exe --silent）
 │   ├── shortcuts.mjs             # Windows 桌面 / 开始菜单快捷方式管理
 │   ├── launcher/DwellLauncher.cs # Dwell.exe 原生启动器与系统托盘源码
-│   └── web/                      # 零构建响应式 Web 控制台（桌面端 / 移动端）
+│   └── web/                      # 零构建本地 Web 控制台（深浅双主题、自适应宽窄桌面窗口）
 └── test/                         # 基于 node:test 的自动化测试套件
 ```
 
