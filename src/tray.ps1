@@ -7,21 +7,8 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Draw a crisp 32x32 3-orb icon in memory matching favicon.svg
-$bmp = New-Object System.Drawing.Bitmap 32, 32
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-$g.Clear([System.Drawing.Color]::Transparent)
-$bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(245, 13, 15, 22))
-$g.FillEllipse($bg, 1, 1, 30, 30)
-$b1 = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(235, 236, 72, 153))
-$b2 = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(225, 124, 108, 255))
-$b3 = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(220, 59, 130, 246))
-$g.FillEllipse($b1, 5, 6, 14, 14)
-$g.FillEllipse($b2, 13, 6, 14, 14)
-$g.FillEllipse($b3, 9, 13, 14, 14)
-$g.Dispose()
-$icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+# Select the tray size from the multi-resolution Dwell icon.
+$icon = [System.Drawing.Icon]::new((Join-Path $PSScriptRoot 'dwell.ico'), [System.Windows.Forms.SystemInformation]::SmallIconSize)
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = $icon
@@ -129,4 +116,8 @@ $timer.Add_Tick({
 })
 $timer.Start()
 
-[System.Windows.Forms.Application]::Run()
+try {
+  [System.Windows.Forms.Application]::Run()
+} finally {
+  $icon.Dispose()
+}

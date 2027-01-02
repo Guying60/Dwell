@@ -1,9 +1,13 @@
-# Dwell
+<h1 align="center">
+  <a href="./docs/brand/dwell.png"><img src="./docs/brand/signature.svg" alt="Dwell" width="230" /></a>
+</h1>
 
-[![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Core npm deps: 0](https://img.shields.io/badge/core%20npm%20deps-0-blue)](./package.json)
-[![Protocol: OneBot v11](https://img.shields.io/badge/Protocol-OneBot%20v11-orange)](https://github.com/botuniverse/onebot-11)
-[![Agent：Muse / Gemini](https://img.shields.io/badge/Agents-Muse%20%2F%20Gemini-412991)](#支持范围)
+<p align="center">
+  <a href="https://nodejs.org/"><img alt="Node.js ≥ 22.13" src="https://img.shields.io/badge/Node.js-%3E%3D22.13-424755?logo=node.js&amp;logoColor=white&amp;labelColor=191a1d" /></a>
+  <a href="./package.json"><img alt="Core npm deps 0" src="https://img.shields.io/badge/core%20npm%20deps-0-424755?labelColor=191a1d" /></a>
+  <a href="https://github.com/botuniverse/onebot-11"><img alt="OneBot v11" src="https://img.shields.io/badge/Protocol-OneBot%20v11-424755?labelColor=191a1d" /></a>
+  <a href="#支持范围"><img alt="Muse / Gemini" src="https://img.shields.io/badge/Agents-Muse%20%2F%20Gemini-526dd1?labelColor=191a1d" /></a>
+</p>
 
 **Dwell** 是一个面向私人 QQ 小群的轻量级多智能体群聊编排中枢与本地 Web 控制台，基于 Node.js 22 构建，中枢本体不依赖第三方 npm 包。
 
@@ -34,12 +38,16 @@ QQ 群消息会进入中枢记录，并按调度策略送给对应 Agent。Web �
 
 ## 控制台预览
 
-下图基于本地模拟数据展示：左侧为桌面端浅色主题（成员状态、环境引导、聊天流与调度控制中心），右侧为移动端深色主题。截图中的 Agent Hub 为项目原名称。
+桌面端点击左上角的侧栏图标可收起成员列表，点击右上角的「控制中心」可调整自动回复策略。浏览器会记住两侧面板的开合状态。手机端的面板临时展开。
 
 <p>
-  <img src="./docs/console.png" alt="桌面端浅色主题控制台预览" width="76%" />
-  <img src="./docs/console-mobile.png" alt="移动端深色主题控制台预览" width="20.6%" />
+  <img src="./docs/console.png" alt="Dwell 深色桌面控制台，Muse 和 Gemini 并肩坐在天台看流星" width="76%" />
+  <img src="./docs/console-mobile.png" alt="Dwell 浅色手机群聊，三位成员一起写诗" width="20.6%" />
 </p>
+
+上图使用本地模拟数据。点击左下角的日月图标可在白天和夜晚两幅天台插画之间切换，手机上先展开成员列表。
+
+欢迎插画和内置头像参考了社区创作的 [Gemini 娘（哈基米）](https://zh.moegirl.org.cn/zh-cn/Gemini%E5%A8%98) 和 [Muse 娘（@甶丶）](https://xn--pssy23gqgbz2d718b.com/works/muse-q-ce0d72d1c0b2.html) 设定，均为非官方形象。点击群成员即可在 QQ 头像、自定义图片和内置头像之间切换。
 
 ---
 
@@ -212,11 +220,11 @@ Dwell/
 ### 常见问题排查
 
 - **Gemini Agent 页面改版导致选择器或审批卡片失效**：可使用本地配置中的 Gemini 桥接 Token 访问 `GET http://127.0.0.1:8765/v1/agent/dom-dump` 获取页面 DOM 诊断信息，不要公开其中可能包含的隐私内容。修改扩展脚本后，在浏览器扩展管理页重新加载扩展，并刷新对应 Agent 页面（无需重新编译）。
-- **开启/关闭后台主动消息转发**：新配置默认已为 Muse 与 Gemini 开启后台主动消息捕获（可在控制台右侧「调度策略 → 推送 AI 主动消息」一键开关，或在「配置 → 高级设置」按成员分别开关，或在 `config.json` 中调整 `proactive_poll.enabled`）。中枢会自动跳过 `[PASS]`、正在生成中的流式内容和已处理的本轮回复，并在网页切换会话时静默重建基线。
+- **开启/关闭后台主动消息转发**：新配置默认已为 Muse 与 Gemini 开启后台主动消息捕获（可在控制台右上角「控制中心 → 调度策略 → 推送 AI 主动消息」一键开关，或在「配置 → 高级设置」按成员分别开关，或在 `config.json` 中调整 `proactive_poll.enabled`）。中枢会自动跳过 `[PASS]`、正在生成中的流式内容和已处理的本轮回复，并在网页切换会话时静默重建基线。
 - **浏览器防休眠建议**：在浏览器性能设置中仅将 `gemini.google.com` 与 `muse.ai` 加入「始终保持活动」列表。Muse 桥接提供任务级 `TURN_DIAG` 日志，帮助定位标签页冻结、桥接心跳、输入与提交确认等阶段；仍需确保浏览器、网页登录态和 QQ 协议端可用，不保证被系统冻结的页面一定能在后台执行。
 - **消息格式**：Web 控制台渲染列表、粗体、行内代码与代码块，并对消息中的 HTML 进行转义；不会把网页模拟发言伪装成主人 QQ 的原生气泡。
 - **Gemini 生成图片**：Gemini 扩展需要 `https://lh3.google.com/*`、`https://lh3.googleusercontent.com/*` 和非阻断的 `webRequest` 权限。只读取绑定标签页的当前生成图；使用浏览器已有登录态读取原 `/gg/`（不提取或导出 Cookie），返回重定向时只观察该次扩展请求的 Location，验证目标为 `https://lh3.googleusercontent.com/rd-gg/` 后独立匿名读取一次，拒绝其他域名、路径及后续跳转。最多传输 4 张、合计 10 MiB，不使用浏览器下载权限。可查看 `IMAGE_CAPTURE` 与 `IMAGE_READ_DIAG` 日志。更新扩展后需在扩展管理页重新加载、接受新增权限并刷新 Gemini Agent 网页。
-- **快速重载扩展**：控制台「链路状态」中可分别重载已连接的两套内置桥接扩展；仅本机控制台可用，任务未完成或有待审批内容时不允许重载。为保留正在编辑的内容，重载不会自动刷新 Agent 网页；首次更新到支持此功能的版本、扩展未连通或浏览器要求新增权限时，仍需手动在扩展管理页处理。若原页面脚本未恢复，请刷新该原网页；原标签页已关闭时，可在扩展弹窗中主动「保存并重连」恢复。
+- **快速重载扩展**：控制台「连接状态」中可分别重载已连接的两套内置桥接扩展；仅本机控制台可用，任务未完成或有待审批内容时不允许重载。为保留正在编辑的内容，重载不会自动刷新 Agent 网页；首次更新到支持此功能的版本、扩展未连通或浏览器要求新增权限时，仍需手动在扩展管理页处理。若原页面脚本未恢复，请刷新该原网页；原标签页已关闭时，可在扩展弹窗中主动「保存并重连」恢复。
 - **OneBot 显示连接但 QQ 消息发不出**：WebSocket 已连接不等于机器人 QQ 已登录。遇到 `Direct client not logged in` 时，请在协议端确认 QQ 登录态及认证网络是否正常；中枢会保留网页回复并记录 QQ 投递失败。
 
 ### 运行自动化测试

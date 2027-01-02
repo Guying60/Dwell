@@ -25,11 +25,16 @@ async function fixture(t) {
 
 test('dashboard assets revalidate with ETag and public APIs stay uncached', async (t) => {
   const { url } = await fixture(t);
-  for (const asset of ['/', '/app.js', '/markdown.js', '/styles.css', '/favicon.svg']) {
+  const assets = ['/', '/app.js', '/markdown.js', '/styles.css', '/favicon.svg', '/dwell.svg',
+    '/wordmark.svg', '/rooftop-day.webp', '/rooftop-night.webp', '/gemini.webp', '/muse.webp'];
+  for (const asset of assets) {
     const first = await fetch(url + asset);
+    assert.equal(first.status, 200, asset);
+    if (asset.endsWith('.webp')) assert.equal(first.headers.get('content-type'), 'image/webp');
+    if (asset.endsWith('.svg')) assert.equal(first.headers.get('content-type'), 'image/svg+xml');
     const etag = first.headers.get('etag');
     assert.ok(etag);
-    assert.ok((await first.text()).length);
+    assert.ok((await first.arrayBuffer()).byteLength);
     const cached = await fetch(url + asset, { headers: { 'If-None-Match': etag } });
     assert.equal(cached.status, 304);
     assert.equal(await cached.text(), '');
@@ -40,6 +45,23 @@ test('dashboard assets revalidate with ETag and public APIs stay uncached', asyn
   const state = await fetch(url + '/api/state');
   assert.equal(state.headers.get('cache-control'), 'no-store');
   assert.deepEqual((await state.json()).transcript, []);
+});
+
+test('both standalone bridge popups ship the same Dwell wordmark and styles with local icons', async () => {
+  const wordmark = await readFile(new URL('../src/web/wordmark.svg', import.meta.url), 'utf8');
+  const styles = [];
+  for (const name of ['gemini', 'muse']) {
+    const base = new URL(`../src/${name}-agent-bridge/extension/`, import.meta.url);
+    const manifest = JSON.parse(await readFile(new URL('manifest.json', base), 'utf8'));
+    assert.equal(await readFile(new URL('wordmark.svg', base), 'utf8'), wordmark);
+    styles.push(await readFile(new URL('popup.css', base), 'utf8'));
+    for (const [size, file] of Object.entries({ ...manifest.icons, ...manifest.action.default_icon })) {
+      const png = await readFile(new URL(file, base));
+      assert.equal(png.readUInt32BE(16), Number(size), file);
+      assert.equal(png.readUInt32BE(20), Number(size), file);
+    }
+  }
+  assert.equal(styles[0], styles[1]);
 });
 
 async function subscribe(t, url) {
