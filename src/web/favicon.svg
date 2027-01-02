@@ -1,11 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="h" x2=".8" y2="1">
-      <stop stop-color="#897aff"/><stop offset="1" stop-color="#5044df"/>
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="19" fill="url(#h)"/>
-  <path fill="#cdc9ff" d="M46 27a12 12 0 0 1 5 20l1 6-8-3H32a11 11 0 0 1-9-5h10c10 0 16-7 13-18Z"/>
-  <path fill="white" d="M11 26c0-8 6-13 14-13h6c8 0 14 5 14 13s-6 14-14 14h-7l-11 5 2-9a14 14 0 0 1-4-10Z"/>
-  <g fill="#6256ee"><rect x="21" y="22" width="4.6" height="9" rx="2.3"/><rect x="31" y="22" width="4.6" height="9" rx="2.3"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>Dwell</title>
+  <rect width="16" height="16" rx="4" fill="#101830"/>
+  <path d="M2.8 12.2V6.1q0-.95.8-1.5l3.5-2.28q.9-.6 1.8 0l3.5 2.28q.8.55.8 1.5v2.55A4.95 4.95 0 0 1 8.25 13.6H4.2q-1.4 0-1.4-1.4ZM5.4 13.6V8.45a2.6 2.6 0 0 1 5.2 0V13"
+        fill="none" stroke="#fff6df" stroke-width="1.4"/>
+  <circle cx="8.5" cy="10" r="1" fill="#ffb62e"/>
 </svg>

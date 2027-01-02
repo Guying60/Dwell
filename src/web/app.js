@@ -22,7 +22,6 @@ const ICONS = {
   up: '<path d="M12 19V5m-7 7 7-7 7 7"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1m0-15a3.5 3.5 0 0 1 0 6.5M18 15q4 1 4 5"/>',
   slash: '<rect x="3" y="3" width="18" height="18" rx="5"/><path d="m14 7-4 10"/>',
-  send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
   moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
@@ -34,7 +33,6 @@ const ICONS = {
   terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
   sliders: '<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
-  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   panel: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
   down: '<path d="M12 5v14M19 12l-7 7-7-7"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
@@ -61,7 +59,7 @@ const ICONS = {
   zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
 };
 const icon = (name) =>
-  `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+  `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
 /* ─────────────────────────── Helpers ─────────────────────────── */
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -105,12 +103,12 @@ function fillIcons(root = document) {
 
 /* ─────────────────────────── Identity / colors ─────────────────────────── */
 const TONES = {
-  owner: ['#8cbcff', '#386bd0'],
-  muse: ['#ff9e9c', '#c7455e'],
-  gemini: ['#b0a9ff', '#6553cf'],
-  other: ['#94a3b8', '#64748b'],
+  owner: ['#c6c9d0', '#474b55'],
+  muse: ['#a9c8fa', '#355e97'],
+  gemini: ['#d5bdfa', '#72509a'],
+  other: ['#bccad9', '#506073'],
 };
-const EXTRA_TONES = [['#34d399', '#059669'], ['#fbbf24', '#d97706'], ['#22d3ee', '#0891b2'], ['#f472b6', '#be185d']];
+const EXTRA_TONES = [['#89d5c1', '#296a63'], ['#c5bdf7', '#544888'], ['#a2ceeb', '#375d83'], ['#f4b6b6', '#904753']];
 function tone(role) {
   if (TONES[role]) return TONES[role];
   let x = 0;
@@ -138,7 +136,7 @@ function avatar(role, name, { dot, qq, imgUrl } = {}) {
   const resolvedUrl = imgUrl !== undefined ? imgUrl : avatarUrlFor(role, qq);
   const showImg = Boolean(resolvedUrl && !S.failedAvatars.has(resolvedUrl));
   const inner = bot
-    ? `<svg class="av-fb" viewBox="0 0 80 80" aria-hidden="true"><use href="#${role}-face"/></svg>`
+    ? `<img class="av-fb" src="/${role}.webp" alt="" />`
     : `<span class="av-fb">${esc(firstChar(name))}</span>`;
   const img = showImg
     ? `<img class="av-img" src="${esc(resolvedUrl)}" alt="" decoding="async" />`
@@ -221,6 +219,7 @@ const S = {
 const BASE_TITLE = document.title;
 
 const el = {
+  app: $('.app'),
   feed: $('#feed'),
   list: $('#list'),
   typing: $('#typing'),
@@ -905,7 +904,7 @@ function flushMessages() {
 function updateEmpty() {
   const empty = S.chatCount === 0;
   el.empty.hidden = !empty;
-  el.list.classList.toggle('no-chat', empty);
+  el.app.classList.toggle('no-chat', empty);
 }
 function updateJump(away = false) {
   el.jump.hidden = !away && !S.unseen && !S.historyDetached;
@@ -1357,12 +1356,14 @@ function renderMembers() {
       const status = a.busy || booting || proc?.state === 'port_conflict' ? sub
         : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接' : outdated ? '版本不匹配'
         : a.health.museLoggedIn === false ? '等待登录' : '桥接在线';
+      const detail = dot === 'ok' && a.health.extensionConnected !== false && a.health.museLoggedIn !== false && !recovery
+        ? '在线' : `${status} · ${qqLabel}${recovery ? ` · ${recovery}` : ''}`;
       return `
       <button type="button" class="member" style="${toneStyle(k)}" data-open-member="${esc(k)}" title="${esc(sub)}${recovery ? ` · ${esc(recovery)}` : ''} · 点击进入成员设置">
         ${avatar(k, a.display_name, { dot: dot || 'idle' })}
         <span class="info">
           <span class="nm">${esc(a.display_name)}<span class="you ai">AI</span></span>
-          <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(status)} · ${qqLabel}${recovery ? ` · ${esc(recovery)}` : ''}</span>
+          <span class="sub${a.busy || booting ? ' thinking' : ''}">${esc(detail)}</span>
         </span>
         ${a.unread_count > 0 ? `<span class="unread" title="下次发言将带上这些未读消息">${a.unread_count}</span>` : ''}
         <span class="member-go" aria-hidden="true">${icon('chevron')}</span>
@@ -1373,7 +1374,7 @@ function renderMembers() {
 
   const list = agentsOf();
   const ready = list.filter(([, a]) => a.health?.ok).length;
-  $('#readyCount').textContent = `${ready}/${list.length} 桥接在线`;
+  $('#readyCount').textContent = `桥接在线 ${ready}/${list.length}`;
   const isDefault = Number(s.qq.group_id) === 123456789;
   const settingsBtn = $('#settingsBtn');
   settingsBtn.classList.toggle('needs-setup', isDefault);
@@ -1398,7 +1399,7 @@ function renderLinks() {
     items.push({
       ic: 'message',
       label: `OneBot · ${a.display_name}`,
-      det: qqLabel,
+      det: qqLabel.replace('OneBot ', ''),
       title: nc?.connected ? `OneBot 通道已连接 · ${qqLabel}${recovery ? ` · ${recovery}` : ''} · 点击复制反向 WS 地址` : `点击复制反向 WS 地址：${wsUrl}`,
       copy: wsUrl,
       copyLabel: `已复制 OneBot 反向 WS 地址`,
@@ -1450,29 +1451,29 @@ function renderLinks() {
 function renderHeader() {
   const s = S.state;
   const list = agentsOf();
-  setHTML(
-    $('#avatarStack'),
-    avatar('owner', ownerName()) + list.map(([k, a]) => avatar(k, a.display_name)).join(''),
-  );
-
   const badge = $('#runBadge');
   const sub = $('#chatSub');
   if (S.sse !== 'open') {
     badge.className = 'run-badge off';
-    badge.textContent = '已断开';
-    sub.textContent = '与中枢的连接中断，正在自动重连…';
+    setHTML(badge, '已断开');
+    setHTML(sub, '与中枢的连接中断，正在自动重连…');
   } else {
     badge.className = `run-badge ${s.routing.paused ? 'paused' : 'ok'}`;
-    badge.textContent = s.routing.paused ? '已暂停' : '运行中';
+    setHTML(badge, s.routing.paused ? '已暂停' : '自动回复');
     const group = Number(s.qq.group_id) === 123456789 ? '本地模拟群' : `群号 ${s.qq.group_id}`;
-    sub.textContent = `${group} · ${list.length + 1} 位成员`;
+    setHTML(sub, `${esc(group)}<span> · ${list.length + 1} 位成员</span>`);
   }
 
-  $('#welcomeText').textContent = s.routing.paused ? '自动回复已暂停。恢复后，发送新消息即可开始。'
-    : `和 ${list.map(([, a]) => a.display_name).join('、')} 群聊，用 @ 指定谁先回。`;
+  const hour = new Date().getHours();
+  const greeting = hour < 5 ? '夜深了' : hour < 12 ? '早上好' : hour < 18 ? '下午好' : '晚上好';
+  const name = String(s.qq.owner_name || '').trim();
+  const title = name && name.length <= 12 ? `${greeting}，${name}` : greeting;
+  if ($('#greeting').textContent !== title) $('#greeting').textContent = title;
+  const note = $('#welcomeText');
+  note.hidden = S.sse === 'open' && !s.routing.paused;
+  if (!note.hidden) setHTML(note, S.sse !== 'open' ? '正在重新连接中枢…' : '自动回复已暂停，点击顶部播放键恢复。');
 }
 
-const GAUGE_C = 2 * Math.PI * 42;
 function renderControls() {
   const s = S.state;
   const r = s.routing;
@@ -1480,6 +1481,7 @@ function renderControls() {
   // Power
   const power = $('#power');
   power.classList.toggle('paused', r.paused);
+  power.classList.toggle('off', S.sse !== 'open');
   $('#powerTitle').textContent = r.paused ? '自动回复已暂停' : '自动回复已开启';
   $('#powerDesc').textContent = r.paused
     ? '新消息会保留在未读队列中'
@@ -1490,24 +1492,23 @@ function renderControls() {
     $('#powerTitle').textContent = '状态未知';
     $('#powerDesc').textContent = '控制台正在重新连接中枢';
   }
-  $('#powerBtn').disabled = S.sse !== 'open';
-  setHTML($('#powerBtn'), r.paused ? `${icon('play')}恢复` : `${icon('pause')}暂停`);
+  const powerBtn = $('#powerBtn');
+  powerBtn.disabled = S.sse !== 'open';
+  powerBtn.title = r.paused ? '恢复自动回复' : '暂停自动回复';
+  powerBtn.setAttribute('aria-label', powerBtn.title);
+  setHTML(powerBtn, icon(r.paused ? 'play' : 'pause'));
 
   // Gauge
   const hops = s.runtime.bot_hops;
   const max = r.max_bot_hops;
-  const ratio = max > 0 ? Math.min(1, hops / max) : 0;
-  const bar = $('#gaugeBar');
-  bar.style.strokeDasharray = `${GAUGE_C}`;
-  bar.style.strokeDashoffset = `${GAUGE_C * (1 - ratio)}`;
-  bar.style.opacity = ratio > 0 ? '1' : '0';
-  $('#gauge').classList.toggle('full', max > 0 && hops >= max);
-  $('#gaugeNow').textContent = max === 0 ? '关' : hops;
-  $('#gaugeMax').textContent = max === 0 ? '已禁用' : `/ ${max} 轮`;
+  const gauge = $('#gauge');
+  gauge.hidden = max === 0;
+  gauge.classList.toggle('full', max > 0 && hops >= max);
+  setHTML(gauge, Array.from({ length: max }, (_, i) => i < hops ? '<i class="used"></i>' : '<i></i>').join(''));
   $('#hopValue').textContent = max;
   $('#hopMinus').disabled = max <= 0;
   $('#hopPlus').disabled = max >= 20;
-  $('#hopHint').textContent = max > 0 && hops >= max ? '已达上限' : '防止循环回复';
+  $('#hopHint').textContent = max === 0 ? '互聊已关闭' : hops >= max ? '已达上限' : `已用 ${hops} / ${max} 轮`;
 
   // Switch / segmented / slider
   $('#proactive').checked = Boolean(r.proactive_bot_to_bot);
@@ -1580,21 +1581,20 @@ function commands() {
 
 function renderChips() {
   const mentions = agentsOf()
-    .map(([k, a]) => `<button class="chip" data-insert="@${esc(a.display_name)} ">${avatar(k, a.display_name)}@${esc(a.display_name)}</button>`)
+    .map(([k, a]) => `<button class="chip" data-insert="@${esc(a.display_name)} " title="@${esc(a.display_name)}">${avatar(k, a.display_name)}<span class="chip-name">@${esc(a.display_name)}</span></button>`)
     .join('');
   setHTML($('#chips'), mentions);
 
-  const names = agentsOf().map(([, a]) => a.display_name);
-  const [a1 = 'AI', a2 = 'AI'] = names;
+  const [a1 = 'AI', a2 = 'AI'] = agentsOf().map(([, a]) => a.display_name);
   const suggests = [
-    { ic: 'message', t: '你们俩互相打个招呼吧' },
-    { ic: 'wand', t: `${a1}，给 ${a2} 出个脑筋急转弯` },
-    { ic: 'activity', t: '/status', label: '查看中枢运行状态' },
+    { ic: 'message', t: '你们俩互相打个招呼吧', label: '打个招呼' },
+    { ic: 'wand', t: `${a1}，给 ${a2} 出个脑筋急转弯`, label: '脑筋急转弯' },
+    { ic: 'activity', t: '/status', label: '运行状态' },
   ];
   setHTML(
     $('#suggests'),
-    suggests.map(x => `<button class="suggest" data-send="${esc(x.t)}">${icon(x.ic)}
-      <span>${esc(x.label || x.t)}</span>${icon('chevron')}</button>`).join(''),
+    suggests.map(x => `<button class="suggest" data-send="${esc(x.t)}" title="发送「${esc(x.t)}」">
+      ${icon(x.ic)}${x.label}</button>`).join(''),
   );
 
   setHTML(
@@ -1624,7 +1624,6 @@ function autosize(force = false) {
     const next = len === 0 ? baseInputHeight : Math.min(sh, 200);
     ta.style.height = `${next}px`;
     lastInputHeight = next;
-    ta.classList.toggle('scrollable', sh > 200);
   } else {
     const sh = ta.scrollHeight;
     const next = Math.min(sh, 200);
@@ -1632,8 +1631,6 @@ function autosize(force = false) {
       ta.style.height = `${next}px`;
       lastInputHeight = next;
     }
-    const needScroll = sh > 200;
-    if (ta.classList.contains('scrollable') !== needScroll) ta.classList.toggle('scrollable', needScroll);
   }
   lastInputLen = len;
   lastInputNewlines = newlines;
@@ -1927,7 +1924,7 @@ function renderPalette() {
   const { mode, items } = S.pal;
   el.palette.hidden = false;
   el.palette.innerHTML =
-    `<div class="pal-title">${mode === 'cmd' ? '群指令' : '点名'}</div>` +
+    `<div class="pal-title">${mode === 'cmd' ? '群指令' : '点名'}<span><kbd>↑</kbd> <kbd>↓</kbd> 选择　<kbd>Enter</kbd> 插入</span></div>` +
     items
       .map(
         (it, i) => `
@@ -2013,6 +2010,7 @@ function setTheme(theme, remember = true) {
   document.documentElement.dataset.theme = theme;
   if (remember) preference('hub-theme', theme);
   $('#themeBtn').innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
+  $('#themeBtn').title = theme === 'dark' ? '切换到浅色主题' : '切换到深色主题';
 }
 
 /* ─────────────────────────── Unified Settings Center ─────────────────────────── */
@@ -2241,7 +2239,7 @@ function renderMemberAvatarHtml(role) {
   const heroSub = info.mode === 'custom'
     ? '当前使用已上传的本地图片，聊天记录与侧栏实时同步。'
     : info.mode === 'default'
-      ? `当前使用内置${role === 'owner' ? '文字' : '吉祥物'}头像。`
+      ? `当前使用内置${role === 'owner' ? '文字' : '角色'}头像。`
       : info.qq > 0
         ? (qqFailed ? '未能拉取 QQ 头像，当前已回退内置默认头像，可重试刷新或自定义上传。' : '已自动读取该 QQ 号的头像，支持随时刷新或上传自定义图片。')
         : '在下方填写有效 QQ 号并保存后即可自动读取 QQ 头像，也可直接上传本地图片。';
@@ -2283,7 +2281,7 @@ function renderMemberAvatarHtml(role) {
       </div>
       <div class="av-mode-tile${info.mode === 'default' ? ' on' : ''}">
         <div class="av-mode-top">${avatar(role, name, { imgUrl: null })}内置默认</div>
-        <div class="av-mode-desc">${role === 'owner' ? '首字渐变色块' : '内置吉祥物头像'}</div>
+        <div class="av-mode-desc">${role === 'owner' ? '首字渐变色块' : '内置角色头像'}</div>
         <div class="av-mode-acts">${info.mode === 'default'
           ? '<span class="av-pill">当前使用</span>'
           : `<button type="button" class="btn sm" data-avatar-mode="default"${busy ? ' disabled' : ''}>恢复默认</button>`}</div>
@@ -2964,6 +2962,7 @@ async function updateAvatarMode(mode, { refresh = false, clearCustom = false } =
 
 let returnFocus = null;
 function showDialog(dialog) {
+  historySearch?.close({ preserve: true, restoreFocus: false });
   closeDrawers();
   returnFocus = document.activeElement;
   $('.app').inert = true;
@@ -2978,22 +2977,82 @@ function hideDialog(dialog) {
   returnFocus = null;
 }
 
-function openDrawer(which) {
-  historySearch?.close({ preserve: true, restoreFocus: false });
-  closeDrawers();
-  const drawer = $(which === 'left' ? '#railLeft' : '#railRight');
-  drawer.classList.add('open');
-  $('#scrim').classList.add('show');
-  for (const child of $('.app').children) child.inert = child !== drawer;
-  $('[data-close]', drawer).focus({ preventScroll: true });
+// Wide windows keep sidebars beside the conversation. A compact window uses
+// temporary drawers, without overwriting the user's desktop layout.
+const sidebars = [
+  { rail: $('#railLeft'), toggle: $('#openLeft'), narrow: matchMedia('(max-width: 839px)'), key: 'dwell-members' },
+  { rail: $('#railRight'), toggle: $('#openRight'), narrow: matchMedia('(max-width: 1139px)'), key: 'dwell-controls' },
+];
+
+function syncSidebar({ rail, toggle, narrow }) {
+  const shown = rail.classList.contains(narrow.matches ? 'open' : 'docked') &&
+    !(rail.id === 'railRight' && historySearch?.isOpen());
+  toggle.setAttribute('aria-expanded', String(shown));
+  toggle.title = (shown ? '收起' : '打开') + toggle.getAttribute('aria-label');
 }
+
+function toggleSidebar(side) {
+  const { rail, toggle, narrow, key } = side;
+  const replacingSearch = rail.id === 'railRight' && historySearch?.isOpen();
+  if (narrow.matches || replacingSearch) historySearch?.close({ preserve: true, restoreFocus: false });
+  if (narrow.matches) {
+    closeDrawers();
+    rail.classList.add('open');
+    $('#scrim').classList.add('show');
+    for (const child of el.app.children) child.inert = child !== rail;
+    $('[data-close]', rail).focus({ preventScroll: true });
+  } else {
+    const shown = replacingSearch ? (rail.classList.add('docked'), true) : rail.classList.toggle('docked');
+    preference(key, String(shown));
+    if (!shown) toggle.focus({ preventScroll: true });
+  }
+  syncSidebar(side);
+}
+
 function closeDrawers() {
-  const drawer = $('.rail.open');
-  if (!drawer) return;
-  drawer.classList.remove('open');
+  const side = sidebars.find(({ rail }) => rail.classList.contains('open'));
+  if (!side) return;
+  side.rail.classList.remove('open');
   $('#scrim').classList.remove('show');
-  for (const child of $('.app').children) child.inert = false;
-  $(drawer.id === 'railLeft' ? '#openLeft' : '#openRight').focus({ preventScroll: true });
+  for (const child of el.app.children) child.inert = false;
+  syncSidebar(side);
+  side.toggle.focus({ preventScroll: true });
+}
+
+function syncSearchLayout(open) {
+  if (open) closeDrawers();
+  const modal = open && sidebars[1].narrow.matches;
+  const backdrop = $('#historySearchBackdrop');
+  for (const child of el.app.children) child.inert = modal && child !== el.search && child !== backdrop;
+  el.search.setAttribute('role', modal ? 'dialog' : 'search');
+  if (modal) el.search.setAttribute('aria-modal', 'true');
+  else el.search.removeAttribute('aria-modal');
+  syncSidebar(sidebars[1]);
+}
+
+function bindSidebars() {
+  for (const side of sidebars) {
+    const { rail, toggle, narrow, key } = side;
+    const saved = preference(key);
+    if (saved != null) rail.classList.toggle('docked', saved === 'true');
+    syncSidebar(side);
+    toggle.onclick = () => toggleSidebar(side);
+    const close = $('[data-close]', rail);
+    close.innerHTML = icon('x');
+    close.onclick = () => narrow.matches ? closeDrawers() : toggleSidebar(side);
+    narrow.addEventListener('change', () => {
+      closeDrawers();
+      syncSidebar(side);
+      if (historySearch?.isOpen()) syncSearchLayout(true);
+    });
+  }
+  $('#scrim').onclick = closeDrawers;
+  const links = $('#links');
+  const toggle = $('#toggleLinks');
+  toggle.onclick = () => {
+    links.hidden = !links.hidden;
+    toggle.setAttribute('aria-expanded', String(!links.hidden));
+  };
 }
 
 async function copyText(text, label = '已复制到剪贴板') {
@@ -3013,20 +3072,17 @@ async function copyText(text, label = '已复制到剪贴板') {
 /* ─────────────────────────── Wire up ─────────────────────────── */
 function bind() {
   fillIcons();
-  el.send.innerHTML = `<span>发送</span>${icon('send')}`;
+  el.send.innerHTML = `<span>发送</span>${icon('up')}`;
   el.sendLabel = el.send.querySelector('span');
   $('#imgBtn').innerHTML = icon('image');
-  $('#openLeft').innerHTML = icon('menu');
-  $('#openRight').innerHTML = icon('panel');
+  $('#openLeft').innerHTML = icon('panel');
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) $('#searchBtn kbd').textContent = '⌘ K';
   $('#openLogsBtn').innerHTML = icon('terminal');
   $('#settingsClose').innerHTML = icon('x');
   $('#settingsCloseNarrow').innerHTML = icon('x');
   $('#hopMinus').innerHTML = icon('minus');
   $('#hopPlus').innerHTML = icon('plus');
-  document.querySelectorAll('[data-close]').forEach((b) => {
-    b.innerHTML = icon('x');
-    b.onclick = closeDrawers;
-  });
+  bindSidebars();
   setTheme(document.documentElement.dataset.theme || 'light', false);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
     if (!preference('hub-theme')) setTheme(e.matches ? 'dark' : 'light', false);
@@ -3036,7 +3092,7 @@ function bind() {
   historySearch = createHistorySearch({
     panel: el.search, trigger: $('#searchBtn'), getScope: searchScope,
     onLocate: locateHistory, renderAvatar: (role, name) => h(avatar(role, name)),
-    formatTime: fullTime,
+    formatTime: fullTime, onOpenChange: syncSearchLayout,
   });
   $('#searchBtn').onclick = () => historySearch.toggle();
 
@@ -3502,12 +3558,6 @@ function bind() {
     }
   });
   $('#themeBtn').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-  $('#openLeft').onclick = () => openDrawer('left');
-  $('#openRight').onclick = () => openDrawer('right');
-  $('#scrim').onclick = closeDrawers;
-  for (const query of ['(max-width: 1139px)', '(max-width: 839px)']) {
-    matchMedia(query).addEventListener('change', closeDrawers);
-  }
 
   // Follow the bottom through resizing, keyboard changes and late image loads.
   // A reader looking through older messages keeps their place.
@@ -3516,6 +3566,13 @@ function bind() {
     if (pinned && !autoScrolling && !S.historyDetached && !S.historyLoading) scrollBottom(false);
   };
   new ResizeObserver(keepPinned).observe(el.feed);
+  // Opening a sidebar or leaving the welcome scene can rewrap an existing draft.
+  let composerWidth;
+  new ResizeObserver(([entry]) => {
+    if (composerWidth === entry.contentRect.width) return;
+    composerWidth = entry.contentRect.width;
+    autosize(true);
+  }).observe($('#composerBox'));
   el.list.addEventListener('load', keepPinned, true);
   // Stop programmatic smooth-scroll immediately if the user takes over scrolling.
   for (const evtName of ['wheel', 'touchstart', 'pointerdown']) {
@@ -3567,12 +3624,12 @@ function bind() {
       else if (historySearch?.isOpen()) historySearch.close();
       return;
     }
-    if ($('.app').inert || $('.rail.open')) return;
+    if (el.app.inert || $('.rail.open')) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       historySearch.open();
     }
-    if (!typing && e.key === '/' && !e.ctrlKey && !e.metaKey) {
+    if (!typing && e.key === '/' && !e.ctrlKey && !e.metaKey && !(historySearch?.isOpen() && sidebars[1].narrow.matches)) {
       e.preventDefault();
       el.input.focus();
       if (!el.input.value) {

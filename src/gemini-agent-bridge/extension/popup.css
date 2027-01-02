@@ -1,0 +1,74 @@
+/* Each bridge is loaded as a self-contained unpacked extension. */
+:root {
+  color-scheme: light dark;
+  font: 13px/1.5 "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --action: #202126;
+  --on-action: #fff;
+  --bg: #fff;
+  --card: #f6f7f9;
+  --text: #17181c;
+  --muted: #545965;
+  --line: #d4d6db;
+  --ok: #187957;
+  --err: #bf3548;
+  --focus: #526dd1;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --action: #f2f3f5;
+    --on-action: #141519;
+    --bg: #101114;
+    --card: #1a1b1f;
+    --text: #f2f3f5;
+    --muted: #b0b3bd;
+    --line: #383a41;
+    --ok: #55c79b;
+    --err: #ff8994;
+    --focus: #7e98f5;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; width: 360px; padding: 18px; color: var(--text); background: var(--bg); }
+header { display: flex; align-items: center; gap: 11px; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
+header img { border-radius: 26%; box-shadow: 0 0 0 1px #78839b33; }
+h1 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 500; }
+h1 svg { color: var(--text); display: block; fill: currentColor; margin-bottom: 3px; }
+.badge {
+  display: flex; align-items: center; gap: 5px; margin-left: auto;
+  font-size: 12px; color: var(--muted);
+}
+.badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge.ok, .msg { color: var(--ok); }
+.badge.err, .msg.err { color: var(--err); }
+.meta, .msg { font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.meta { color: var(--muted); }
+#tabInfo { margin: 13px 0 17px; }
+#focusStatus { margin-top: 4px; }
+label { display: block; margin-top: 13px; font-weight: 600; }
+.chk { display: flex; align-items: center; flex-direction: row-reverse; justify-content: space-between; gap: 8px; cursor: pointer; }
+input, select, button { font: inherit; color: inherit; }
+input:not([type="checkbox"]), select, button {
+  border: 1px solid var(--line); border-radius: 8px; height: 36px; padding: 0 10px; background: var(--card);
+}
+input:not([type="checkbox"]), select { width: 100%; font-weight: 400; margin-top: 5px; }
+input[type="checkbox"] {
+  appearance: none; margin: 0; cursor: pointer; width: 35px; height: 21px;
+  border-radius: 999px; background: var(--line); padding: 3px;
+}
+input[type="checkbox"]::after {
+  content: ""; width: 15px; height: 15px; border-radius: 50%; display: block;
+  background: white; box-shadow: 0 1px 4px #050f2345;
+}
+input:checked { background: var(--focus); }
+input:checked::after { transform: translateX(14px); }
+@media (prefers-reduced-motion: no-preference) {
+  input[type="checkbox"] { transition: background .2s; }
+  input[type="checkbox"]::after { transition: transform .2s; }
+}
+.row { display: flex; gap: 10px; margin-top: 19px; }
+button { flex: 1; font-weight: 650; cursor: pointer; }
+button.primary { background: var(--action); color: var(--on-action); border-color: transparent; }
+button:hover { filter: brightness(.93); }
+input:hover, select:hover { border-color: var(--muted); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.msg:not(:empty) { margin-top: 10px; }

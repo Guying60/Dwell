@@ -2,10 +2,10 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="color-scheme" content="dark light" />
   <title>Dwell · QQ 群聊中枢</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/history-search.css" />
   <script>
@@ -13,58 +13,25 @@
   </script>
 </head>
 <body>
-  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-    <defs>
-      <linearGradient id="peach" x2=".3" y2="1">
-        <stop stop-color="#ffac93"/><stop offset="1" stop-color="#f25879"/>
-      </linearGradient>
-      <linearGradient id="iris" x2=".25" y2="1">
-        <stop stop-color="#9896ff"/><stop offset="1" stop-color="#5c53e7"/>
-      </linearGradient>
-      <symbol id="muse-face" viewBox="0 0 80 80">
-        <path fill="#f5707e" d="M10 37 14 9q1-4 5-2l19 15 7 1L62 8q4-3 5 2l3 29Z"/>
-        <path fill="#ffd7c4" d="M16 29 19 14l12 10m19 0 12-9 3 15"/>
-        <rect x="4" y="19" width="72" height="54" rx="26" fill="url(#peach)"/>
-        <path fill="#fff9f5" d="M12 48c0-14 11-20 22-15q6 3 12 0c11-5 22 1 22 15 0 12-9 18-28 18S12 60 12 48Z"/>
-        <path d="M28 45v5m24-5v5" fill="none" stroke="#482a49" stroke-width="6" stroke-linecap="round"/>
-        <path d="M36 53q4 5 8 0" fill="none" stroke="#482a49" stroke-width="2.6" stroke-linecap="round"/>
-        <path d="M20 54h4m32 0h4" stroke="#ffafab" stroke-width="4" stroke-linecap="round"/>
-      </symbol>
-      <symbol id="gemini-face" viewBox="0 0 80 80">
-        <path d="M40 26V13" stroke="#6e62f0" stroke-width="4"/>
-        <circle cx="40" cy="10" r="6" fill="url(#iris)"/>
-        <rect x="1" y="36" width="78" height="21" rx="8" fill="#5447c5"/>
-        <rect x="7" y="19" width="66" height="53" rx="22" fill="url(#iris)"/>
-        <rect x="14" y="30" width="52" height="32" rx="15" fill="#f9fbff"/>
-        <path d="M28 43v5m24-5v5" fill="none" stroke="#272758" stroke-width="6" stroke-linecap="round"/>
-        <path d="M36 49q4 6 8 0" fill="none" stroke="#272758" stroke-width="2.6" stroke-linecap="round"/>
-        <path d="M20 52h4m32 0h4" stroke="#adaafa" stroke-width="4" stroke-linecap="round"/>
-      </symbol>
-    </defs>
-  </svg>
-
-  <div class="app">
+  <div class="app no-chat">
     <!-- ───────────── Left rail: brand · members · links ───────────── -->
-    <aside class="rail rail-left" id="railLeft">
+    <aside class="rail rail-left docked" id="railLeft">
       <div class="brand">
-        <img class="brand-mark" src="/favicon.svg" alt="" width="40" height="40" />
-        <div class="brand-text">
-          <div class="brand-title">Dwell</div>
-          <div class="brand-sub">QQ 群聊控制台</div>
-        </div>
+        <img class="brand-mark" src="/dwell.svg" alt="" width="30" height="30" />
+        <svg class="brand-title" role="img" aria-label="Dwell" viewBox="0 0 520 152" width="62" height="18"><use href="/wordmark.svg#wordmark"/></svg>
         <button class="icon-btn only-narrow" data-close title="关闭"></button>
       </div>
 
       <button class="setup-banner" id="setupBanner" hidden title="查看外部环境状态与配置向导"></button>
 
       <section class="section">
-        <div class="section-head"><span><span data-icon="users"></span>群成员</span><span class="section-meta" id="readyCount">—</span></div>
+        <div class="section-head"><span>群成员</span><span class="section-meta" id="readyCount">—</span></div>
         <div class="members" id="members"></div>
       </section>
 
       <section class="section">
         <div class="section-head">
-          <span><span data-icon="activity"></span>链路状态</span>
+          <button id="toggleLinks" aria-controls="links" aria-expanded="true">连接状态<span data-icon="chevron"></span></button>
           <div class="link-actions">
             <button class="text-btn" id="startBridgesBtn" title="自动安装并拉起离线桥接" hidden><span data-icon="play"></span>拉起</button>
             <button class="text-btn" id="healthBtn" title="重新检测两个桥接"><span data-icon="refresh"></span>检测</button>
@@ -73,6 +40,7 @@
         <div class="links" id="links"></div>
       </section>
 
+      <div class="skyline rooftop" aria-hidden="true"></div>
       <div class="rail-foot">
         <button class="foot-settings" id="settingsBtn" title="打开设置中心">
           <span class="foot-ico"><span data-icon="settings"></span></span>
@@ -87,15 +55,19 @@
     <!-- ───────────── Center: chat ───────────── -->
     <main class="chat">
       <header class="chat-head">
-        <button class="icon-btn only-narrow" id="openLeft" title="成员与链路"></button>
-        <div class="avatar-stack" id="avatarStack"></div>
+        <button class="icon-btn" id="openLeft" aria-controls="railLeft" aria-label="成员与连接" title="成员与连接"></button>
+        <img class="mobile-mark" src="/dwell.svg" alt="Dwell" width="29" height="29" />
         <div class="chat-title">
-          <div class="t1"><span>三人小群</span><span class="run-badge" id="runBadge">连接中</span></div>
+          <div class="t1">三人小群</div>
           <div class="t2" id="chatSub">正在连接中枢…</div>
         </div>
+        <div class="run-state">
+          <span class="run-badge" id="runBadge" role="status">连接中</span>
+          <button class="icon-btn" id="powerBtn" disabled title="暂停自动回复"></button>
+        </div>
         <div class="head-actions">
-          <button class="icon-btn" id="searchBtn" title="搜索聊天记录 (Ctrl+K)" aria-controls="historySearchPanel" aria-expanded="false"><span data-icon="search"></span></button>
-          <button class="icon-btn only-mid" id="openRight" title="控制中心"></button>
+          <button class="head-btn" id="searchBtn" title="搜索聊天记录 (Ctrl+K)" aria-label="搜索聊天记录" aria-keyshortcuts="Control+k Meta+k" aria-controls="historySearchPanel" aria-expanded="false"><span data-icon="search"></span><kbd>Ctrl K</kbd></button>
+          <button class="head-btn" id="openRight" aria-controls="railRight" title="控制中心" aria-label="控制中心"><span data-icon="sliders"></span><span>控制中心</span></button>
         </div>
       </header>
 
@@ -103,23 +75,9 @@
         <div class="feed" id="feed">
           <div class="feed-inner">
             <div class="empty" id="empty">
-              <svg class="welcome" viewBox="0 0 300 132" aria-hidden="true">
-                <ellipse cx="150" cy="73" rx="123" ry="41" transform="rotate(-12 150 73)" fill="none" stroke="currentColor" stroke-dasharray="4 6" stroke-linecap="round" opacity=".36"/>
-                <g fill="currentColor">
-                  <ellipse cx="110" cy="115" rx="36" ry="4" opacity=".1"/>
-                  <ellipse cx="195" cy="115" rx="34" ry="4" opacity=".1"/>
-                  <path d="M144 2h19a10 10 0 0 1 0 20h-5l-8 6v-6h-6a10 10 0 0 1 0-20" opacity=".18"/>
-                  <circle cx="146" cy="12" r="2"/><circle cx="154" cy="12" r="2"/><circle cx="162" cy="12" r="2"/>
-                  <path d="M56 21q1 10 11 11-10 1-11 11-1-10-11-11 10-1 11-11"/>
-                  <circle cx="252" cy="95" r="3" opacity=".5"/>
-                </g>
-                <path d="M251 6q1 12 13 13-12 1-13 13-1-12-13-13 12-1 13-13M49 85q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8" fill="#ffb557"/>
-                <use href="#muse-face" x="61" y="22" width="96" height="96" transform="rotate(-10 109 70)"/>
-                <use href="#gemini-face" x="147" y="14" width="96" height="96" transform="rotate(10 195 62)"/>
-              </svg>
-              <h2>今天想聊点什么？</h2>
-              <p id="welcomeText">发送消息开始群聊，或用 @ 指定先回复的成员。</p>
-              <div class="suggests" id="suggests"></div>
+              <div class="welcome rooftop" aria-hidden="true"></div>
+              <h2 id="greeting">欢迎回来</h2>
+              <p id="welcomeText" hidden></p>
             </div>
             <button id="historyMore" type="button" class="history-more" hidden>加载更早记录</button>
             <div class="list" id="list" role="log" aria-label="群聊消息" aria-relevant="additions"></div>
@@ -138,7 +96,7 @@
           <div class="composer-box" id="composerBox">
             <div class="attach-bar" id="attachBar" hidden></div>
             <div class="draft-status" id="draftStatus" role="status" hidden><span id="draftStatusText"></span><button type="button" id="draftCheck" class="btn sm" hidden>检查状态</button><button type="button" id="draftEdit" class="btn sm" hidden>继续编辑</button></div>
-            <textarea id="input" rows="1" aria-label="群聊消息" placeholder="发消息，输入 @ 点名或 / 使用指令…" autocomplete="off"></textarea>
+            <textarea id="input" rows="1" aria-label="群聊消息" placeholder="发送消息，输入 @ 点名或 / 使用指令" autocomplete="off"></textarea>
             <div class="composer-tools">
               <input type="file" id="imgPicker" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
               <button type="button" class="icon-btn" id="imgBtn" title="添加图片（也支持粘贴或拖入）"></button>
@@ -147,8 +105,9 @@
               <button class="send-btn" id="sendBtn" title="发送 (Enter)" disabled></button>
             </div>
           </div>
-          <div class="composer-hint">
-            <span>Enter 发送 · Shift + Enter 换行</span>
+          <div class="suggests" id="suggests"></div>
+          <div class="composer-hint" aria-label="Enter 发送 · Shift + Enter 换行">
+            <span><kbd>Enter</kbd> 发送</span><span><kbd>Shift</kbd> <kbd>Enter</kbd> 换行</span>
           </div>
         </div>
       </footer>
@@ -158,34 +117,28 @@
     <aside class="rail rail-right" id="railRight">
       <div class="rail-title">
         <span data-icon="sliders"></span><span>控制中心</span>
-        <button class="icon-btn only-mid" data-close title="关闭"></button>
+        <button class="icon-btn" data-close title="关闭控制中心"></button>
       </div>
 
       <div class="power" id="power">
-        <div class="power-state"><i class="pulse-dot"></i><span id="powerTitle">正在连接</span><button class="btn sm" id="powerBtn" disabled></button></div>
+        <div class="power-state"><i class="pulse-dot"></i><span id="powerTitle">正在连接</span></div>
         <div class="power-desc" id="powerDesc">正在读取中枢状态…</div>
       </div>
 
       <div class="card">
         <div class="card-head"><span data-icon="shield"></span>互聊上限<span class="hint" id="hopHint"></span></div>
         <div class="gauge-row">
-          <div class="gauge" id="gauge">
-            <svg viewBox="0 0 100 100" aria-hidden="true">
-              <circle class="track" cx="50" cy="50" r="42"/>
-              <circle class="bar" id="gaugeBar" cx="50" cy="50" r="42"/>
-            </svg>
-            <div class="gauge-val"><b id="gaugeNow">0</b><span id="gaugeMax">/ 3 轮</span></div>
+          <div class="setting-text">
+            <b>连续互聊轮数</b>
+            <small>设为 0 可关闭互聊</small>
           </div>
-          <div class="gauge-side">
-            <label class="mini-label">最大连续互聊轮数</label>
-            <div class="stepper">
-              <button id="hopMinus" title="减少"></button>
-              <output id="hopValue">3</output>
-              <button id="hopPlus" title="增加"></button>
-            </div>
-            <div class="mini-note">设为 0 可关闭互聊</div>
+          <div class="stepper">
+            <button id="hopMinus" title="减少"></button>
+            <output id="hopValue">3</output>
+            <button id="hopPlus" title="增加"></button>
           </div>
         </div>
+        <div class="gauge" id="gauge" aria-hidden="true"></div>
       </div>
 
       <div class="card">
@@ -205,7 +158,7 @@
         <div class="setting col">
           <div class="setting-text row"><b>消息防抖</b><span class="val" id="debounceVal">2.5 s</span></div>
           <input type="range" id="debounce" aria-label="消息防抖（毫秒）" min="0" max="15000" step="500" />
-          <small class="mini-note">等待一段时间，合并连续发送的消息</small>
+          <small class="mini-note">合并这段时间内连续发送的消息</small>
         </div>
       </div>
 
@@ -251,7 +204,7 @@
     <div class="modal settings-modal">
       <aside class="st-sidebar" aria-label="设置导航">
         <div class="st-brand">
-          <h3>设置</h3>
+          <h3><img src="/dwell.svg" alt="Dwell" width="28" height="28" />设置</h3>
           <button type="button" class="icon-btn only-st-narrow" id="settingsCloseNarrow" title="关闭"></button>
         </div>
         <nav class="st-nav" id="settingsNav"></nav>
