@@ -24,11 +24,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
+import { reloadAckFields, reloadFailure, reloadReasonMessage } from '../reload-diagnostics.mjs';
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BRIDGE_VERSION = '1.0.6';
-const EXPECTED_EXTENSION_VERSION = '1.0.6';
+const BRIDGE_VERSION = '1.0.7';
+const EXPECTED_EXTENSION_VERSION = '1.0.7';
 const safeVersion = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
 const WS_SUBPROTOCOL = 'gemini-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -234,6 +235,9 @@ export function createGeminiAgentDaemon({
     contentVersion: null,
     tabUrl: null,
     pageMode: 'unknown',
+    tabId: null,
+    tabFrozen: null,
+    tabDiscarded: null,
     authState: 'UNKNOWN',
     lastSeenAt: 0,
     lastPongAt: 0,
@@ -252,6 +256,21 @@ export function createGeminiAgentDaemon({
   let reloadAccepted = false;
   let reloadConnection = null;
   const pendingRpc = new Map(); // reqId -> { resolve, reject, timer }
+
+  // Browser lifecycle is independent of the worker WebSocket. Only the
+  // authenticated current worker's bound tab observations can update it.
+  function updateTabSnapshot(msg) {
+    if (!Object.hasOwn(msg, 'tabId')) return;
+    const id = Number.isSafeInteger(msg.tabId) && msg.tabId >= 0 ? msg.tabId : null;
+    const changed = id !== extMeta.tabId;
+    extMeta.tabId = id;
+    for (const [dst, src] of [['tabFrozen', 'tabFrozen'], ['tabDiscarded', 'tabDiscarded']]) {
+      if (id === null || changed || Object.hasOwn(msg, src)) extMeta[dst] = id !== null && typeof msg[src] === 'boolean' ? msg[src] : null;
+    }
+  }
+  function tabHealth(connected) {
+    return { tabFrozen: connected ? extMeta.tabFrozen : null, tabDiscarded: connected ? extMeta.tabDiscarded : null };
+  }
 
   function isExtensionHealthy() {
     if (!extConn || extConn.readyState !== 'OPEN') return false;
@@ -358,6 +377,11 @@ export function createGeminiAgentDaemon({
     if (msg.type === 'BRIDGE_DIAGNOSTIC' && msg.stage === 'tab_lifecycle' && Number.isSafeInteger(msg.tabId)) {
       const status = { stage: 'tab_lifecycle', tabId: msg.tabId };
       for (const key of ['frozen', 'discarded', 'active']) if (typeof msg[key] === 'boolean') status[key] = msg[key];
+      // Lifecycle events from an old/unbound tab must not overwrite health.
+      if (msg.tabId === extMeta.tabId) {
+        if (typeof msg.frozen === 'boolean') extMeta.tabFrozen = msg.frozen;
+        if (typeof msg.discarded === 'boolean') extMeta.tabDiscarded = msg.discarded;
+      }
       if ('frozen' in status || 'discarded' in status || 'active' in status) logger('BRIDGE_STATE ' + JSON.stringify(status));
       return;
     }
@@ -365,6 +389,9 @@ export function createGeminiAgentDaemon({
     // Only the extension's content-side explicit native user-message proof counts.
     if (msg.type === 'TURN_DIAGNOSTIC') {
       if (activeTurn?.taskId === msg.taskId) {
+        if (msg.stage === 'tab_selected' && Number.isSafeInteger(msg.tabId)) {
+          updateTabSnapshot({ tabId: msg.tabId, tabFrozen: msg.frozen, tabDiscarded: msg.discarded });
+        }
         const line = formatGeminiTurnDiagnostic(msg);
         if (line) logger(line);
       }
@@ -376,6 +403,7 @@ export function createGeminiAgentDaemon({
     }
 
     if (msg.type === 'HELLO') {
+      updateTabSnapshot(msg);
       if (reloadPending && reloadAccepted && Date.now() < reloadUntil && extConn !== reloadConnection && msg.reloadReady === true && safeVersion(msg.version) === EXPECTED_EXTENSION_VERSION && safeVersion(msg.contentVersion) === EXPECTED_EXTENSION_VERSION) {
         reloadPending = false;
         reloadCompleted = true;
@@ -399,6 +427,7 @@ export function createGeminiAgentDaemon({
     }
 
     if (msg.type === 'PONG' || msg.type === 'STATUS') {
+      updateTabSnapshot(msg);
       if (msg.version !== undefined) extMeta.version = safeVersion(msg.version);
       if (msg.contentVersion !== undefined) extMeta.contentVersion = safeVersion(msg.contentVersion);
       const previousAuth = extMeta.authState;
@@ -429,7 +458,7 @@ export function createGeminiAgentDaemon({
       const pending = pendingRpc.get(msg.reqId);
       pendingRpc.delete(msg.reqId);
       clearTimeout(pending.timer);
-      if (pending.action) logger('RPC_DIAG ' + JSON.stringify({ reqId: msg.reqId, action: pending.action, stage: 'ack', elapsedMs: Date.now() - pending.requestedAt, ok: msg.ok !== false, ...(pending.action === 'RELOAD_EXTENSION' ? { accepted: msg.data?.accepted === true } : {}) }));
+      if (pending.action) logger('RPC_DIAG ' + JSON.stringify({ reqId: msg.reqId, action: pending.action, stage: 'ack', elapsedMs: Date.now() - pending.requestedAt, ok: msg.ok !== false, ...(pending.action === 'RELOAD_EXTENSION' ? reloadAckFields(msg) : {}) }));
       if (msg.ok === false) {
         pending.reject(Object.assign(new Error(msg.error || 'Extension RPC failed'), { statusCode: 502, code: msg.code }));
       } else {
@@ -472,10 +501,11 @@ export function createGeminiAgentDaemon({
   }
 
   function detachExtension(reason = 'disconnected', { preserveActiveTurn = false } = {}) {
-    if (extConn) logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'socket_closed', reason, activeTurn: Boolean(activeTurn), pendingRpc: pendingRpc.size, queuedTurns, preserveActiveTurn }));
+    if (extConn) logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'socket_closed', reason, activeTurn: Boolean(activeTurn), pendingRpc: pendingRpc.size, queuedTurns, preserveActiveTurn, expectedReload: reason === 'socket_closed' && reloadPending && reloadAccepted && reloadConnection === extConn && Date.now() < reloadUntil && !activeTurn && !pendingRpc.size && !queuedTurns }));
     if (activeTurn) logger(formatGeminiTurnDiagnostic({ taskId: activeTurn.taskId, stage: 'socket_lost', elapsedMs: Date.now() - activeTurn.startedAt }));
     const prev = extConn;
     extConn = null;
+    extMeta.tabId = null; extMeta.tabFrozen = null; extMeta.tabDiscarded = null;
     if (prev && prev.readyState !== 'CLOSED') {
       try { prev.close(1001, reason); } catch {}
     }
@@ -615,6 +645,7 @@ export function createGeminiAgentDaemon({
           serverVersion: BRIDGE_VERSION,
           extensionConnected: connected,
           extensionHealthy: connected,
+          ...tabHealth(connected),
           extensionVersion: connected ? extMeta.version : null,
           contentVersion: connected ? extMeta.contentVersion : null,
           expectedExtensionVersion: EXPECTED_EXTENSION_VERSION,
@@ -666,9 +697,10 @@ export function createGeminiAgentDaemon({
           sendJson(res, 400, { error: { code: 'INVALID_REQUEST', message: '仅接受空 JSON 对象' } }); return;
         }
         if (activeTurn || queuedTurns || cachedApprovals.length || pendingRpc.size || Date.now() < reloadUntil) {
-          sendJson(res, 409, { error: { code: 'RELOAD_BUSY', message: '有任务或审批正在处理，暂不重载' } }); return;
+          logger('RPC_DIAG ' + JSON.stringify({ action: 'RELOAD_EXTENSION', stage: 'precheck_refused', reasonCode: 'RELOAD_DAEMON_BUSY', queuedTurns, pendingApprovals: cachedApprovals.length, pendingRpc: pendingRpc.size, activeTurn: Boolean(activeTurn), reloadPending }));
+          sendJson(res, 409, { error: { code: 'RELOAD_BUSY', reasonCode: 'RELOAD_DAEMON_BUSY', message: reloadReasonMessage('gemini','RELOAD_DAEMON_BUSY') } }); return;
         }
-        if (!isExtensionHealthy()) { sendJson(res, 503, { error: { code: 'EXTENSION_DISCONNECTED', message: '扩展未连接，请手动加载' } }); return; }
+        if (!isExtensionHealthy()) { logger('RPC_DIAG ' + JSON.stringify({ action: 'RELOAD_EXTENSION', stage: 'precheck_refused', reasonCode: 'RELOAD_EXTENSION_DISCONNECTED' })); sendJson(res, 503, { error: { code: 'EXTENSION_DISCONNECTED', reasonCode: 'RELOAD_EXTENSION_DISCONNECTED', message: reloadReasonMessage('gemini','RELOAD_EXTENSION_DISCONNECTED') } }); return; }
         reloadUntil = Date.now() + 20_000;
         reloadPending = true;
         reloadCompleted = false;
@@ -680,15 +712,16 @@ export function createGeminiAgentDaemon({
             reloadUntil = 0;
             reloadPending = false;
             reloadConnection = null;
-            sendJson(res, data?.code === 'RELOAD_BUSY' ? 409 : 503, { error: { code: data?.code || 'RELOAD_UNAVAILABLE', message: '页面不满足安全重载条件' } });
+            const failure = reloadFailure('gemini', data);
+            sendJson(res, failure.statusCode, { error: failure.error });
             return;
           }
           reloadAccepted = true;
           sendJson(res, 200, { ok: true, accepted: true });
         } catch (err) {
-          // The command may have been accepted but the old socket may disappear before its ACK.
-          // Leave readiness unknown instead of allowing an unsafe competing reload.
-          throw err;
+          // The command may already have been accepted. Preserve the existing reload lock.
+          const reasonCode = err?.code === 'EXTENSION_TIMEOUT' ? 'RELOAD_RPC_TIMEOUT' : 'RELOAD_EXTENSION_DISCONNECTED';
+          sendJson(res, err?.statusCode || 503, { error: { code: 'RELOAD_UNAVAILABLE', reasonCode, message: reloadReasonMessage('gemini', reasonCode) } });
         }
         return;
       }
@@ -710,6 +743,7 @@ export function createGeminiAgentDaemon({
           ok: true,
           bridge: 'gemini-agent-bridge',
           extensionConnected: connected,
+          ...tabHealth(connected),
           extensionVersion: connected ? extMeta.version : null,
           contentVersion: connected ? extMeta.contentVersion : null,
           expectedExtensionVersion: EXPECTED_EXTENSION_VERSION,
@@ -947,11 +981,12 @@ export function createGeminiAgentDaemon({
     extMeta.lastPongAt = Date.now();
 
     conn.on('pong', () => {
+      if (extConn !== conn) return;
       extMeta.lastSeenAt = Date.now();
       extMeta.lastPongAt = Date.now();
     });
     conn.on('message', (raw) => {
-      if (typeof raw === 'string') handleExtensionMessage(raw);
+      if (extConn === conn && typeof raw === 'string') handleExtensionMessage(raw);
     });
     conn.on('error', () => {
       if (extConn === conn) detachExtension('socket_error', { preserveActiveTurn: true });

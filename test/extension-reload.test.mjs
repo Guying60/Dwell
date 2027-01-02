@@ -24,7 +24,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
       nativeFocus: {releaseAll:async()=>{},state:()=>({owned:false})}, bounded:p=>p,
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       sendWs: msg => { sequence.push(msg.data); return true; },
-      setTimeout: (fn, ms) => { if (name === 'muse' && ms !== 250) return setTimeout(fn, ms); sequence.push('scheduled'); fn(); }, clearTimeout,
+      setTimeout: (fn, ms) => { if (ms !== 250) return setTimeout(fn, ms); sequence.push('scheduled'); fn(); }, clearTimeout,
       chrome: { tabs: { get: async () => tab, sendMessage: async () => ({ ok: true, protocol: 1, instance: 'old', ready: true, draft, busy: false, url, contentVersion: version }) },
         storage: { local: { set: async () => {}, remove: async () => {} } }, runtime: { reload: () => sequence.push('reload') } },
     });
@@ -49,7 +49,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     let draft = false;
     let cleared = 0;
     const ctx = vm.createContext({
-      Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null, EXTENSION_VERSION: version, extensionVersion: version, contentVersion: null, observeContentVersion() {},
+      Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null, EXTENSION_VERSION: version, extensionVersion: version, contentVersion: null, observeContentVersion() {}, rememberTabLifecycle() {},
       activeTabInfo: {}, lastError: '', RELOAD_BINDING_KEY: 'fixture-binding', ensurePageKeepalive: async id => assert.equal(id, 12),
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       chrome: { tabs: { get: async id => { assert.equal(id, 12); return { ...tab }; }, sendMessage: async id => {

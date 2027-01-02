@@ -7,7 +7,23 @@ export function createNativeFocus({ chrome, enabled, current, diagnose, onUserSt
   let session = null, queue = Promise.resolve(), timer = null;
   let status = 'idle';
   const muse = url => { try { return new URL(url).origin === 'https://muse.ai'; } catch { return false; } };
-  const report = (entry, stage, code) => diagnose(entry.taskId, stage, { tabId: entry.tabId, code });
+  // Deduplicate skip reasons across repeated focus/timer probes. Bound by recent tasks.
+  const reportedSkips = new Map();
+  const report = (entry, stage, code, fields = {}) => {
+    if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(entry?.taskId || '')) return;
+    if (stage === 'native_focus_skipped') {
+      let codes = reportedSkips.get(entry.taskId);
+      if (!codes) {
+        if (reportedSkips.size >= 30) reportedSkips.delete(reportedSkips.keys().next().value);
+        reportedSkips.set(entry.taskId, codes = new Set());
+      }
+      if (codes.has(code)) return;
+      codes.add(code);
+    }
+    try { diagnose(entry.taskId, stage, { ...(Number.isSafeInteger(entry.tabId) ? {tabId:entry.tabId} : {}), code, ...fields }); } catch {}
+  };
+  const skip = (entry, code) => report(entry, 'native_focus_skipped', code);
+  const invalid = (entry, tab) => !enabled() ? 'FOCUS_DISABLED' : !live(entry) ? 'FOCUS_STALE_TASK' : !tab || tab.discarded || tab.frozen ? 'FOCUS_TARGET_UNAVAILABLE' : 'FOCUS_INVALID_BINDING';
   const live = entry => leases.get(entry.taskId) === entry && entry.expires > now() && enabled() && current(entry);
   const same = (tab, entry) => tab?.id === entry.tabId && tab.url === entry.url && muse(tab.url) && !tab.discarded && !tab.frozen;
   const target = entry => ({ tabId: entry.tabId });
@@ -16,7 +32,7 @@ export function createNativeFocus({ chrome, enabled, current, diagnose, onUserSt
     return Promise.race([promise, new Promise((_, reject) => { timeout = setTimer(() => reject(new Error('FOCUS_TIMEOUT')), ms); })]).finally(() => clearTimer(timeout));
   }
   function prune() {
-    for (const entry of leases.values()) if (!live(entry)) leases.delete(entry.taskId);
+    for (const entry of leases.values()) if (!live(entry)) { skip(entry, !enabled() ? 'FOCUS_DISABLED' : entry.expires <= now() ? 'FOCUS_EXPIRED' : 'FOCUS_STALE_TASK'); leases.delete(entry.taskId); }
     if (session && now() >= session.deadline) {
       for (const entry of leases.values()) if (entry.tabId === session.tabId) leases.delete(entry.taskId);
     }
@@ -46,21 +62,21 @@ export function createNativeFocus({ chrome, enabled, current, diagnose, onUserSt
       s.detached = true;
       if (session === s) session = null;
       status = 'idle';
-      report(s, 'native_focus_released', reset ? reason : 'FOCUS_DETACH_RESET');
+      report(s, 'native_focus_released', reset ? reason : 'FOCUS_DETACH_RESET', {focusReset:reset,focusDetached:true,focusCleanupFailed:false});
     } catch {
       if (s.detached) return;
       s.cleanupFailed = true; status = 'cleanup_failed';
-      report(s, 'native_focus_error', 'FOCUS_DETACH_FAILED');
+      report(s, 'native_focus_error', 'FOCUS_DETACH_FAILED', {focusReset:reset,focusDetached:false,focusCleanupFailed:true});
       // Never attach a new session while ownership of a prior one is uncertain.
     }
   }
   async function reconcile(reason) {
     prune();
-    if (session?.cleanupFailed) return;
+    if (session?.cleanupFailed) { for (const entry of leases.values()) skip(entry, 'FOCUS_CLEANUP_PENDING'); return; }
     const entry = [...leases.values()].find(live);
     if (!entry) { await close(reason); return; }
     if (session && (session.tabId !== entry.tabId || session.url !== entry.url)) await close('FOCUS_BINDING_CHANGED');
-    if (session) return;
+    if (session) { skip(entry, session.cleanupFailed ? 'FOCUS_CLEANUP_PENDING' : 'FOCUS_SESSION_REUSED'); return; }
     const api = chrome.debugger;
     if (!api?.attach || !api?.getTargets || !api?.sendCommand || !api?.detach) {
       leases.delete(entry.taskId); status = 'unavailable'; report(entry, 'native_focus_skipped', 'FOCUS_PERMISSION'); return;
@@ -68,16 +84,18 @@ export function createNativeFocus({ chrome, enabled, current, diagnose, onUserSt
     let s;
     try {
       const tab = await chrome.tabs.get(entry.tabId);
-      if (!live(entry) || !same(tab, entry)) { leases.delete(entry.taskId); return; }
+      if (!live(entry) || !same(tab, entry)) { skip(entry, invalid(entry,tab)); leases.delete(entry.taskId); return; }
       const win = await chrome.windows.get(tab.windowId).catch(() => null);
-      if (tab.active && win?.focused !== false && win?.state !== 'minimized') { status = 'foreground'; return; }
+      if (tab.active && win?.focused !== false && win?.state !== 'minimized') { status = 'foreground'; skip(entry, 'FOCUS_FOREGROUND'); return; }
       // getTargets is only used to check the matching tab's occupied flag;
       // no other target's URL/title/content is read, recorded or acted on.
       const matching = (await api.getTargets()).filter(t => t.tabId === entry.tabId && t.type === 'page');
       if (matching.length !== 1 || matching[0].attached !== false) {
         leases.delete(entry.taskId); status = 'occupied'; report(entry, 'native_focus_skipped', 'FOCUS_OCCUPIED'); return;
       }
-      if (!live(entry) || !same(await chrome.tabs.get(entry.tabId), entry)) return;
+      if (!live(entry)) { skip(entry,invalid(entry,tab)); return; }
+      const freshTab = await chrome.tabs.get(entry.tabId);
+      if (!same(freshTab, entry)) { skip(entry,invalid(entry,freshTab)); return; }
       s = { ...entry, deadline: now() + HARD_LIMIT, owned: false, attempted: false, detached: false, closing: false };
       session = s;
       // Ownership is obtained only after attach succeeds; never detach a failed attach.
@@ -108,7 +126,9 @@ export function createNativeFocus({ chrome, enabled, current, diagnose, onUserSt
   }
   const manager = {
     begin(taskId, tab, connection, duration) {
-      if (!enabled() || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(taskId || '') || !muse(tab?.url) || !Number.isSafeInteger(tab.id)) return Promise.resolve();
+      if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(taskId || '')) return Promise.resolve();
+      if (!enabled()) { skip({taskId,tabId:tab?.id},'FOCUS_DISABLED'); return Promise.resolve(); }
+      if (!muse(tab?.url) || !Number.isSafeInteger(tab?.id)) { skip({taskId,tabId:tab?.id},'FOCUS_INVALID_BINDING'); return Promise.resolve(); }
       if (leases.has(taskId)) return queue;
       const entry = { taskId, tabId: tab.id, url: tab.url, connection, expires: now() + Math.min(240000, Math.max(1000, Number(duration) || 240000)) };
       leases.set(taskId, entry);

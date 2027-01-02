@@ -28,9 +28,10 @@ import { fileURLToPath } from 'node:url';
 import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gemini-agent-bridge/store.mjs';
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
+import { reloadAckFields, reloadFailure, reloadReasonMessage } from '../reload-diagnostics.mjs';
 
-const BRIDGE_VERSION = '1.0.13';
-const EXPECTED_EXTENSION_VERSION = '1.0.13';
+const BRIDGE_VERSION = '1.0.14';
+const EXPECTED_EXTENSION_VERSION = '1.0.14';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -48,8 +49,7 @@ const DIAG_STAGES = new Set([
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
-const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED','LATE_MEDIA_REGISTRATION_REJECTED','FOCUS_PERMISSION','FOCUS_OCCUPIED','FOCUS_ATTACH_FAILED','FOCUS_ENABLE_FAILED','FOCUS_DETACH_FAILED','FOCUS_DETACH_RESET','FOCUS_BINDING_CHANGED','FOCUS_NAVIGATION','FOCUS_TARGET_CLOSED','FOCUS_USER_STOP','FOCUS_FINISHED','FOCUS_CANCELLED','FOCUS_DISCONNECTED','FOCUS_APPROVAL','FOCUS_RELOAD','FOCUS_ERROR','FOCUS_EXPIRED','FOCUS_SETUP_TIMEOUT']);
-const RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED']);
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED','LATE_MEDIA_REGISTRATION_REJECTED','FOCUS_PERMISSION','FOCUS_OCCUPIED','FOCUS_ATTACH_FAILED','FOCUS_ENABLE_FAILED','FOCUS_DETACH_FAILED','FOCUS_DETACH_RESET','FOCUS_BINDING_CHANGED','FOCUS_NAVIGATION','FOCUS_TARGET_CLOSED','FOCUS_USER_STOP','FOCUS_FINISHED','FOCUS_CANCELLED','FOCUS_DISCONNECTED','FOCUS_APPROVAL','FOCUS_RELOAD','FOCUS_ERROR','FOCUS_EXPIRED','FOCUS_SETUP_TIMEOUT','FOCUS_DISABLED','FOCUS_FOREGROUND','FOCUS_INVALID_BINDING','FOCUS_STALE_TASK','FOCUS_TARGET_UNAVAILABLE','FOCUS_CLEANUP_PENDING','FOCUS_SESSION_REUSED']);
 export function formatTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
   const result = { taskId: msg.taskId, stage: msg.stage };
@@ -72,6 +72,9 @@ export function formatTurnDiagnostic(msg) {
     for (const key of ['freshUserCount','anchorUserMatches','freshCardCount','wakeCount']) if (Number.isSafeInteger(msg[key]) && msg[key] >= 0 && msg[key] <= (key === 'wakeCount' ? 2 : 10000)) result[key] = msg[key];
     if (Number.isSafeInteger(msg.attempt) && msg.attempt >= 0 && msg.attempt <= 2) result.attempt = msg.attempt;
     if (Number.isSafeInteger(msg.cooldownMs) && msg.cooldownMs >= 0 && msg.cooldownMs <= 60000) result.cooldownMs = msg.cooldownMs;
+  }
+  if (['native_focus_released','native_focus_error'].includes(msg.stage)) {
+    for (const key of ['focusReset','focusDetached','focusCleanupFailed']) if (typeof msg[key] === 'boolean') result[key] = msg[key];
   }
   if (msg.stage === 'keepalive_ready' && typeof msg.wakeAckSupported === 'boolean') result.wakeAckSupported = msg.wakeAckSupported;
   if (msg.stage === 'keepalive_ready' && ['native','observed'].includes(msg.wakeAckMode)) result.wakeAckMode = msg.wakeAckMode;
@@ -325,6 +328,14 @@ export function createMuseAgentDaemon({
   const lateMediaTasks = new Map();
   const LATE_MEDIA_MAX = 6;
   const LATE_MEDIA_TTL = 180000;
+  const finishedFocusTasks = new Map();
+  const FOCUS_TERMINAL_STAGES = new Set(['native_focus_released','native_focus_detached','native_focus_error']);
+  function rememberFocusTask(turn) {
+    if (!turn || turn.connection !== extConn) return;
+    for (const [id, expiry] of finishedFocusTasks) if (expiry <= Date.now()) finishedFocusTasks.delete(id);
+    while (finishedFocusTasks.size >= 30) finishedFocusTasks.delete(finishedFocusTasks.keys().next().value);
+    finishedFocusTasks.set(turn.taskId, Date.now() + LATE_MEDIA_TTL + 10000);
+  }
 
 
   function isExtensionHealthy() {
@@ -446,7 +457,7 @@ export function createMuseAgentDaemon({
     }
 
     if (msg.type === 'TURN_DIAGNOSTIC') {
-      if (activeTurn?.taskId === msg.taskId) {
+      if (activeTurn?.taskId === msg.taskId || (FOCUS_TERMINAL_STAGES.has(msg.stage) && (finishedFocusTasks.get(msg.taskId) || 0) > Date.now())) {
         const line = formatTurnDiagnostic(msg);
         if (line) logger(line);
       }
@@ -510,7 +521,7 @@ export function createMuseAgentDaemon({
       const pending = pendingRpc.get(msg.reqId);
       pendingRpc.delete(msg.reqId);
       clearTimeout(pending.timer);
-      if (pending.action) logger('RPC_DIAG ' + JSON.stringify({ reqId: msg.reqId, action: pending.action, stage: 'ack', elapsedMs: Date.now() - pending.requestedAt, ok: msg.ok !== false, ...(pending.action === 'RELOAD_EXTENSION' ? { accepted: msg.data?.accepted === true, ...(msg.data?.accepted === true ? {} : { reasonCode: RELOAD_REASONS.has(msg.data?.reasonCode) ? msg.data.reasonCode : 'RELOAD_RPC_REFUSED' }) } : {}) }));
+      if (pending.action) logger('RPC_DIAG ' + JSON.stringify({ reqId: msg.reqId, action: pending.action, stage: 'ack', elapsedMs: Date.now() - pending.requestedAt, ok: msg.ok !== false, ...(pending.action === 'RELOAD_EXTENSION' ? reloadAckFields(msg) : {}) }));
       if (msg.ok === false) {
         pending.reject(Object.assign(new Error(msg.error || 'Extension RPC failed'), { statusCode: 502, code: msg.code }));
       } else {
@@ -527,6 +538,7 @@ export function createMuseAgentDaemon({
     if (msg.type === 'TASK_DONE' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
       logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_done', elapsedMs: Date.now() - turn.startedAt, replyChars: typeof msg.text === 'string' ? msg.text.length : 0, attachmentCount: Array.isArray(msg.attachments) ? msg.attachments.length : 0, lateMediaPending: msg.lateMediaPending===true, approvalCount: Array.isArray(msg.approvals) ? msg.approvals.length : 0, anchored: msg.deliveryState === 'anchored' }));
+      rememberFocusTask(turn);
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.tabUrl) extMeta.tabUrl = msg.tabUrl;
@@ -543,6 +555,7 @@ export function createMuseAgentDaemon({
     if (msg.type === 'TASK_ERROR' && activeTurn && msg.taskId === activeTurn.taskId) {
       const turn = activeTurn;
       logger(formatTurnDiagnostic({ taskId: turn.taskId, stage: 'daemon_error', elapsedMs: Date.now() - turn.startedAt, code: msg.code }));
+      rememberFocusTask(turn);
       activeTurn = null;
       clearTimeout(turn.timer);
       if (msg.code === 'AUTH_REQUIRED') extMeta.authState = 'UNAUTHENTICATED';
@@ -557,11 +570,12 @@ export function createMuseAgentDaemon({
   }
 
   function detachExtension(reason = 'disconnected', { preserveActiveTurn = false } = {}) {
-    if (extConn) logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'socket_closed', reason, activeTurn: Boolean(activeTurn), pendingRpc: pendingRpc.size, queuedTurns, preserveActiveTurn }));
+    if (extConn) logger('BRIDGE_STATE ' + JSON.stringify({ stage: 'socket_closed', reason, activeTurn: Boolean(activeTurn), pendingRpc: pendingRpc.size, queuedTurns, preserveActiveTurn, expectedReload: reason === 'socket_closed' && reloadPending && reloadAccepted && reloadConnection === extConn && Date.now() < reloadUntil && !activeTurn && !pendingRpc.size && !queuedTurns }));
     if (activeTurn) logger(formatTurnDiagnostic({ taskId: activeTurn.taskId, stage: 'socket_lost', elapsedMs: Date.now() - activeTurn.startedAt }));
     const prev = extConn;
     extConn = null;
     lateMediaTasks.clear();
+    finishedFocusTasks.clear();
     if (prev && prev.readyState !== 'CLOSED') {
       try { prev.close(1001, reason); } catch {}
     }
@@ -614,6 +628,7 @@ export function createMuseAgentDaemon({
       const timer = setTimeout(() => {
         if (activeTurn?.taskId === taskId) {
           logger(formatTurnDiagnostic({ taskId, stage: 'daemon_timeout', elapsedMs: Date.now() - startedAt, code: 'TIMEOUT' }));
+          rememberFocusTask(activeTurn);
           activeTurn = null;
           try {
             sendToExtension({ type: 'CANCEL_TASK', taskId });
@@ -813,27 +828,16 @@ export function createMuseAgentDaemon({
             reloadUntil = 0;
             reloadPending = false;
             reloadConnection = null;
-            const reasonCode = RELOAD_REASONS.has(data?.reasonCode) ? data.reasonCode : 'RELOAD_RPC_REFUSED';
-            const code = ['RELOAD_BUSY','RELOAD_MANUAL_REFRESH','RELOAD_UNAVAILABLE'].includes(data?.code) ? data.code : 'RELOAD_UNAVAILABLE';
-            const messages = {
-              RELOAD_TAB_FROZEN: 'Muse 标签页被浏览器冻结，请先恢复标签页', RELOAD_TAB_DISCARDED: 'Muse 标签页已被浏览器丢弃，请先恢复原标签页',
-              RELOAD_TAB_LOADING: 'Muse 标签页仍在加载，请稍后重试', RELOAD_DRAFT: 'Muse 编辑区有未发出的草稿或附件，请先处理',
-              RELOAD_ACTIVE_TURN: 'Muse 正在处理任务，请等待完成', RELOAD_APPROVAL: 'Muse 有待处理的授权，请先处理',
-              RELOAD_GENERATING: 'Muse 正在生成回复，请等待完成', RELOAD_CONTENT_NOT_READY: 'Muse 编辑区未就绪，无法安全确认无草稿',
-              RELOAD_CONTENT_UNKNOWN: '无法确认 Muse 页面脚本已就绪，请先保存草稿并刷新原标签页', RELOAD_CHECK_TIMEOUT: 'Muse 页面检查超时，请先恢复原标签页',
-              RELOAD_BOUND_MISSING: '未找到原 Muse 标签页，请先打开页面', RELOAD_BOUND_CHANGED: '原 Muse 标签页已变化，请确认原页面',
-              RELOAD_BINDING_RECOVERY: '上次 Muse 扩展重载尚未恢复，请保存草稿并刷新原标签页', RELOAD_PENDING: 'Muse 扩展正在重载，请稍后重试',
-            };
-            const message = messages[reasonCode] || (code === 'RELOAD_BUSY' ? 'Muse 页面可能有草稿或任务，暂不能安全重载' : 'Muse 扩展拒绝重载，无法确认原页面状态');
-            sendJson(res, code === 'RELOAD_BUSY' ? 409 : 503, { error: { code, reasonCode, message } });
+            const failure = reloadFailure('muse', data);
+            sendJson(res, failure.statusCode, { error: failure.error });
             return;
           }
           reloadAccepted = true;
           sendJson(res, 200, { ok: true, accepted: true });
         } catch (err) {
-          // The command may have been accepted but the old socket may disappear before its ACK.
-          // Leave readiness unknown instead of allowing an unsafe competing reload.
-          throw err;
+          // The command may already have been accepted. Preserve the existing reload lock.
+          const reasonCode = err?.code === 'EXTENSION_TIMEOUT' ? 'RELOAD_RPC_TIMEOUT' : 'RELOAD_EXTENSION_DISCONNECTED';
+          sendJson(res, err?.statusCode || 503, { error: { code: 'RELOAD_UNAVAILABLE', reasonCode, message: reloadReasonMessage('muse', reasonCode) } });
         }
         return;
       }
@@ -1097,6 +1101,7 @@ export function createMuseAgentDaemon({
     extMeta.lastPongAt = Date.now();
 
     conn.on('pong', () => {
+      if (extConn !== conn) return;
       extMeta.lastSeenAt = Date.now();
       extMeta.lastPongAt = Date.now();
     });

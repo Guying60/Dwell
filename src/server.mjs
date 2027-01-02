@@ -1,3 +1,4 @@
+import { reloadReason, safeReloadDiagnostic } from './reload-diagnostics.mjs';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
@@ -841,10 +842,8 @@ export function createHubServer({
       }
       const blocker = orchestrator.extensionReloadBlocker();
       if (blocker) {
-        if (key === 'muse') {
-          if (req.trace) req.trace.reasonCode = 'RELOAD_LOCAL_BUSY';
-          trace('EXTENSION_RELOAD', { agent: key, stage: 'precheck_refused', reasonCode: 'RELOAD_LOCAL_BUSY' }, 'warn');
-        }
+        if (req.trace) req.trace.reasonCode = 'RELOAD_LOCAL_BUSY';
+        trace('EXTENSION_RELOAD', { agent: key, stage: 'precheck_refused', reasonCode: 'RELOAD_LOCAL_BUSY' }, 'warn');
         throw new HttpError(409, blocker);
       }
       trace('EXTENSION_RELOAD', { agent: key, stage: 'request' }, 'info');
@@ -856,9 +855,9 @@ export function createHubServer({
         trace('EXTENSION_RELOAD', { agent: key, stage: 'acknowledged' }, 'info');
         sendJson(res, 200, result);
       } catch (err) {
-        const reasonCode = key === 'muse' && err.reloadReason ? err.reloadReason : 'ACK_UNCONFIRMED';
-        if (key === 'muse' && req.trace) req.trace.reasonCode = reasonCode;
-        trace('EXTENSION_RELOAD', { agent: key, stage: 'failed', reasonCode }, 'warn');
+        const reasonCode = reloadReason(err.reloadReason, 'ACK_UNCONFIRMED');
+        if (req.trace) req.trace.reasonCode = reasonCode;
+        trace('EXTENSION_RELOAD', { agent: key, stage: 'failed', reasonCode, ...safeReloadDiagnostic(err.reloadDiagnostic) }, 'warn');
         throw new HttpError(409, err.message || '扩展未确认重载请求');
       } finally {
         broadcastState();

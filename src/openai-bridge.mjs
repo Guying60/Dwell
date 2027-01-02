@@ -1,3 +1,4 @@
+import { reloadReason, reloadReasonMessage, safeReloadDiagnostic } from './reload-diagnostics.mjs';
 import { defaultProactiveEndpoint } from './config-store.mjs';
 import { logger, diagnostic } from './logger.mjs';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,6 @@ function localMuseBase(raw) {
     return base.protocol === 'http:' && ['127.0.0.1','localhost','[::1]'].includes(base.hostname) && base.pathname === '/v1' && !base.username && !base.password && !base.search && !base.hash ? base : null;
   } catch { return null; }
 }
-const MUSE_RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED']);
 
 function isSameOrigin(targetUrl, origin) {
   if (!origin) return false;
@@ -136,9 +136,10 @@ export class OpenAIBridgeClient {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.accepted !== true) {
-        const reason = res.status === 404 ? '桥接尚不支持一键重载，请先手动更新并重载扩展' : data.error?.message || data.error || '扩展未确认重载请求';
-        const error = new Error(typeof reason === 'string' ? reason.slice(0, 200) : '扩展未确认重载请求');
-        if (this.agentKey === 'muse') error.reloadReason = MUSE_RELOAD_REASONS.has(data.error?.reasonCode) ? data.error.reasonCode : 'RELOAD_RPC_REFUSED';
+        const reasonCode = reloadReason(data.error?.reasonCode);
+        const error = new Error(res.status === 404 ? '桥接尚不支持一键重载，请先手动更新并重载扩展' : reloadReasonMessage(this.agentKey, reasonCode));
+        error.reloadReason = reasonCode;
+        error.reloadDiagnostic = safeReloadDiagnostic(data.error?.diagnostic);
         throw error;
       }
       const deadline = Date.now() + 15000;
@@ -398,7 +399,12 @@ export class OpenAIBridgeClient {
       logger.debug('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'http_response',statusCode:res.status,elapsedMs:Date.now()-t0}));
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        if (receiptEndpoint) { try { const data = JSON.parse(errText); report(data.delivery_status || data.error?.delivery_status); } catch {} }
+        let data;
+        try { data = JSON.parse(errText); } catch {}
+        if (receiptEndpoint) report(data?.delivery_status || data?.error?.delivery_status);
+        if (this.agentKey === 'gemini' && localMuseBase(baseUrl) && data?.error?.code === 'TAB_FROZEN') {
+          throw Object.assign(new Error('Gemini 标签页被浏览器冻结，尚未提交消息'), { code: 'TAB_FROZEN' });
+        }
         throw new Error(`HTTP ${res.status} from ${url}: ${errText.slice(0, 300)}`);
       }
 
@@ -419,7 +425,7 @@ export class OpenAIBridgeClient {
               ...(typeof this._lastHealth?.extensionConnected === 'boolean' ? { extensionConnected: true } : {}),
             }
           : {}),
-        ...(probe === 'gemini_bridge' ? { extensionConnected: true } : {}),
+        ...(probe === 'gemini_bridge' ? { extensionConnected: true, tabFrozen: false, tabDiscarded: false } : {}),
       };
       logger.info('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'terminal',result:needsApproval?'approval':'completed',elapsedMs:Date.now()-t0,textLength:content.length,imageCount:replyImages.length}));
       const lateMediaTaskId = this.agentKey==='muse' && this.config.api_key && localMuseBase(baseUrl) && LATE_MEDIA_TASK_ID.test(data?.late_media_task_id||'') ? data.late_media_task_id : null;
@@ -430,7 +436,10 @@ export class OpenAIBridgeClient {
         else report({ request_id: requestId, state: 'not_sent', code: err?.code || 'PRE_SUBMIT_FAILED' });
       }
       const msg = err?.name === 'AbortError' ? `请求超时 (${Math.round(timeoutMs / 1000)}s)` : err?.message || String(err);
-      this._lastHealth = { ...this._lastHealth, ok: false, checkedAt: Date.now(), detail: msg };
+      const frozen = this.agentKey === 'gemini' && (err?.code === 'TAB_FROZEN' || receipt?.state === 'not_sent' && receipt.code === 'TAB_FROZEN');
+      this._lastHealth = frozen
+        ? { ...this._lastHealth, ok: true, extensionConnected: true, tabFrozen: true, checkedAt: Date.now(), detail: '扩展已连 · Gemini 标签页已冻结' }
+        : { ...this._lastHealth, ok: false, checkedAt: Date.now(), detail: msg };
       logger.error('bridge',diagnostic('BRIDGE_REQUEST',{...trace,stage:'terminal',result:'error',elapsedMs:Date.now()-t0,reasonCode:err?.name==='AbortError'?'TIMEOUT':(receipt?.code||(!dispatched?'PRE_SUBMIT_FAILED':'HTTP_OR_TRANSPORT_ERROR'))}));
       throw Object.assign(new Error(`[${this.agentKey}] ${msg}`), { deliveryStatus: receipt });
     } finally {
@@ -491,6 +500,7 @@ export class OpenAIBridgeClient {
       const probe = this._healthProbe();
       let pageMode = null;
       let authState = null;
+      let tabFrozen = null, tabDiscarded = null;
       if (probe === 'gemini_bridge') {
         try {
           const stRes = await fetch(`${baseUrl}/bridge/status`, { headers, signal: controller.signal });
@@ -500,6 +510,8 @@ export class OpenAIBridgeClient {
             const conn = st?.extension?.connected ?? st?.extensionConnected ?? st?.connected;
             pageMode = st?.extension?.pageMode || st?.pageMode || null;
             authState = st?.extension?.authState || st?.authState || null;
+            tabFrozen = typeof st?.tabFrozen === 'boolean' ? st.tabFrozen : null;
+            tabDiscarded = typeof st?.tabDiscarded === 'boolean' ? st.tabDiscarded : null;
             if (typeof conn === 'boolean') {
               extensionConnected = conn;
               detail = !conn
@@ -547,11 +559,15 @@ export class OpenAIBridgeClient {
           ? '扩展已更新，网页脚本未就绪。请先保存草稿并刷新原网页'
           : '扩展版本过旧，请重载扩展';
       }
+      if (extensionConnected && this.agentKey === 'gemini') {
+        if (tabDiscarded === true) detail = '扩展已连 · Gemini 标签页已被浏览器丢弃';
+        else if (tabFrozen === true) detail = '扩展已连 · Gemini 标签页已冻结';
+      }
       if (expectedExtensionVersion && (this._lastHealth.expectedExtensionVersion !== expectedExtensionVersion || this._lastHealth.extensionVersion !== extensionVersion || this._lastHealth.contentVersion !== contentVersion || this._lastHealth.extensionOutdated !== extensionOutdated)) {
         logger[extensionOutdated ? 'warn' : 'debug']('bridge', diagnostic('EXTENSION_VERSION', { agent: this.agentKey, extensionVersion, contentVersion, expectedExtensionVersion, extensionOutdated }));
       }
       this._lastHealth = { ok: true, checkedAt: Date.now(), detail, extensionConnected, museLoggedIn, pageMode, authState,
-        extensionVersion, contentVersion, expectedExtensionVersion, extensionOutdated };
+        extensionVersion, contentVersion, expectedExtensionVersion, extensionOutdated, tabFrozen, tabDiscarded };
     } catch (err) {
       this._lastHealth = {
         ok: false,

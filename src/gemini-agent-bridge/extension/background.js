@@ -17,18 +17,32 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
+let boundTabLifecycle=null;
+function rememberTabLifecycle(tab){
+  if(!tab||!Number.isSafeInteger(tab.id)||tab.id!==activeTabInfo.tabId||tab.url!==activeTabInfo.url){boundTabLifecycle=null;return;}
+  boundTabLifecycle={tabId:tab.id,url:tab.url,...(typeof tab.frozen==='boolean'?{tabFrozen:tab.frozen}:{}),...(typeof tab.discarded==='boolean'?{tabDiscarded:tab.discarded}:{})};
+}
+function tabLifecycleInfo(){
+  const current=boundTabLifecycle;
+  if(!current||current.tabId!==activeTabInfo.tabId||current.url!==activeTabInfo.url)return {tabId:null};
+  return {tabId:current.tabId,...(typeof current.tabFrozen==='boolean'?{tabFrozen:current.tabFrozen}:{}),...(typeof current.tabDiscarded==='boolean'?{tabDiscarded:current.tabDiscarded}:{})};
+}
 let cachedApprovals = [];
 let contentVersion = null;
 let imageDiagnosisBusy = false;
 const usedImageDiagnosisNonces = new Set();
 const extensionVersion = chrome.runtime.getManifest().version;
 // Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
-chrome.tabs.onUpdated?.addListener((id, change) => {
+chrome.tabs.onUpdated?.addListener((id, change, tab) => {
   if (id !== activeTabInfo.tabId) return;
+  if(tab?.url!==undefined&&tab.url!==activeTabInfo.url)boundTabLifecycle=null;
+  else if(tab?.url===activeTabInfo.url)rememberTabLifecycle(tab);
+  else if(boundTabLifecycle?.tabId===id){if(typeof change.frozen==='boolean')boundTabLifecycle.tabFrozen=change.frozen;if(typeof change.discarded==='boolean')boundTabLifecycle.tabDiscarded=change.discarded;}
   const state = { type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId: id };
   for (const key of ['frozen', 'discarded']) if (typeof change[key] === 'boolean') state[key] = change[key];
   if ('frozen' in state || 'discarded' in state) sendWs(state);
 });
+chrome.tabs.onRemoved?.addListener(id=>{if(id===activeTabInfo.tabId)boundTabLifecycle=null;});
 chrome.tabs.onActivated?.addListener(({ tabId }) => {
   if (tabId === activeTabInfo.tabId) sendWs({ type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId, active: true });
 });
@@ -40,33 +54,65 @@ let reloadReady = false;
 const RELOAD_BINDING_KEY = STORAGE_KEY + '_reload_binding';
 
 async function reloadBoundExtension(reqId) {
-  const respond = (code) => sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: false, code } });
-  if (reloadScheduled || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
-  reloadScheduled = true;
-  reloadReady = false;
-  const deadline = Date.now() + 5000;
-  try {
-    if (activeTabInfo.tabId == null || !activeTabInfo.url) return respond('RELOAD_UNAVAILABLE');
-    const tab = await chrome.tabs.get(activeTabInfo.tabId);
-    if (tab.url !== activeTabInfo.url || !(isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) || tab.discarded || tab.frozen || tab.status !== 'complete') return respond('RELOAD_UNAVAILABLE');
-    const result = await chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' });
-    if (!result?.ok || result.protocol !== 1 || !result.instance || !result.ready || result.url !== tab.url) return respond('RELOAD_MANUAL_REFRESH');
-    if (result.busy || result.draft || activeTurnTickers.size || cachedApprovals.length) return respond('RELOAD_BUSY');
-    await chrome.storage.local.set({ [RELOAD_BINDING_KEY]: { tabId: tab.id, url: tab.url, instance: result.instance, expires: Date.now() + 60000 } });
-    const current = await chrome.tabs.get(tab.id);
-    const confirm = await chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' });
-    if (current.url !== tab.url || current.discarded || current.frozen || !confirm?.ok || !confirm.ready || confirm.busy || confirm.draft || confirm.instance !== result.instance || confirm.url !== tab.url) return respond('RELOAD_BUSY');
-    if (Date.now() >= deadline) return respond('RELOAD_UNAVAILABLE');
-    if (!sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: true } })) return;
-    reloadAcked = true;
-    setTimeout(() => chrome.runtime.reload(), 250);
-  } catch { respond('RELOAD_UNAVAILABLE'); }
-  finally {
-    if (!reloadAcked) {
-      reloadScheduled = false;
-      await chrome.storage.local.remove(RELOAD_BINDING_KEY).catch(() => {});
-    }
-  }
+  let stage='preflight',observedTab=null,observedContent=null;
+  const diagnostic=()=>{
+    const data={checkStage:stage};
+    for(const key of ['active','frozen','discarded'])if(typeof observedTab?.[key]==='boolean')data[key]=observedTab[key];
+    if(typeof observedTab?.status==='string')data.tabLoading=observedTab.status!=='complete';
+    const detail=observedContent?.diagnostic;
+    for(const key of ['draftText','ready','busy','hidden','focused','tabLoading'])if(typeof detail?.[key]==='boolean')data[key]=detail[key];
+    for(const key of ['draftFiles','draftPreviews','editorCount'])if(Number.isSafeInteger(detail?.[key])&&detail[key]>=0&&detail[key]<=10000)data[key]=detail[key];
+    for(const key of ['ready','busy'])if(typeof observedContent?.[key]==='boolean'&&!(key in data))data[key]=observedContent[key];
+    return data;
+  };
+  const busyReason=()=>(activeTurnTickers.size || imageDiagnosisBusy)?'RELOAD_ACTIVE_TURN':cachedApprovals.length?'RELOAD_APPROVAL':null;
+  const refuse=reasonCode=>{
+    const code=['RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING'].includes(reasonCode)?'RELOAD_BUSY':['RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_BINDING_RECOVERY'].includes(reasonCode)?'RELOAD_MANUAL_REFRESH':'RELOAD_UNAVAILABLE';
+    const safe=diagnostic();if(['RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING'].includes(reasonCode))safe.busy=true;
+    return sendWs({type:'RPC_RESPONSE',reqId,ok:true,data:{accepted:false,code,reasonCode,diagnostic:safe}});
+  };
+  if(reloadScheduled)return refuse('RELOAD_PENDING');
+  const initialBusy=busyReason();if(initialBusy)return refuse(initialBusy);
+  if(reloadBinding){stage='recovery';return refuse('RELOAD_BINDING_RECOVERY');}
+  reloadScheduled=true;reloadReady=false;
+  const deadline=Date.now()+5000;
+  const tabReason=(tab,url,id)=>!tab||tab.id!==id||tab.url!==url||!(isAgentUrl(tab.url||'')||isAppUrl(tab.url||''))?'RELOAD_BOUND_CHANGED':tab.discarded?'RELOAD_TAB_DISCARDED':tab.frozen?'RELOAD_TAB_FROZEN':tab.status!=='complete'?'RELOAD_TAB_LOADING':null;
+  const check=async tab=>{
+    let timer;
+    try{const result=await Promise.race([chrome.tabs.sendMessage(tab.id,{type:'CHECK_RELOAD'}),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),Math.max(0,deadline-Date.now()));})]);return result||{reasonCode:'RELOAD_CHECK_TIMEOUT'};}
+    finally{clearTimeout(timer);}
+  };
+  const contentReason=(result,tab)=>{
+    if(result?.reasonCode==='RELOAD_CHECK_TIMEOUT')return 'RELOAD_CHECK_TIMEOUT';
+    if(!result?.ok||result.protocol!==1||!result.instance||result.url!==tab.url||typeof result.ready!=='boolean'||typeof result.busy!=='boolean'||typeof result.draft!=='boolean')return 'RELOAD_CONTENT_UNKNOWN';
+    if(result.busy)return ['RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING'].includes(result.reasonCode)?result.reasonCode:'RELOAD_ACTIVE_TURN';
+    if(!result.ready)return 'RELOAD_CONTENT_NOT_READY';
+    if(result.draft)return 'RELOAD_DRAFT';
+    return null;
+  };
+  try{
+    const boundId=activeTabInfo.tabId,boundUrl=activeTabInfo.url;
+    if(boundId==null||!boundUrl)return refuse('RELOAD_BOUND_MISSING');
+    observedTab=await chrome.tabs.get(boundId);
+    let blocked=tabReason(observedTab,boundUrl,boundId);if(blocked)return refuse(blocked);
+    if(activeTabInfo.tabId!==boundId||activeTabInfo.url!==boundUrl)return refuse('RELOAD_BOUND_CHANGED');
+    stage='first';observedContent=await check(observedTab);
+    blocked=contentReason(observedContent,observedTab);if(blocked)return refuse(blocked);
+    blocked=busyReason();if(blocked)return refuse(blocked);
+    const firstInstance=observedContent.instance;
+    await chrome.storage.local.set({[RELOAD_BINDING_KEY]:{tabId:boundId,url:boundUrl,instance:firstInstance,expires:Date.now()+60000}});
+    stage='confirm';observedContent=null;observedTab=await chrome.tabs.get(boundId);
+    blocked=tabReason(observedTab,boundUrl,boundId);if(blocked)return refuse(blocked);
+    if(activeTabInfo.tabId!==boundId||activeTabInfo.url!==boundUrl)return refuse('RELOAD_BOUND_CHANGED');
+    observedContent=await check(observedTab);
+    blocked=contentReason(observedContent,observedTab);if(blocked)return refuse(blocked);
+    if(observedContent.instance!==firstInstance||activeTabInfo.tabId!==boundId||activeTabInfo.url!==boundUrl)return refuse('RELOAD_BOUND_CHANGED');
+    blocked=busyReason();if(blocked)return refuse(blocked);
+    if(Date.now()>=deadline)return refuse('RELOAD_CHECK_TIMEOUT');
+    stage='accepted';if(!sendWs({type:'RPC_RESPONSE',reqId,ok:true,data:{accepted:true,diagnostic:diagnostic()}}))return;
+    reloadAcked=true;setTimeout(()=>chrome.runtime.reload(),250);
+  }catch{refuse('RELOAD_CONTENT_UNKNOWN');}
+  finally{if(!reloadAcked){reloadScheduled=false;await chrome.storage.local.remove(RELOAD_BINDING_KEY).catch(()=>{});}}
 }
 async function recoverReloadBinding() {
   if (!reloadBinding || reloadScheduled) return false;
@@ -89,13 +135,14 @@ async function recoverReloadBinding() {
     reloadReady = true;
     contentVersion = result.contentVersion;
     activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url, authState: 'READY' };
+    if(typeof rememberTabLifecycle==='function')rememberTabLifecycle(tab);
     lastError = null;
     return true;
   } catch { lastError = '页面脚本未恢复，请手动刷新原标签页'; return false; }
 }
 
 function sendReloadReadyHello() {
-  sendWs({ type: 'HELLO', version: extensionVersion, contentVersion, reloadReady: true,
+  sendWs({ type: 'HELLO', version: extensionVersion, contentVersion, ...tabLifecycleInfo(), reloadReady: true,
     tabUrl: activeTabInfo.url, authState: activeTabInfo.authState, approvals: cachedApprovals,
       pageMode: activeTabInfo.pageMode,
   });
@@ -268,7 +315,7 @@ function startKeepalive() {
     if (!connected || !socket || socket.readyState !== WebSocket.OPEN) return;
     sendWs({
       type: 'STATUS',
-      version: extensionVersion, contentVersion,
+      version: extensionVersion, contentVersion, ...tabLifecycleInfo(),
       ts: Date.now(),
       tabUrl: activeTabInfo.url,
       pageMode: activeTabInfo.pageMode,
@@ -305,21 +352,27 @@ function scheduleReconnect() {
   }, delay);
 }
 
-async function findGeminiTab({ openIfMissing = false } = {}) {
+async function findGeminiTab({ openIfMissing = false, observeOnly = false } = {}) {
+  if(observeOnly&&Number.isSafeInteger(activeTabInfo.tabId)){
+    const current=await chrome.tabs.get(activeTabInfo.tabId).catch(()=>null);
+    if(current&&current.url===activeTabInfo.url&&(isAgentUrl(current.url)||isAppUrl(current.url))){rememberTabLifecycle(current);return current;}
+    boundTabLifecycle=null;contentVersion=null;
+    activeTabInfo={tabId:null,url:null,pageMode:'unknown',authState:'UNKNOWN'};
+  }
   if (reloadBinding) {
     const tab = await chrome.tabs.get(reloadBinding.tabId).catch(() => null);
-    if (!tab || tab.url !== reloadBinding.url || !(isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) || tab.discarded || tab.frozen) {
+    if (!tab || tab.url !== reloadBinding.url || !(isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) || (!observeOnly&&(tab.discarded||tab.frozen))) {
       lastError = '原桥接标签页不可用；请手动刷新并重新连接';
       return null;
     }
     activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url };
-    return tab;
+    rememberTabLifecycle(tab);return tab;
   }
   if (preferredReloadTab) {
     const tab = await chrome.tabs.get(preferredReloadTab.tabId).catch(() => null);
-    if (tab && tab.url === preferredReloadTab.url && (isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) && !tab.discarded && !tab.frozen) {
+    if (tab && tab.url === preferredReloadTab.url && (isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) && (observeOnly||(!tab.discarded&&!tab.frozen))) {
       activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url };
-      return tab;
+      rememberTabLifecycle(tab);return tab;
     }
     preferredReloadTab = null;
   }
@@ -345,22 +398,25 @@ async function findGeminiTab({ openIfMissing = false } = {}) {
   }
 
   if (chosen) {
-    await chrome.tabs.update(chosen.id, { autoDiscardable: false }).catch(() => {});
-    if (chosen.discarded) {
+    if(!observeOnly)await chrome.tabs.update(chosen.id, { autoDiscardable: false }).catch(() => {});
+    if (!observeOnly && chosen.discarded) {
       await chrome.tabs.reload(chosen.id).catch(() => {});
       await waitTabComplete(chosen.id, 20000);
       chosen = await chrome.tabs.get(chosen.id).catch(() => chosen);
     }
+    const bindingChanged=activeTabInfo.tabId!==chosen.id||activeTabInfo.url!==chosen.url;
+    if(bindingChanged)contentVersion=null;
     activeTabInfo = {
       ...activeTabInfo,
+      ...(bindingChanged?{authState:'UNKNOWN'}:{}),
       tabId: chosen.id,
       url: chosen.url || null,
       pageMode: pageModeOf(chosen.url || ''),
     };
-    return chosen;
+    rememberTabLifecycle(chosen);return chosen;
   }
 
-  if (!openIfMissing) return null;
+  if (!openIfMissing || observeOnly) return null;
 
   const targetUrl = config.preferMode === 'app' ? 'https://gemini.google.com/app' : 'https://gemini.google.com/agent';
   const created = await chrome.tabs.create({ url: targetUrl, active: false });
@@ -374,7 +430,7 @@ async function findGeminiTab({ openIfMissing = false } = {}) {
     url: fresh.url || targetUrl,
     pageMode: pageModeOf(fresh.url || targetUrl),
   };
-  return fresh;
+  rememberTabLifecycle(fresh);return fresh;
 }
 
 function waitTabComplete(tabId, timeoutMs = 20000) {
@@ -430,26 +486,20 @@ async function captureTabScreenshotIfVisible(tab) {
 }
 
 async function probeActiveTabStatus() {
-  const tab = await findGeminiTab({ openIfMissing: false });
-  if (!tab) {
-    contentVersion = null;
-    activeTabInfo = { tabId: null, url: null, pageMode: 'unknown', authState: 'UNKNOWN' };
-    cachedApprovals = [];
-    return;
-  }
-  try {
-    const res = await sendToTabContent(tab.id, { type: 'GET_STATUS' });
-    if (res?.ok) {
-      contentVersion = res.contentVersion || null;
-      activeTabInfo = {
-        tabId: tab.id,
-        url: res.tabUrl || tab.url || null,
-        pageMode: res.pageMode || pageModeOf(tab.url || ''),
-        authState: res.authState || 'UNKNOWN',
-      };
-      if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
-    } else contentVersion = null;
-  } catch { contentVersion = null; }
+  let tab;try{tab=await findGeminiTab({openIfMissing:false,observeOnly:true});}catch{boundTabLifecycle=null;contentVersion=null;return;}
+  if(!tab){contentVersion=null;boundTabLifecycle=null;activeTabInfo={tabId:null,url:null,pageMode:'unknown',authState:'UNKNOWN'};cachedApprovals=[];return;}
+  if(tab.frozen||tab.discarded||tab.status!=='complete')return;
+  let timer;
+  try{
+    const selectedId=tab.id,selectedUrl=tab.url;
+    const res=await Promise.race([chrome.tabs.sendMessage(selectedId,{type:'GET_STATUS'},{frameId:0}),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),2000);})]);
+    if(activeTabInfo.tabId!==selectedId||activeTabInfo.url!==selectedUrl)return;
+    if(res?.ok&&(!res.tabUrl||res.tabUrl===selectedUrl)){
+      contentVersion=res.contentVersion||null;activeTabInfo={tabId:selectedId,url:selectedUrl,pageMode:res.pageMode||pageModeOf(selectedUrl||''),authState:res.authState||'UNKNOWN'};
+      if(Array.isArray(res.approvals))cachedApprovals=res.approvals;
+    }else contentVersion=null;
+  }catch{if(activeTabInfo.tabId===tab.id&&activeTabInfo.url===tab.url)contentVersion=null;}
+  finally{clearTimeout(timer);}
 }
 
 async function diagnoseBoundGeneratedImage(payload) {
@@ -497,7 +547,7 @@ async function handleDaemonMessage(raw) {
     if (await recoverReloadBinding()) sendReloadReadyHello();
     sendWs({
       type: 'PONG',
-      version: extensionVersion, contentVersion,
+      version: extensionVersion, contentVersion, ...tabLifecycleInfo(),
       ts: Date.now(),
       tabUrl: activeTabInfo.url,
       pageMode: activeTabInfo.pageMode,
@@ -674,7 +724,7 @@ function connectSocket() {
     sendWs({
       type: 'HELLO',
       reloadReady,
-      version: extensionVersion, contentVersion,
+      version: extensionVersion, contentVersion, ...tabLifecycleInfo(),
       tabUrl: activeTabInfo.url,
       pageMode: activeTabInfo.pageMode,
       authState: activeTabInfo.authState,

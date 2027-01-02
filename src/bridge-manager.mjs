@@ -8,6 +8,7 @@ import { logger, diagnostic, diagnosticError } from './logger.mjs';
 const CHILD_EVENT = /(?:^|\s)(BRIDGE_STATE|RPC_DIAG|TURN_DIAG|DELIVERY_RECEIPT|IMAGE_CAPTURE|STARTUP_ERROR|WS_CONNECTION|WS_UPGRADE|WS_AUTH)\s+(\{[^\r\n]*\})\s*$/;
 const CHILD_STAGES = new Set([
   'daemon_dispatched','daemon_done','daemon_error','daemon_timeout','socket_lost','worker_received','worker_error',
+  'native_focus_attached','native_focus_released','native_focus_skipped','native_focus_detached','native_focus_error',
   'tab_selected','keepalive_ready','content_dispatched','worker_tick_gap','tick_stalled','tick_resumed',
   'content_received','chat_selected','composer_checked','composer_ready','input_prepared','submit_attempt',
   'submit_observed','submit_unconfirmed','generation_observed','generation_state','anchor_observed',
@@ -17,6 +18,8 @@ const CHILD_STAGES = new Set([
   'status_changed','tab_lifecycle','requested','precheck_refused','dispatch_failed','timeout','ack','store_rejected','expired','closing'
 ]);
 const CHILD_CODES = new Set([
+  'FOCUS_PERMISSION','FOCUS_OCCUPIED','FOCUS_ATTACH_FAILED','FOCUS_ENABLE_FAILED','FOCUS_DETACH_FAILED','FOCUS_DETACH_RESET','FOCUS_BINDING_CHANGED','FOCUS_NAVIGATION','FOCUS_TARGET_CLOSED','FOCUS_USER_STOP','FOCUS_FINISHED','FOCUS_CANCELLED','FOCUS_DISCONNECTED','FOCUS_APPROVAL','FOCUS_RELOAD','FOCUS_ERROR','FOCUS_EXPIRED','FOCUS_SETUP_TIMEOUT',
+  'FOCUS_DISABLED','FOCUS_FOREGROUND','FOCUS_INVALID_BINDING','FOCUS_STALE_TASK','FOCUS_TARGET_UNAVAILABLE','FOCUS_CLEANUP_PENDING','FOCUS_SESSION_REUSED',
   'TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT',
   'CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED',
   'MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED',
@@ -30,6 +33,7 @@ const CHILD_RESULT = new Set(['accepted','rejected','error','success','closed'])
 const CHILD_AUTH = new Set(['READY','LOADING','UNKNOWN','UNAUTHENTICATED','BLOCKED']);
 const CHILD_REASON = new Set(['disconnected','heartbeat_timeout','replaced_by_new_connection','socket_error','socket_closed','daemon_shutdown']);
 const CHILD_RPC = new Set(['RELOAD_EXTENSION','RESPOND_APPROVAL']);
+const RELOAD_CHECK_STAGES = new Set(['preflight','first','confirm','accepted','recovery','release']);
 export function sanitizeBridgeChildLine(line, agent) {
   const raw=String(line);
   const fatal=/^\[(?:muse|gemini)-agent-bridge\] fatal: (STARTUP_ERROR|EADDRINUSE|EACCES|ENOENT)$/.exec(raw.trim());
@@ -42,11 +46,17 @@ export function sanitizeBridgeChildLine(line, agent) {
     const event=match[1], fields={agent};
     if (['TURN_DIAG','RPC_DIAG','BRIDGE_STATE'].includes(event) && !CHILD_STAGES.has(data.stage)) return null;
     for (const [key,value] of Object.entries(data)) {
-      if (typeof value==='boolean') fields[key]=value;
+      if (typeof value==='boolean') {
+        if (['draftText','tabLoading'].includes(key) && (event !== 'RPC_DIAG' || data.action !== 'RELOAD_EXTENSION')) continue;
+        if (key === 'expectedReload' && (event !== 'BRIDGE_STATE' || data.stage !== 'socket_closed')) continue;
+        if (['focusReset','focusDetached','focusCleanupFailed'].includes(key) && (event !== 'TURN_DIAG' || !data.stage?.startsWith('native_focus_'))) continue;
+        fields[key]=value;
+      }
       else if (Number.isSafeInteger(value) && value>=0) {
         const max=['at','workerStartedAt'].includes(key)?Date.now()+86400000:key==='tabId'?2147483647:
           ['elapsedMs','stableMs','queueWaitMs','timeoutMs'].includes(key)?86400000:
           ['bytes','inputChars','replyChars','textLength'].includes(key)?16*1024*1024:100000;
+        if (['draftFiles','draftPreviews','editorCount'].includes(key) && (event !== 'RPC_DIAG' || data.action !== 'RELOAD_EXTENSION' || value > 1000)) continue;
         if(value<=max && key!=='source') fields[key]=value;
       }
     }
@@ -57,6 +67,7 @@ export function sanitizeBridgeChildLine(line, agent) {
     if (CHILD_AUTH.has(data.authState)) fields.authState=data.authState;
     if (CHILD_REASON.has(data.reason)) fields.reason=data.reason;
     if (event==='RPC_DIAG' && CHILD_RPC.has(data.action)) fields.action=data.action;
+    if (event==='RPC_DIAG' && data.action==='RELOAD_EXTENSION' && RELOAD_CHECK_STAGES.has(data.checkStage)) fields.checkStage=data.checkStage;
     if (CHILD_CODES.has(data.reasonCode||data.code)) fields.reasonCode=data.reasonCode||data.code;
     if (['BRIDGE_STATE','TURN_DIAG'].includes(event)) for (const key of ['version','extensionVersion','contentVersion','expectedExtensionVersion']) {
       if (typeof data[key]==='string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(data[key])) fields[key]=data[key];
@@ -68,6 +79,54 @@ export function sanitizeBridgeChildLine(line, agent) {
     if (event==='IMAGE_CAPTURE' && Number.isSafeInteger(data.source) && data.source>=0 && data.source<=10000) fields.sourceFailures=data.source;
     return diagnostic(event,fields);
   } catch { return null; }
+}
+
+// Severity follows the sanitized event semantics, not stdout versus stderr.
+const WARNING_STAGES = new Set(['daemon_error','daemon_timeout','socket_lost','worker_error','tick_stalled',
+  'submit_unconfirmed','reply_timeout','content_error','native_focus_error','dispatch_failed','timeout','store_rejected']);
+const SAFE_RELOAD_REFUSALS = new Set(['RELOAD_BUSY','RELOAD_DRAFT','RELOAD_DAEMON_BUSY','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL',
+  'RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_TAB_LOADING']);
+const FOCUS_FAILURES = new Set(['FOCUS_ATTACH_FAILED','FOCUS_ENABLE_FAILED','FOCUS_DETACH_FAILED','FOCUS_ERROR','FOCUS_SETUP_TIMEOUT','FOCUS_CLEANUP_PENDING']);
+export function bridgeChildLogLevel(record) {
+  const split = record.indexOf(' ');
+  const event = record.slice(0, split), data = JSON.parse(record.slice(split + 1));
+  const { stage, reasonCode, reason, status, result } = data;
+  if (event === 'STARTUP_ERROR') return 'error';
+  if (event === 'BRIDGE_STATE' && stage === 'socket_closed') {
+    const idle = data.activeTurn === false && data.pendingRpc === 0 && data.queuedTurns === 0;
+    return idle && ((data.expectedReload === true && ['socket_closed','disconnected','replaced_by_new_connection'].includes(reason)) ||
+      ['daemon_shutdown','replaced_by_new_connection'].includes(reason)) ? 'info' : 'warn';
+  }
+  if (result === 'error' || result === 'rejected' || WARNING_STAGES.has(stage)) return 'warn';
+  if (event === 'DELIVERY_RECEIPT') return status === 'anchored' ? 'info' : ['not_sent','unknown'].includes(status) ? 'warn' : 'debug';
+  if (event === 'RPC_DIAG') {
+    if (stage === 'ack' && data.ok === false) return 'warn';
+    if (stage === 'precheck_refused' || (stage === 'ack' && data.accepted === false))
+      return SAFE_RELOAD_REFUSALS.has(reasonCode) ? 'info' : 'warn';
+    return stage === 'ack' ? 'info' : 'debug';
+  }
+  if (event === 'WS_CONNECTION' && stage === 'closing' && ![1000,1001].includes(data.statusCode)) return 'warn';
+  if (event === 'IMAGE_CAPTURE') {
+    const captured = data.captured ?? 0, stored = data.stored ?? 0;
+    return stored < captured || data.fetch > 0 || data.sourceFailures > 0 || data.limit > 0 || data.unready > 0 ||
+      (data.imageExpected === 1 && !stored && !data.lateMediaWait) ? 'warn' : 'info';
+  }
+  if (event === 'TURN_DIAG') {
+    // Gemini may return a usable final reply at its deadline; Muse emits this only on timeout.
+    if (stage === 'reply_deadline') return data.agent === 'gemini' ? 'info' : 'warn';
+    if (stage === 'image_fetch' && reasonCode && !['OK','FETCH_REDIRECT_OK','FETCH_RETRY'].includes(reasonCode)) return 'warn';
+    if (stage === 'late_media_registration' && data.lateMediaRegistered === false) return 'warn';
+    if (stage === 'media_captured' && (data.fetch > 0 || data.sourceFailures > 0 || data.limit > 0)) return 'warn';
+    if (stage === 'image_source_wait_finished' && reasonCode === 'WAKE_WAIT_EXPIRED') return 'warn';
+    if (stage === 'tab_selected' && (data.frozen || data.discarded)) return 'warn';
+    if (stage?.startsWith('native_focus_')) return FOCUS_FAILURES.has(reasonCode) || data.focusCleanupFailed ? 'warn' : 'info';
+    if (['daemon_done','reply_finished','content_done','delivery_confirmed','media_captured'].includes(stage)) return 'info';
+  }
+  if (event === 'BRIDGE_STATE') {
+    if (['UNAUTHENTICATED','BLOCKED'].includes(data.authState)) return 'warn';
+    if (['hello','status_changed'].includes(stage)) return 'info';
+  }
+  return 'debug';
 }
 
 export function findChromiumExe() {
@@ -438,7 +497,7 @@ export class BridgeManager extends EventEmitter {
     const logLine = (line,isErr) => {
       if (!line.trim()) return;
       const record=sanitizeBridgeChildLine(line,e.key);
-      if (record) logger.log(isErr?'warn':'debug','bridge',record);
+      if (record) logger.log(bridgeChildLogLevel(record),'bridge',record);
       else if (isErr&&!unclassifiedStderr) {
         unclassifiedStderr=true;
         logger.warn('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'child_stderr',reasonCode:'UNCLASSIFIED_STDERR'}));
@@ -493,19 +552,22 @@ export class BridgeManager extends EventEmitter {
           clearInterval(e.probe);
           return;
         }
-        const prevExt = this.bridges[e.key]?.lastHealth?.extensionConnected;
+        const previous = this.bridges[e.key]?.lastHealth;
+        const prevExt = previous?.extensionConnected;
         const h = await this.bridges[e.key]?.checkHealth();
         if (this._stopped || e.child !== child) {
           clearInterval(e.probe);
           return;
         }
+        const pageChanged = h?.ok && (previous?.tabFrozen !== h.tabFrozen || previous?.tabDiscarded !== h.tabDiscarded);
+        if (pageChanged) logger.log(h.tabFrozen || h.tabDiscarded ? 'warn' : 'debug','bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'page_state',tabFrozen:h.tabFrozen,tabDiscarded:h.tabDiscarded}));
         if (h?.ok && e.state !== 'running') {
           e.state = 'running';
           e.detail = '运行中';
           logger.info('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,status:'running',port:e.port,retryCount:tries}));
           this._notify(e, `${e.spec.label} 已就绪`);
-        } else if (h?.extensionConnected !== prevExt) {
-          logger.debug('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'extension_state',connected:h?.extensionConnected}));
+        } else if (h?.extensionConnected !== prevExt || pageChanged) {
+          if (h?.extensionConnected !== prevExt) logger.debug('bridge',diagnostic('BRIDGE_PROCESS',{agent:e.key,stage:'extension_state',connected:h?.extensionConnected}));
           this._notify(e);
         }
         if (h?.ok && h.extensionConnected !== false) {

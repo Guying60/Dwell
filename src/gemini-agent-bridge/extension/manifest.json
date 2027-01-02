@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dwell · Gemini Agent Bridge",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Self-owned local bridge connecting Google Gemini Agent (gemini.google.com/agent) to Dwell with live approval controls.",
   "permissions": [
     "tabs",

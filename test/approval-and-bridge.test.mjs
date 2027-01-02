@@ -531,6 +531,7 @@ function isolatedBridgeRoot() {
   fs.mkdirSync(src);
   fs.copyFileSync(path.join(ROOT_DIR, 'src', 'ws-server.mjs'), path.join(src, 'ws-server.mjs'));
   fs.copyFileSync(path.join(ROOT_DIR, 'src', 'delivery-receipts.mjs'), path.join(src, 'delivery-receipts.mjs'));
+  fs.copyFileSync(path.join(ROOT_DIR, 'src', 'reload-diagnostics.mjs'), path.join(src, 'reload-diagnostics.mjs'));
   fs.copyFileSync(path.join(ROOT_DIR, 'src', 'logger.mjs'), path.join(src, 'logger.mjs'));
   for (const agent of ['gemini-agent-bridge', 'muse-agent-bridge']) {
     const dir = path.join(src, agent);

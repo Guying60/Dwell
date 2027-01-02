@@ -9,7 +9,7 @@
   if (globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.6';
+  const CONTENT_VERSION = '1.0.7';
 
   const BLOCKED_RE = /(?:captcha|recaptcha|unusual traffic|verify you are human|人机验证|异常流量)/i;
   const APPROVE_ALWAYS_RE = /(?:always\s*allow|allow\s*always|remember|trust\s*always|始终允许|总是允许|永久允许|以后都允许)/i;
@@ -1428,6 +1428,35 @@
     observer.observe(document.body, { childList: true, subtree: true });
   }
 
+  // Only semantic composer controls count as a draft; a send affordance or an
+  // unrelated model/avatar image is not evidence of pending user input.
+  function inspectReloadDraft() {
+    const diagnostic={ready:false,busy:false,draftText:false,draftFiles:0,draftPreviews:0,editorCount:0,hidden:!!document.hidden,focused:!!document.hasFocus(),tabLoading:document.readyState!=='complete'};
+    const input=findComposerInput();
+    const root=findComposerContainer(input);
+    const generating=isAgentGenerating(),approval=scanApprovals().length>0;
+    diagnostic.busy=Boolean(activeTaskId||generating||approval);
+    if(root&&input){
+      const editable=Array.from(root.querySelectorAll('textarea,[contenteditable="true"],[data-lexical-editor="true"]')).filter(isVisible);
+      // A wrapper matching the same selector around a real editor is not a second editor.
+      const editors=editable.filter(el=>!editable.some(other=>other!==el&&el.contains(other)));
+      diagnostic.editorCount=Math.min(10000,editors.length);
+      const rootKnown=root.tagName==='FORM'||Boolean(root.querySelector('button[aria-label*="Open input menu" i],button[aria-label*="Send" i],button[aria-label*="发送"],button[aria-label*="Microphone" i],button[aria-label*="Voice" i]'));
+      diagnostic.ready=Boolean(!diagnostic.tabLoading&&rootKnown&&root.contains(input)&&editors.length===1&&editors[0]===input&&detectAuthState()==='READY');
+      diagnostic.draftText=Boolean(readInputValue(input).replace(/[\u200b\ufeff]/g,'').trim());
+      diagnostic.draftFiles=Math.min(10000,Array.from(root.querySelectorAll('input[type="file"]')).reduce((sum,el)=>sum+(Number.isSafeInteger(el.files?.length)?el.files.length:0),0));
+      const removeLabel=/^(?:remove|delete)\s+(?:file|attachment|image|photo|video|document)(?:\b|\s|:)|^(?:移除|删除)(?:附件|文件|图片|图像|照片|视频)/i;
+      const removeButtons=Array.from(root.querySelectorAll('button')).filter(el=>isVisible(el)&&removeLabel.test((el.getAttribute('aria-label')||el.getAttribute('title')||'').trim()));
+      const semantic='[data-attachment-id]:not([data-attachment-id=""]),[data-testid*="attachment-preview" i],[data-test-id*="attachment-preview" i],[data-testid*="file-preview" i],[data-test-id*="file-preview" i],[data-testid*="file-chip" i],[data-test-id*="file-chip" i],[data-testid*="attachment-chip" i],[data-test-id*="attachment-chip" i],file-preview,attachment-preview,file-chip,attachment-chip';
+      const previews=Array.from(root.querySelectorAll(semantic)).filter(isVisible).filter(el=>Boolean(el.getAttribute('data-attachment-id')||String(el.innerText||el.textContent||'').trim()||removeButtons.some(button=>el.contains(button))||Array.from(el.querySelectorAll('img[src],video[src]')).some(media=>isVisible(media)&&String(media.getAttribute('src')||'').trim())));
+      const indicators=[...previews,...removeButtons].filter((el,index,all)=>!all.some((other,i)=>i!==index&&other!==el&&other.contains(el)));
+      diagnostic.draftPreviews=Math.min(10000,new Set(indicators).size);
+    }
+    const draft=Boolean(diagnostic.draftText||diagnostic.draftFiles||diagnostic.draftPreviews);
+    const reasonCode=activeTaskId?'RELOAD_ACTIVE_TURN':approval?'RELOAD_APPROVAL':generating?'RELOAD_GENERATING':!diagnostic.ready?'RELOAD_CONTENT_NOT_READY':draft?'RELOAD_DRAFT':null;
+    return {ok:true,protocol:1,instance:reloadInstance,url:location.href,ready:diagnostic.ready,busy:diagnostic.busy,draft,reasonCode,diagnostic,contentVersion:CONTENT_VERSION};
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
 
@@ -1451,17 +1480,8 @@
     }
 
     if (msg.type === 'CHECK_RELOAD') {
-      try {
-        const input = findComposerInput();
-        const root = findComposerContainer(input);
-        const ready = Boolean(input && root && detectAuthState() === 'READY');
-        const files = root && (Array.from(root.querySelectorAll('input[type="file"]')).some(el => el.files?.length) ||
-          Boolean(root.querySelector('img[src], video[src], [data-attachment], [data-testid*="attachment" i], [data-testid*="file-preview" i]')) ||
-          Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
-        const busy = Boolean(activeTaskId || isAgentGenerating() || scanApprovals().length);
-        const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: CONTENT_VERSION });
-      } catch { sendResponse({ ok: false }); }
+      try { sendResponse(inspectReloadDraft()); }
+      catch { sendResponse({ok:false,reasonCode:'RELOAD_CONTENT_UNKNOWN',diagnostic:{hidden:!!document.hidden,focused:!!document.hasFocus()}}); }
       return false;
     }
 

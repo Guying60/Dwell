@@ -20,7 +20,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.13';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.14';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -55,62 +55,65 @@ let reloadReady = false;
 const RELOAD_BINDING_KEY = STORAGE_KEY + '_reload_binding';
 
 async function reloadBoundExtension(reqId) {
-  const respond = (code, reasonCode) => sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: false, code, reasonCode } });
-  const busyReason = () => reloadScheduled ? 'RELOAD_PENDING' : activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : cachedApprovals.length ? 'RELOAD_APPROVAL' : null;
-  const initialBusy = busyReason();
-  if (initialBusy) return respond('RELOAD_BUSY', initialBusy);
-  if (reloadBinding) return respond('RELOAD_MANUAL_REFRESH', 'RELOAD_BINDING_RECOVERY');
-  reloadScheduled = true;
-  reloadReady = false;
-  const deadline = Date.now() + 5000;
-  const tabReason = (tab, url) => tab.url !== url || !isMuseUrl(tab.url || '') ? 'RELOAD_BOUND_CHANGED' : tab.discarded ? 'RELOAD_TAB_DISCARDED' : tab.frozen ? 'RELOAD_TAB_FROZEN' : tab.status !== 'complete' ? 'RELOAD_TAB_LOADING' : null;
-  const check = async tab => {
-    let timer;
-    try {
-      const result = await Promise.race([chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' }), new Promise(resolve => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())); })]);
-      return result || { reasonCode: 'RELOAD_CHECK_TIMEOUT' };
-    } finally { clearTimeout(timer); }
+  let stage='preflight',observedTab=null,observedContent=null;
+  const diagnostic=()=>{
+    const data={checkStage:stage};
+    for(const key of ['active','frozen','discarded'])if(typeof observedTab?.[key]==='boolean')data[key]=observedTab[key];
+    if(typeof observedTab?.status==='string')data.tabLoading=observedTab.status!=='complete';
+    const detail=observedContent?.diagnostic;
+    for(const key of ['draftText','ready','busy','hidden','focused','tabLoading'])if(typeof detail?.[key]==='boolean')data[key]=detail[key];
+    for(const key of ['draftFiles','draftPreviews','editorCount'])if(Number.isSafeInteger(detail?.[key])&&detail[key]>=0&&detail[key]<=10000)data[key]=detail[key];
+    for(const key of ['ready','busy'])if(typeof observedContent?.[key]==='boolean'&&!(key in data))data[key]=observedContent[key];
+    return data;
   };
-  const contentReason = (result, tab) => {
-    if (result?.reasonCode === 'RELOAD_CHECK_TIMEOUT') return 'RELOAD_CHECK_TIMEOUT';
-    if (!result?.ok || result.protocol !== 1 || !result.instance || result.url !== tab.url) return 'RELOAD_CONTENT_UNKNOWN';
-    if (result.busy) return ['RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING'].includes(result.reasonCode) ? result.reasonCode : 'RELOAD_ACTIVE_TURN';
-    if (!result.ready) return 'RELOAD_CONTENT_NOT_READY';
-    if (result.draft) return 'RELOAD_DRAFT';
+  const busyReason=()=>(activeTurnTickers.size || (typeof lateMediaTasks!=='undefined'&&lateMediaTasks.size) || nativeFocus.state().owned)?'RELOAD_ACTIVE_TURN':cachedApprovals.length?'RELOAD_APPROVAL':null;
+  const refuse=reasonCode=>{
+    const code=['RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING'].includes(reasonCode)?'RELOAD_BUSY':['RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_BINDING_RECOVERY'].includes(reasonCode)?'RELOAD_MANUAL_REFRESH':'RELOAD_UNAVAILABLE';
+    const safe=diagnostic();if(['RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING'].includes(reasonCode))safe.busy=true;
+    return sendWs({type:'RPC_RESPONSE',reqId,ok:true,data:{accepted:false,code,reasonCode,diagnostic:safe}});
+  };
+  if(reloadScheduled)return refuse('RELOAD_PENDING');
+  const initialBusy=busyReason();if(initialBusy)return refuse(initialBusy);
+  if(reloadBinding){stage='recovery';return refuse('RELOAD_BINDING_RECOVERY');}
+  reloadScheduled=true;reloadReady=false;
+  const deadline=Date.now()+5000;
+  const tabReason=(tab,url,id)=>!tab||tab.id!==id||tab.url!==url||!isMuseUrl(tab.url||'')?'RELOAD_BOUND_CHANGED':tab.discarded?'RELOAD_TAB_DISCARDED':tab.frozen?'RELOAD_TAB_FROZEN':tab.status!=='complete'?'RELOAD_TAB_LOADING':null;
+  const check=async tab=>{
+    let timer;
+    try{const result=await Promise.race([chrome.tabs.sendMessage(tab.id,{type:'CHECK_RELOAD'}),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),Math.max(0,deadline-Date.now()));})]);return result||{reasonCode:'RELOAD_CHECK_TIMEOUT'};}
+    finally{clearTimeout(timer);}
+  };
+  const contentReason=(result,tab)=>{
+    if(result?.reasonCode==='RELOAD_CHECK_TIMEOUT')return 'RELOAD_CHECK_TIMEOUT';
+    if(!result?.ok||result.protocol!==1||!result.instance||result.url!==tab.url||typeof result.ready!=='boolean'||typeof result.busy!=='boolean'||typeof result.draft!=='boolean')return 'RELOAD_CONTENT_UNKNOWN';
+    if(result.busy)return ['RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING'].includes(result.reasonCode)?result.reasonCode:'RELOAD_ACTIVE_TURN';
+    if(!result.ready)return 'RELOAD_CONTENT_NOT_READY';
+    if(result.draft)return 'RELOAD_DRAFT';
     return null;
   };
-  const refuse = reasonCode => respond(['RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING'].includes(reasonCode) ? 'RELOAD_BUSY' : ['RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY'].includes(reasonCode) ? 'RELOAD_MANUAL_REFRESH' : 'RELOAD_UNAVAILABLE', reasonCode);
-  try {
-    if (activeTabInfo.tabId == null || !activeTabInfo.url) return refuse('RELOAD_BOUND_MISSING');
-    const tab = await chrome.tabs.get(activeTabInfo.tabId);
-    const blocked = tabReason(tab, activeTabInfo.url);
-    if (blocked) return refuse(blocked);
-    const result = await check(tab);
-    const first = contentReason(result, tab);
-    if (first) return refuse(first);
-    if (activeTurnTickers.size || cachedApprovals.length) return refuse(activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : 'RELOAD_APPROVAL');
-    await chrome.storage.local.set({ [RELOAD_BINDING_KEY]: { tabId: tab.id, url: tab.url, instance: result.instance, expires: Date.now() + 60000 } });
-    const current = await chrome.tabs.get(tab.id);
-    const changed = tabReason(current, tab.url);
-    if (changed) return refuse(changed);
-    const confirm = await check(current);
-    const second = contentReason(confirm, tab);
-    if (second) return refuse(second);
-    if (confirm.instance !== result.instance || activeTabInfo.tabId !== tab.id || activeTabInfo.url !== tab.url) return refuse('RELOAD_BOUND_CHANGED');
-    if (activeTurnTickers.size || cachedApprovals.length) return refuse(activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : 'RELOAD_APPROVAL');
-    if (Date.now() >= deadline) return refuse('RELOAD_CHECK_TIMEOUT');
-    await bounded(nativeFocus.releaseAll('FOCUS_RELOAD'), 5000, 'FOCUS_RELOAD_TIMEOUT');
-    if (nativeFocus.state().owned) return refuse('RELOAD_ACTIVE_TURN');
-    if (!sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: true } })) return;
-    reloadAcked = true;
-    setTimeout(() => chrome.runtime.reload(), 250);
-  } catch { refuse('RELOAD_CONTENT_UNKNOWN'); }
-  finally {
-    if (!reloadAcked) {
-      reloadScheduled = false;
-      await chrome.storage.local.remove(RELOAD_BINDING_KEY).catch(() => {});
-    }
-  }
+  try{
+    const boundId=activeTabInfo.tabId,boundUrl=activeTabInfo.url;
+    if(boundId==null||!boundUrl)return refuse('RELOAD_BOUND_MISSING');
+    observedTab=await chrome.tabs.get(boundId);
+    let blocked=tabReason(observedTab,boundUrl,boundId);if(blocked)return refuse(blocked);
+    if(activeTabInfo.tabId!==boundId||activeTabInfo.url!==boundUrl)return refuse('RELOAD_BOUND_CHANGED');
+    stage='first';observedContent=await check(observedTab);
+    blocked=contentReason(observedContent,observedTab);if(blocked)return refuse(blocked);
+    blocked=busyReason();if(blocked)return refuse(blocked);
+    const firstInstance=observedContent.instance;
+    await chrome.storage.local.set({[RELOAD_BINDING_KEY]:{tabId:boundId,url:boundUrl,instance:firstInstance,expires:Date.now()+60000}});
+    stage='confirm';observedContent=null;observedTab=await chrome.tabs.get(boundId);
+    blocked=tabReason(observedTab,boundUrl,boundId);if(blocked)return refuse(blocked);
+    if(activeTabInfo.tabId!==boundId||activeTabInfo.url!==boundUrl)return refuse('RELOAD_BOUND_CHANGED');
+    observedContent=await check(observedTab);
+    blocked=contentReason(observedContent,observedTab);if(blocked)return refuse(blocked);
+    if(observedContent.instance!==firstInstance||activeTabInfo.tabId!==boundId||activeTabInfo.url!==boundUrl)return refuse('RELOAD_BOUND_CHANGED');
+    blocked=busyReason();if(blocked)return refuse(blocked);
+    if(Date.now()>=deadline)return refuse('RELOAD_CHECK_TIMEOUT');
+    stage='accepted';if(!sendWs({type:'RPC_RESPONSE',reqId,ok:true,data:{accepted:true,diagnostic:diagnostic()}}))return;
+    reloadAcked=true;setTimeout(()=>chrome.runtime.reload(),250);
+  }catch{refuse('RELOAD_CONTENT_UNKNOWN');}
+  finally{if(!reloadAcked){reloadScheduled=false;await chrome.storage.local.remove(RELOAD_BINDING_KEY).catch(()=>{});}}
 }
 
 async function recoverReloadBinding() {

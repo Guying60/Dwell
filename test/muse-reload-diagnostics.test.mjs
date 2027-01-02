@@ -33,13 +33,13 @@ test('Muse reload differentiates actual draft, generation, approval and unknown 
 
 test('Muse CHECK_RELOAD inspects actual text and attachments, not a generic enabled action button',async()=>{
   const content=await fs.readFile(new URL('../src/muse-agent-bridge/extension/content-muse.js',import.meta.url),'utf8');
-  const start=content.indexOf("    if (msg.type === 'CHECK_RELOAD') {"),end=content.indexOf("    if (msg.type === 'TURN_TICK') {",start);
+  const start=content.indexOf('  function inspectReloadDraft() {'),end=content.indexOf('  chrome.runtime.onMessage.addListener',start);
   const check=({text='',attachment=false,unknown=false,generating=false,approval=false}={})=>{
-    const input={};let response;
-    const root={querySelectorAll:selector=>selector==='editor'?(unknown?[input,{}]:[input]):selector==='input[type="file"]'?(attachment?[{files:[{}]}]:[]):[],querySelector:()=>null};
-    const ctx=vm.createContext({msg:{type:'CHECK_RELOAD'},findComposerInput:()=>input,findComposerRoot:()=>root,SELECTORS:{hydratedEditor:'editor'},isVisible:()=>true,detectAuthStateSync:()=> 'READY',isMuseGenerating:()=>generating,scanApprovals:()=>approval?[{}]:[],activeTaskId:null,readInputValue:()=>text,findSendButton:()=>{throw Error('a generic action button must not decide draft presence')},reloadInstance:'fixture',location:{href:url},CONTENT_VERSION:'fixture',sendResponse:x=>{response=x;}});
-    vm.runInContext(`(()=>{${content.slice(start,end)}})()`,ctx);
-    return response;
+    const input={contains:()=>false};const other={contains:()=>false};
+    const root={querySelectorAll:selector=>selector==='editor'?(unknown?[input,other]:[input]):selector==='input[type="file"]'?(attachment?[{files:[{}]}]:[]):[],querySelector:()=>null,matches:()=>true,contains:()=>true};
+    const ctx=vm.createContext({msg:{type:'CHECK_RELOAD'},findComposerInput:()=>input,findComposerRoot:()=>root,SELECTORS:{hydratedEditor:'editor',composerRoot:'known'},document:{hidden:true,hasFocus:()=>false,readyState:'complete'},isVisible:()=>true,detectAuthStateSync:()=> 'READY',isMuseGenerating:()=>generating,scanApprovals:()=>approval?[{}]:[],activeTaskId:null,readInputValue:()=>text,findSendButton:()=>{throw Error('a generic action button must not decide draft presence')},reloadInstance:'fixture',location:{href:url},CONTENT_VERSION:'fixture'});
+    vm.runInContext(content.slice(start,end),ctx);
+    return ctx.inspectReloadDraft();
   };
   assert.equal(check().draft,false);
   assert.equal(check({text:'unsent fixture'}).reasonCode,'RELOAD_DRAFT');
@@ -59,7 +59,7 @@ test('Muse CHECK_RELOAD inspects actual text and attachments, not a generic enab
    t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
    const port=server.address().port;
    const client=new OpenAIBridgeClient('muse',{openai_base_url:`http://127.0.0.1:${port}/v1`,api_key:'fixture'});
-   await assert.rejects(client.reloadExtension(port),err=>err.message==='Fixture refusal' && err.reloadReason==='RELOAD_TAB_FROZEN');
+   await assert.rejects(client.reloadExtension(port),err=>err.message.includes('冻结') && err.reloadReason==='RELOAD_TAB_FROZEN');
    reasonCode='https://private.invalid';
    await assert.rejects(client.reloadExtension(port),err=>err.reloadReason==='RELOAD_RPC_REFUSED');
  });

@@ -1319,13 +1319,16 @@ function agentStatus(k, a) {
   const nc = S.state.qq?.connections?.[k];
   const proc = S.state.bridge_procs?.[k];
   const bridgeOk = Boolean(a?.health?.ok);
+  const tabBlocked = bridgeOk && a.health?.extensionConnected === true && (a.health?.tabDiscarded === true || a.health?.tabFrozen === true);
+  const tabLabel = tabBlocked ? (a.health.tabDiscarded === true ? '页面已被丢弃' : '页面已冻结') : '';
+
   const fresh = S.sse === 'open' && S.ready;
   const qqOk = fresh && nc?.connected === true && nc.qqOnline === true;
   const qqLabel = !fresh ? 'QQ 状态待确认' : !nc?.connected ? 'OneBot 未连接'
     : qqOk ? 'QQ 在线' : nc.qqOnline === false ? 'QQ 已掉线' : 'QQ 状态待确认';
   const booting = !bridgeOk && (proc?.state === 'installing' || proc?.state === 'starting');
   const recovery = fresh && !qqOk ? S.state.setup?.steps?.find(s => s.id === 'llbot')?.recovery?.[k] || '' : '';
-  return { nc, proc, bridgeOk, qqOk, qqLabel, recovery, booting };
+  return { nc, proc, bridgeOk, qqOk, qqLabel, recovery, booting, tabBlocked, tabLabel };
 }
 
 const PROC_LABEL = { installing: '安装中…', starting: '启动中…' };
@@ -1343,9 +1346,9 @@ function renderMembers() {
     </button>`;
   const agents = agentsOf()
     .map(([k, a]) => {
-      const { proc, bridgeOk, qqOk, qqLabel, recovery, booting } = agentStatus(k, a);
+      const { proc, bridgeOk, qqOk, qqLabel, recovery, booting, tabBlocked, tabLabel } = agentStatus(k, a);
       const outdated = a.health?.extensionOutdated === true;
-      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated ? 'ok' : bridgeOk || qqOk ? 'warn' : '';
+      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated && !tabBlocked ? 'ok' : bridgeOk || qqOk ? 'warn' : '';
       const sub = a.busy
         ? '正在思考…'
         : booting
@@ -1354,7 +1357,7 @@ function renderMembers() {
             ? proc.detail
             : a.health?.detail || '尚未检测';
       const status = a.busy || booting || proc?.state === 'port_conflict' ? sub
-        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接' : outdated ? '版本不匹配'
+        : !bridgeOk ? '桥接离线' : a.health.extensionConnected === false ? '等待扩展连接' : tabBlocked ? tabLabel : outdated ? '版本不匹配'
         : a.health.museLoggedIn === false ? '等待登录' : '桥接在线';
       const detail = dot === 'ok' && a.health.extensionConnected !== false && a.health.museLoggedIn !== false && !recovery
         ? '在线' : `${status} · ${qqLabel}${recovery ? ` · ${recovery}` : ''}`;
@@ -1408,22 +1411,22 @@ function renderLinks() {
   }
   let canStartAny = false;
   for (const [k, a] of agentsOf()) {
-    const { proc, bridgeOk, booting } = agentStatus(k, a);
+    const { proc, bridgeOk, booting, tabBlocked, tabLabel } = agentStatus(k, a);
     const outdated = a.health?.extensionOutdated === true;
     const supported = ['muse', 'gemini'].includes(k) && proc?.managed;
     const reloading = pendingExtensionReloads.has(k) || a.reloading_extension;
     const reloadReason = reloading ? '正在重载扩展' : S.state.runtime?.extension_reload_blocker ||
-      (proc?.state !== 'running' || !bridgeOk || a.health?.extensionConnected === false ? '桥接尚未连通，请先手动加载扩展' : '');
+      (tabBlocked ? tabLabel + '，请先恢复原标签页' : proc?.state !== 'running' || !bridgeOk || a.health?.extensionConnected === false ? '桥接尚未连通，请先手动加载扩展' : '');
     if (proc?.managed && !bridgeOk && !booting) canStartAny = true;
     items.push({
       ic: 'plug',
       label: `${a.display_name} 桥接`,
       det: reloading ? '重载中' : a.busy ? '思考中' : booting ? PROC_LABEL[proc.state] : proc?.state === 'port_conflict' ? '端口冲突'
-        : outdated ? (a.health.expectedExtensionVersion && a.health.extensionVersion === a.health.expectedExtensionVersion ? '需刷新网页' : '需重载扩展') : hostOf(a.openai_base_url),
-      title: `${a.openai_base_url} · ${outdated ? a.health.detail : proc?.detail || a.health?.detail || ''}（点击复制地址）`,
+        : tabBlocked ? tabLabel : outdated ? (a.health.expectedExtensionVersion && a.health.extensionVersion === a.health.expectedExtensionVersion ? '需刷新网页' : '需重载扩展') : hostOf(a.openai_base_url),
+      title: `${a.openai_base_url} · ${tabBlocked || outdated ? a.health.detail : proc?.detail || a.health?.detail || ''}（点击复制地址）`,
       copy: a.openai_base_url || '',
       copyLabel: `已复制 ${a.display_name} 桥接地址`,
-      st: a.busy || booting ? 'busy' : bridgeOk ? outdated ? 'warn' : 'ok' : 'err',
+      st: a.busy || booting ? 'busy' : bridgeOk ? outdated || tabBlocked ? 'warn' : 'ok' : 'err',
       reloadKey: supported ? k : null,
       reloadReason,
       reloading,
@@ -2095,9 +2098,9 @@ function settingsNavHtml() {
   const ownerAv = avatar('owner', ownerName(), { dot: 'ok' });
   const agentItems = agentsOf()
     .map(([k, a]) => {
-      const { bridgeOk, qqOk, booting } = agentStatus(k, a);
+      const { bridgeOk, qqOk, booting, tabBlocked } = agentStatus(k, a);
       const outdated = a.health?.extensionOutdated === true;
-      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated ? 'ok' : bridgeOk || qqOk ? 'warn' : 'idle';
+      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated && !tabBlocked ? 'ok' : bridgeOk || qqOk ? 'warn' : 'idle';
       const missingQq = !hasNumber(k, a.qq);
       return `
         <button type="button" class="st-nav-item${tab === `member:${k}` ? ' on' : ''}" data-settings-tab="member:${esc(k)}">
@@ -2165,9 +2168,9 @@ function renderGeneralMembersOverviewHtml() {
       const da = draft?.agents?.[k];
       const name = da ? (da.display_name || a.display_name) : a.display_name;
       const qq = da ? da.qq : (hasNumber(k, a.qq) ? String(a.qq) : '');
-      const { bridgeOk, qqOk, booting } = agentStatus(k, a);
+      const { bridgeOk, qqOk, booting, tabBlocked } = agentStatus(k, a);
       const outdated = a.health?.extensionOutdated === true;
-      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated ? 'ok' : bridgeOk || qqOk ? 'warn' : 'idle';
+      const dot = a.busy || booting ? 'busy' : bridgeOk && qqOk && !outdated && !tabBlocked ? 'ok' : bridgeOk || qqOk ? 'warn' : 'idle';
       return `
         <button type="button" class="st-overview-row" data-settings-tab="member:${esc(k)}">
           ${avatar(k, name, { dot })}
@@ -2305,17 +2308,18 @@ function renderMemberAvatarSection(role) {
 function renderMemberOpsHtml(key) {
   const a = S.state?.agents?.[key];
   if (!a) return '';
-  const { proc, bridgeOk, qqOk, qqLabel, recovery, booting } = agentStatus(key, a);
+  const { proc, bridgeOk, qqOk, qqLabel, recovery, booting, tabBlocked, tabLabel } = agentStatus(key, a);
   const outdated = a.health?.extensionOutdated === true;
   const bridgeLabel = a.busy ? '正在思考…'
     : booting ? (proc.detail || `桥接${PROC_LABEL[proc.state]}`)
     : proc?.state === 'port_conflict' ? '端口冲突'
     : !bridgeOk ? '桥接离线'
     : a.health.extensionConnected === false ? '等待扩展连接'
+    : tabBlocked ? tabLabel
     : outdated ? '扩展版本不匹配'
     : a.health.museLoggedIn === false ? '等待登录'
     : '桥接在线';
-  const bridgeCls = bridgeOk && !outdated && a.health?.extensionConnected !== false && a.health?.museLoggedIn !== false ? 'ok' : bridgeOk || booting ? 'warn' : 'err';
+  const bridgeCls = bridgeOk && !outdated && !tabBlocked && a.health?.extensionConnected !== false && a.health?.museLoggedIn !== false ? 'ok' : bridgeOk || booting ? 'warn' : 'err';
   const qqCls = qqOk ? 'ok' : S.state.qq?.connections?.[key]?.connected ? 'warn' : '';
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${wsProto}//${location.host}/onebot/${key}`;
@@ -2328,7 +2332,7 @@ function renderMemberOpsHtml(key) {
   const supportedReload = ['muse', 'gemini'].includes(key) && proc?.managed;
   const reloading = pendingExtensionReloads.has(key) || a.reloading_extension;
   const reloadReason = reloading ? '正在重载扩展' : S.state.runtime?.extension_reload_blocker ||
-    (proc?.state !== 'running' || !bridgeOk || a.health?.extensionConnected === false ? '桥接尚未连通，请先在「环境与连接」加载扩展' : '');
+    (tabBlocked ? tabLabel + '，请先恢复原标签页' : proc?.state !== 'running' || !bridgeOk || a.health?.extensionConnected === false ? '桥接尚未连通，请先在「环境与连接」加载扩展' : '');
 
   return `
     <div class="st-card-head">

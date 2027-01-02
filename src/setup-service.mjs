@@ -66,6 +66,7 @@ export class SetupService {
     const geminiExtConn = this.bridges.gemini?.lastHealth?.extensionConnected;
     const geminiAuthState = this.bridges.gemini?.lastHealth?.authState || null;
     const geminiOutdated = this.bridges.gemini?.lastHealth?.extensionOutdated === true;
+    const geminiTabBlocked = geminiExtConn === true && (this.bridges.gemini.lastHealth.tabFrozen === true || this.bridges.gemini.lastHealth.tabDiscarded === true);
 
     const museProc = bridgeProcs.muse;
     const geminiProc = bridgeProcs.gemini;
@@ -97,7 +98,7 @@ export class SetupService {
     const geminiLoggedInOk = geminiAuthState !== 'UNAUTHENTICATED' && geminiAuthState !== 'BLOCKED';
     const geminiExtDone = geminiCustom
       ? geminiOk
-      : !geminiOutdated && geminiExtReady && geminiOk && geminiExtConn === true && geminiLoggedInOk;
+      : !geminiTabBlocked && !geminiOutdated && geminiExtReady && geminiOk && geminiExtConn === true && geminiLoggedInOk;
 
     const accounts = this.onebot.getStatus();
     const qqMuse = accounts.muse?.qqOnline === true;
@@ -162,6 +163,7 @@ export class SetupService {
         extensionConnected: geminiExtConn,
         summary: geminiExtDone
           ? '内置 Gemini Agent 扩展已连通。'
+          : geminiTabBlocked ? this.bridges.gemini.lastHealth.detail || '扩展已连通，但 Gemini 标签页暂不可用'
           : geminiOutdated ? this.bridges.gemini.lastHealth.detail || '请重载 Gemini Agent 扩展'
           : geminiExtConn === true && geminiAuthState === 'UNAUTHENTICATED'
             ? '扩展已连通，请在浏览器打开 https://gemini.google.com/agent 并完成 Google 登录'

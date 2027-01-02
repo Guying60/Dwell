@@ -26,11 +26,15 @@ for (const [agent, create, format] of [['muse', createMuseAgentDaemon, formatTur
     socket.send(JSON.stringify({ type: 'PONG', authState: 'READY', approvals: [] }));
     socket.addEventListener('message', evt => {
       const msg = JSON.parse(evt.data);
-      if (msg.type === 'RPC_REQUEST') socket.send(JSON.stringify({ type: 'RPC_RESPONSE', reqId: msg.reqId, ok: true, data: { accepted: false, code: 'RELOAD_BUSY', private: 'secret-body' } }));
+      if (msg.type === 'RPC_REQUEST') socket.send(JSON.stringify({ type: 'RPC_RESPONSE', reqId: msg.reqId, ok: true, data: { accepted: false, code: 'RELOAD_BUSY', reasonCode:'RELOAD_DRAFT', diagnostic:{checkStage:'first',draftText:true,draftFiles:0,editorCount:1,url:'https://private.invalid/secret',text:'private-prompt'}, private: 'secret-body' } }));
     });
     for (let i = 0; i < 30 && !lines.some(line => line.includes('tab_lifecycle')); i++) await delay(10);
     const res = await fetch(`http://127.0.0.1:${address.port}/v1/bridge/reload-extension`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' });
     assert.equal(res.status, 409);
+    const rejection=(await res.json()).error;
+    assert.equal(rejection.reasonCode,'RELOAD_DRAFT');
+    assert.deepEqual(rejection.diagnostic,{checkStage:'first',draftText:true,draftFiles:0,editorCount:1});
+    assert.ok(lines.some(line=>line.includes('"draftText":true')&&line.includes('"reasonCode":"RELOAD_DRAFT"')));
     assert.ok(lines.some(line => line.includes('"stage":"hello"') && line.includes('"tabBound":true')));
     assert.ok(lines.some(line => line.includes('"stage":"tab_lifecycle"') && line.includes('"frozen":true')));
     assert.ok(lines.some(line => line.includes('RPC_DIAG ') && line.includes('"stage":"ack"') && line.includes('"accepted":false')));
