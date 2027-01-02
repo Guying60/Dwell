@@ -659,21 +659,36 @@ export class OpenAIBridgeClient {
     }
   }
 
-  async fetchProactiveSnapshot() {
+  async fetchProactiveSnapshot(stage = 'poll') {
     const endpoint = this.resolveProactiveEndpoint();
-    if (!endpoint) return null;
+    const startedAt = Date.now();
+    const trace = (result, fields) => {
+      const level = result === 'error' ? 'warn' : 'debug';
+      logger[level]('bridge', diagnostic('PROACTIVE_READ', {
+        agent: this.agentKey, stage, result, elapsedMs: Date.now() - startedAt, ...fields,
+      }));
+      return null;
+    };
+    if (!endpoint) return trace('error', { reasonCode: 'INVALID_ENDPOINT' });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
       const res = await fetch(endpoint, { headers: this._authHeaders(), redirect: 'error', signal: controller.signal });
-      if (!res.ok) return null;
+      if (!res.ok) return trace('error', { reasonCode: 'HTTP_ERROR', statusCode: res.status });
       const data = await res.json();
-      if (!Array.isArray(data) && data?.ok === false) return null;
-      if (data?.frozen === true || data?.busy === true || data?.historyReady === false) return null;
-      if (typeof data?.authState === 'string' && data.authState && data.authState !== 'READY') return null;
+      if (data?.ok === false) return trace('unavailable', {
+        reasonCode: data.detail === 'extension_disconnected' ? 'EXTENSION_DISCONNECTED' : 'BRIDGE_REFUSED',
+      });
+      if (data?.frozen) return trace('unavailable', { reasonCode: 'TAB_FROZEN' });
+      if (data?.busy) return trace('unavailable', { reasonCode: 'BUSY' });
+      if (data?.historyReady === false) return trace('unavailable', { reasonCode: 'HISTORY_NOT_READY' });
+      if (data?.authState && data.authState !== 'READY') return trace('unavailable', { reasonCode: 'AUTH_NOT_READY' });
 
       const list = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : null;
-      if (!list) return null;
+      if (!list) return trace('error', { reasonCode: 'INVALID_MESSAGES' });
+      if (!list.length && (data.threadUrl === null || data.tabUrl === null)) {
+        return trace('unavailable', { reasonCode: 'NO_TAB' });
+      }
 
       const messages = [];
       for (const item of list) {
@@ -704,10 +719,10 @@ export class OpenAIBridgeClient {
       }
 
       const generating = typeof data?.generating === 'boolean' ? data.generating : null;
+      trace('ok', { rows: data.count, count: messages.length, generating });
       return { threadUrl, generating, messages };
-    } catch {
-      // Routine proactive poll failures are not logged to avoid heartbeat noise.
-      return null;
+    } catch (err) {
+      return trace('error', { reasonCode: err.name === 'AbortError' ? 'TIMEOUT' : err instanceof SyntaxError ? 'INVALID_JSON' : 'FETCH_FAILED' });
     } finally {
       clearTimeout(timer);
     }

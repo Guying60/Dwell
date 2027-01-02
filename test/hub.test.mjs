@@ -391,7 +391,7 @@ test('end-to-end: dual NapCat dedup, 3-way banter, anti-loop circuit breaker, [P
   await waitUntil(() => config.routing.max_bot_hops === 1, 'step7 hops');
 
   // 8. Test proactive polling: reset baseline as on startup, ignore old msg, then broadcast new msg!
-  orchestrator.lastSeenPolledText.muse = null;
+  orchestrator._resetProactiveState('muse');
   await orchestrator._pollAgentProactive('muse'); // captures baseline
   const museCountBeforePoll = ncMuse.sentGroupMsgs.length;
   musePollMessages = [

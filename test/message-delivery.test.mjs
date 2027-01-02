@@ -88,6 +88,29 @@ test('per-target retry is explicit, exact and idempotent; leaves other agent que
   f.orch.stop();
 });
 
+test('overlapping turns preserve both agents’ receipts and release the shutdown blocker', async t => {
+  const started = { muse: Promise.withResolvers(), gemini: Promise.withResolvers() };
+  const finish = { muse: Promise.withResolvers(), gemini: Promise.withResolvers() };
+  const { orch } = fixture(t, async (key, _prompt, _images, opts) => {
+    started[key].resolve();
+    await finish[key].promise;
+    return { text: '[PASS]', deliveryStatus: receipt(opts.requestId, 'anchored') };
+  });
+  const first = orch.handleSimulatedOwnerMessage('第一条');
+  await started.muse.promise;
+  const second = orch.handleSimulatedOwnerMessage('@Gemini 第二条');
+  await started.gemini.promise;
+  finish.muse.resolve();
+  await first;
+  finish.gemini.resolve();
+  await second;
+  const { deliveries } = orch.transcript.find(e => e.text === '第一条');
+  assert.equal(deliveries.muse.state, 'delivered');
+  assert.equal(deliveries.muse.reply, 'skipped');
+  assert.equal(deliveries.gemini.state, 'delivered');
+  assert.equal(orch.controlActionBlocker('shutdown'), null);
+});
+
 test('ambiguous send is not replayed or retried; observed anchor is distinct from reply completion', async t => {
   let count = 0;
   const f = fixture(t, async (_key, _prompt, _images, opts) => {

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import test from 'node:test';
 import { ConfigStore } from '../src/config-store.mjs';
+import { logger } from '../src/logger.mjs';
 import { OpenAIBridgeClient } from '../src/openai-bridge.mjs';
 import { GroupOrchestrator, diffProactiveMessages } from '../src/orchestrator.mjs';
 import { createHubServer } from '../src/server.mjs';
@@ -177,6 +178,88 @@ test('multi-bubble proactive burst (Muse morning 2 messages) pushes ALL messages
   assert.match(geminiChats[0], /HLTV Top 20/);
 });
 
+for (const arrival of ['with PASS', 'before next reply', 'inserted after later turns', 'sliding window']) {
+  test(`Muse notification ${arrival} is delivered once, without re-sending the native reply or older history`, async (t) => {
+    const messages = [{ id: 'a0', role: 'assistant', content: '旧回答' }];
+    const reminder = { id: 'notice', role: 'assistant', content: '新番外更新了' };
+    let turn = 0;
+    const server = await makeMockBridgeServer({
+      onPoll: url => ({ ok: true, count: messages.length, messages: messages.slice(-Number(url.searchParams.get('max'))) }),
+      onChat: () => {
+        turn++;
+        if (turn === 2 && arrival === 'before next reply') messages.push(reminder);
+        const reply = turn === 1 ? '[PASS]' : '普通回答' + turn;
+        messages.push({ id: 'u' + turn, role: 'user', content: '群聊同步' }, { id: 'a' + turn, role: 'assistant', content: reply });
+        if (turn === 1 && (arrival === 'with PASS' || arrival === 'sliding window')) messages.push(reminder);
+        return reply;
+      },
+    });
+    t.after(() => server.close());
+    const endpoint = arrival === 'sliding window' ? `${server.baseUrl}/muse/chat?max=5` : '';
+    const muse = { qq: 3, openai_base_url: server.baseUrl, proactive_poll: { enabled: true, endpoint } };
+    const config = {
+      qq: { group_id: 1, owner_qq: 2 }, agents: { muse },
+      routing: { proactive_bot_to_bot: false, debounce_ms: 0, send_delay_min_ms: 0, send_delay_max_ms: 0 },
+    };
+    const onebot = makeFakeOneBot();
+    const orch = new GroupOrchestrator({ config, onebot, bridges: { muse: new OpenAIBridgeClient('muse', muse) }, proactiveSettleMs: 1 });
+    t.after(() => orch.stop());
+    const poll = () => orch._pollAgentProactive('muse');
+    const events = [];
+    const collect = e => {
+      if (e.message.startsWith('PROACTIVE_POLL ')) events.push(JSON.parse(e.message.slice('PROACTIVE_POLL '.length)));
+    };
+    logger.on('entry', collect);
+    t.after(() => logger.off('entry', collect));
+    await poll();
+    await orch.handleSimulatedOwnerMessage('消息一');
+    await orch.handleSimulatedOwnerMessage('消息二');
+    if (arrival === 'sliding window') await orch.handleSimulatedOwnerMessage('消息三');
+    if (arrival === 'inserted after later turns') {
+      await orch.handleSimulatedOwnerMessage('消息三');
+      await orch.handleSimulatedOwnerMessage('消息四');
+      messages.splice(3, 0, reminder);
+      messages.unshift({ id: 'old', role: 'assistant', content: '上翻加载的旧历史' });
+    }
+    await poll();
+    await poll();
+    const expected = Array.from({ length: turn - 1 }, (_, i) => '普通回答' + (i + 2));
+    assert.deepEqual(onebot.sent.map(m => m.text), [...expected, reminder.content]);
+    assert.deepEqual(orch.transcript.filter(m => m.source.includes('proactive_poll')).map(m => m.text), [reminder.content]);
+    if (arrival === 'inserted after later turns') {
+      assert.ok(events.some(e => e.stage === 'poll' && e.insertedCount === 1 && e.pendingCount === 1));
+    } else {
+      assert.ok(events.some(e => e.stage === 'after_turn' && e.pendingCount === 1 && (e.echoCount || e.passCount)));
+    }
+    assert.equal(events.filter(e => e.stage === 'captured').length, 1);
+  });
+}
+
+test('proactive diagnostics distinguish an unreadable Muse page from an empty or truncated snapshot without leaking content', async (t) => {
+  let payload = { ok: false, detail: 'extension_disconnected' };
+  const server = await makeMockBridgeServer({ onPoll: () => payload });
+  t.after(() => server.close());
+  const bridge = new OpenAIBridgeClient('muse', { openai_base_url: server.baseUrl, proactive_poll: { enabled: true } });
+  const traces = [];
+  const collect = e => { if (e.message.startsWith('PROACTIVE_READ ')) traces.push(e.message); };
+  logger.on('entry', collect);
+  t.after(() => logger.off('entry', collect));
+  for (const state of [payload, { frozen: true }, { busy: true }, { historyReady: false }, { authState: 'LOGIN_REQUIRED' }, { messages: {} }, { messages: [], threadUrl: null }]) {
+    payload = state;
+    assert.equal(await bridge.fetchProactiveSnapshot(), null);
+  }
+  payload = { messages: [], count: 0 };
+  await bridge.fetchProactiveSnapshot();
+  payload = { threadUrl: 'https://muse.ai/private-thread', count: 80, messages: [{ id: 'private-id', role: 'assistant', content: 'private-message' }] };
+  await bridge.fetchProactiveSnapshot();
+  assert.doesNotMatch(traces.join(''), /private-|127\.0\.0\.1/);
+  const reads = traces.map(line => JSON.parse(line.slice('PROACTIVE_READ '.length)));
+  assert.deepEqual(reads.map(r => r.reasonCode || r.result), ['EXTENSION_DISCONNECTED', 'TAB_FROZEN', 'BUSY', 'HISTORY_NOT_READY', 'AUTH_NOT_READY', 'INVALID_MESSAGES', 'NO_TAB', 'ok', 'ok']);
+  assert.equal(reads.at(-2).count, 0);
+  assert.equal(reads.at(-1).rows, 80);
+  assert.equal(reads.at(-1).count, 1);
+});
+
 test('Gemini [PASS] turn is never pushed by proactive poller, while subsequent proactive message IS pushed', async (t) => {
   const geminiMessages = [
     { role: 'user', content: '我们要一起睡' },
@@ -251,8 +334,8 @@ test('multi-bubble Dwell reply is not duplicated as a fake proactive message', a
     onChat: () => {
       domMessages.push({ role: 'user', content: '我们要一起睡' });
       domMessages.push({ role: 'assistant', content: '翅膀可以当，就是先提醒你一句。' });
-      domMessages.push({ role: 'assistant', content: '行啦，快把手机扣枕头边闭眼吧，晚安玛。' });
-      return '翅膀可以当，就是先提醒你一句。\n\n行啦，快把手机扣枕头边闭眼吧，晚安玛。';
+      domMessages.push({ role: 'assistant', content: '行啦，快把手机扣枕头边闭眼吧。\n\n晚安玛。' });
+      return '翅膀可以当，就是先提醒你一句。\n\n行啦，快把手机扣枕头边闭眼吧。\n\n晚安玛。';
     },
   };
   const gemSrv = await makeMockBridgeServer(geminiState);

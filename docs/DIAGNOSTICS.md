@@ -12,6 +12,16 @@
 
 Gemini 图片下载失败时，可在 Gemini 扩展及网页脚本均为当前版本、群聊空闲且已有生成图的情况下，手动诊断一次当前已绑定网页的最后一张已加载生成图。1.0.3 起须接受 `lh3.googleusercontent.com` 主机与非阻断 `webRequest` 权限：原 `lh3.google.com/gg/` 的单次 302 等重定向仅在当前扩展自身发起的精确生成图请求中观察 Location；严格验证目标为 `https://lh3.googleusercontent.com/rd-gg/` 后独立匿名读取一次，不跟随下一跳。无其他主机、浏览器下载或网络拦截权限。诊断不生成新图、不下载到文件、不发送 QQ、不返回图片数据/签名 URL。`IMAGE_READ_DIAG` 的 `FETCH_REDIRECT_OK` 和 `redirectStatus`、`targetStatus` 表明获准的一跳是否成功；无法观察或目标不合规、重复跳转、权限不足分别有固定失败分类。1.0.4 真实图片诊断发现：匿名原 `/gg/` 的 302 目标返回 403，而浏览器已有登录态读取原 `/gg/` 的 302 目标匿名读取成功（200，实际验证 WebP 字节）。1.0.5 起正常传图使用已验证策略：原 `/gg/` 使用已有登录态，不读取或导出 Cookie；目标 `/rd-gg/` 只匿名读取一次，403 直接按实际错误报告，不尝试目标登录态。`credentialedStatus` 是原图登录态 HTTP 状态（手动重定向响应可见为 0），`targetAnonymousStatus`、`targetStatus` 是目标匿名状态；不再尝试目标登录态。只有验证过图片类型和字节数才返回 `mimeType`、`bytes`；`FETCH_NETWORK` 表示没有可见 HTTP 响应。可通过本机同源 `POST /api/bridge/diagnose-image`，JSON `{}`、请求头 `X-Dwell-Action: diagnose-generated-image` 及控制台 `Origin` 发起，不接受任何 URL 或文件参数。
 
+## 主动消息漏收
+
+在当日中枢日志中按 Agent 和时间查看以下事件。诊断只记录数量和状态，不写正文、网页地址或原生消息 ID。
+
+1. `PROACTIVE_READ` 记录桥接读取。成功时，`rows` 是网页报告的消息总数（若提供），`count` 是返回并解析的非空消息数。`generating=true` 时等待下次读取。若出现 `NO_TAB`、`TAB_FROZEN`、`EXTENSION_DISCONNECTED`、`HISTORY_NOT_READY` 或 `TIMEOUT`，先检查对应标签页和桥接连接。
+2. `PROACTIVE_POLL` 的 `skipped` 会注明暂停、忙碌或等待审批等原因。首次读取、切换会话、两次记录完全没有重叠时分别记作 `baseline`、`rebaseline_url`、`rebaseline_disjoint`，不会回放历史。
+3. `after_turn` 是普通回合结束时的检查。`poll` 是定时轮询，`settle` 确认文字稳定。`count` 是新增记录数（含用户输入），`insertedCount` 是通过原生 ID 识别的中间补入条数，`passCount` 和 `echoCount` 是静默与已处理回复数。`pendingCount` 是仍待推送的条数。看到 `captured` 后，继续查 `MESSAGE_STORED` 和 `QQ_FORWARD`。
+
+Muse 只能识别返回范围内、与上次记录有重叠的新增消息。若网页恢复时提醒后面已有多轮聊天，可检查 `config.json` 的 `agents.muse.proactive_poll.endpoint` 中的 `max`（项目默认 15）。扩大范围不能补发已建立基线的历史消息。
+
 ## Muse 一键重载
 
 更新代码并重启中枢后，保持原 Muse 会话打开。确认没有未发送的草稿、附件、进行中的任务或待审批操作，再点一次「重载」。从 1.0.1 或 1.0.2 升到 1.0.3 时，扩展会在原标签页接管网页脚本，无需切换或刷新页面。
