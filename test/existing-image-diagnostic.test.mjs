@@ -15,7 +15,7 @@ async function listen(t, server) {
 
 test('Gemini manifest introduces only the approved redirect host and observational permission',()=>{
   const manifest=JSON.parse(fs.readFileSync(new URL('../src/gemini-agent-bridge/extension/manifest.json',import.meta.url),'utf8'));
-  assert.equal(manifest.version,'1.0.5');
+  assert.equal(manifest.version,'1.0.6');
   assert.deepEqual([...manifest.permissions].sort(),['alarms','scripting','storage','tabs','webRequest'].sort());
   assert.deepEqual([...manifest.host_permissions].sort(),['https://gemini.google.com/*','https://lh3.google.com/*','https://lh3.googleusercontent.com/*'].sort());
 });

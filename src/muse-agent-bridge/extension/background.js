@@ -20,7 +20,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.12';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.13';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -812,6 +812,16 @@ async function handleDaemonMessage(raw) {
           return;
         }
         throw new Error('未找到打开的 Meta Muse 标签页 (https://muse.ai/)');
+      }
+
+      if (action === 'GET_MESSAGES' && tab.frozen) {
+        sendWs({
+          type: 'RPC_RESPONSE',
+          reqId,
+          ok: true,
+          data: { frozen: true, messages: [], count: 0, threadUrl: tab.url || null },
+        });
+        return;
       }
 
       const contentPayload = { ...(payload || {}) };

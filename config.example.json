@@ -29,9 +29,9 @@
         "x-muse-chat": ""
       },
       "proactive_poll": {
-        "enabled": false,
-        "endpoint": "http://127.0.0.1:8787/v1/muse/chat?max=5",
-        "interval_ms": 20000
+        "enabled": true,
+        "endpoint": "http://127.0.0.1:8787/v1/muse/chat?max=15",
+        "interval_ms": 15000
       }
     },
     "gemini": {
@@ -44,9 +44,9 @@
       "timeout_ms": 240000,
       "extra_headers": {},
       "proactive_poll": {
-        "enabled": false,
-        "endpoint": "http://127.0.0.1:8765/v1/agent/messages?max=5",
-        "interval_ms": 20000
+        "enabled": true,
+        "endpoint": "http://127.0.0.1:8765/v1/agent/messages?max=15",
+        "interval_ms": 15000
       }
     }
   },

@@ -15,7 +15,7 @@
   if (globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_MUSE_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.12';
+  const CONTENT_VERSION = '1.0.13';
 
   const SELECTORS = {
     composerRoot: '[data-hatch-composer-root]',
@@ -1714,7 +1714,18 @@
           content: m.text,
           text: m.text,
         }));
-        sendResponse({ ok: true, messages: sliced, count: all.length, threadUrl: location.href });
+        const logEl = document.querySelector('[role="log"]');
+        const motion = logEl?.getAttribute('data-initial-history-motion');
+        sendResponse({
+          ok: true,
+          messages: sliced,
+          count: all.length,
+          threadUrl: location.href,
+          generating: isMuseGenerating(),
+          busy: Boolean(activeTaskId),
+          authState: detectAuthStateSync(),
+          historyReady: !motion || motion === 'complete',
+        });
       })().catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
       return true;
     }

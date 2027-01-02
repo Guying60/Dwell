@@ -1,3 +1,4 @@
+import { defaultProactiveEndpoint } from './config-store.mjs';
 import { logger, diagnostic } from './logger.mjs';
 import { randomUUID } from 'node:crypto';
 
@@ -620,26 +621,75 @@ export class OpenAIBridgeClient {
     }
   }
 
-  async fetchLatestAssistantMessage() {
+  resolveProactiveEndpoint() {
     const poll = this.config.proactive_poll;
-    if (!poll?.enabled || !poll.endpoint) return null;
+    if (!poll?.enabled) return '';
+    const raw = String(poll.endpoint || '').trim() || defaultProactiveEndpoint(this.agentKey, this._baseUrl());
+    if (!raw) return '';
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      if (
+        this.agentKey === 'muse' &&
+        (u.pathname.endsWith('/muse/chat') || u.pathname.endsWith('/agent/messages')) &&
+        !u.searchParams.has('target')
+      ) {
+        const chatTarget = String(this.config.extra_headers?.['x-muse-chat'] || '').trim();
+        if (chatTarget) u.searchParams.set('target', chatTarget);
+      }
+      return u.href;
+    } catch {
+      return '';
+    }
+  }
+
+  async fetchProactiveSnapshot() {
+    const endpoint = this.resolveProactiveEndpoint();
+    if (!endpoint) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const res = await fetch(poll.endpoint, { headers: this._authHeaders(), signal: controller.signal });
+      const res = await fetch(endpoint, { headers: this._authHeaders(), redirect: 'error', signal: controller.signal });
       if (!res.ok) return null;
       const data = await res.json();
-      const list = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [];
-      for (let i = list.length - 1; i >= 0; i -= 1) {
-        const item = list[i];
-        const role = String(item?.role || item?.sender || '').toLowerCase();
-        if (role === 'assistant' || role === 'model' || role === this.agentKey) {
-          const text = String(item?.content ?? item?.text ?? '').trim();
-          if (text) return text;
+      if (!Array.isArray(data) && data?.ok === false) return null;
+      if (data?.frozen === true || data?.busy === true || data?.historyReady === false) return null;
+      if (typeof data?.authState === 'string' && data.authState && data.authState !== 'READY') return null;
+
+      const list = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : null;
+      if (!list) return null;
+
+      const messages = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const rawRole = String(item.role || item.sender || '').toLowerCase();
+        const role =
+          rawRole === 'assistant' || rawRole === 'model' || rawRole === this.agentKey
+            ? 'assistant'
+            : rawRole === 'user' || rawRole === 'human'
+              ? 'user'
+              : rawRole || 'unknown';
+        const text = String(item.content ?? item.text ?? '').trim();
+        if (!text) continue;
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        messages.push({ id, role, text });
+      }
+
+      let threadUrl = null;
+      const rawUrl = typeof data?.threadUrl === 'string' ? data.threadUrl : typeof data?.tabUrl === 'string' ? data.tabUrl : '';
+      if (rawUrl) {
+        try {
+          const parsed = new URL(rawUrl);
+          parsed.hash = '';
+          threadUrl = parsed.href;
+        } catch {
+          threadUrl = rawUrl;
         }
       }
-      return null;
-    } catch (err) {
+
+      const generating = typeof data?.generating === 'boolean' ? data.generating : null;
+      return { threadUrl, generating, messages };
+    } catch {
       // Routine proactive poll failures are not logged to avoid heartbeat noise.
       return null;
     } finally {

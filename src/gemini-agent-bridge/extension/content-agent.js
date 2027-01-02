@@ -9,6 +9,7 @@
   if (globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
+  const CONTENT_VERSION = '1.0.6';
 
   const BLOCKED_RE = /(?:captcha|recaptcha|unusual traffic|verify you are human|人机验证|异常流量)/i;
   const APPROVE_ALWAYS_RE = /(?:always\s*allow|allow\s*always|remember|trust\s*always|始终允许|总是允许|永久允许|以后都允许)/i;
@@ -1206,7 +1207,7 @@
       if (diagCount++ >= 80 && !['reply_finished','reply_timeout','reply_deadline','content_done','content_error'].includes(stage)) return;
       try { chrome.runtime.sendMessage({ type: 'CONTENT_TURN_DIAGNOSTIC', taskId, stage, elapsedMs: Date.now() - receivedAt, hidden: document.hidden, focused: document.hasFocus(), ...fields }).catch(() => {}); } catch {}
     };
-    trace('content_received', { version: '1.0.5' });
+    trace('content_received', { version: CONTENT_VERSION });
     let submitAttempted = false;
     let deliveryAnchored = false;
     const releaseLock = acquireActiveTurnLock();
@@ -1445,7 +1446,7 @@
       if (!selection.source) { code(selection.code); return false; }
       if (diagnosticSelection?.nonce === nonce) { code('DIAG_STALE'); return false; }
       diagnosticSelection = {nonce,source:selection.source,page:location.href,expires:Date.now()+5000};
-      sendResponse({ok:true,nonce,instance:reloadInstance,source:selection.source,contentVersion:'1.0.5'});
+      sendResponse({ok:true,nonce,instance:reloadInstance,source:selection.source,contentVersion:CONTENT_VERSION});
       return false;
     }
 
@@ -1459,7 +1460,7 @@
           Array.from(root.querySelectorAll('button')).some(el => /remove (?:file|attachment|image)|删除附件|移除文件|移除图片/i.test(el.getAttribute('aria-label') || '')));
         const busy = Boolean(activeTaskId || isAgentGenerating() || scanApprovals().length);
         const draft = Boolean(!ready || files || readInputValue(input).replace(/[\u200b\ufeff]/g, '').trim() || findSendButton(root));
-        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: '1.0.5' });
+        sendResponse({ ok: true, protocol: 1, instance: reloadInstance, url: location.href, ready, busy, draft, contentVersion: CONTENT_VERSION });
       } catch { sendResponse({ ok: false }); }
       return false;
     }
@@ -1474,7 +1475,7 @@
     if (msg.type === 'PING_CONTENT' || msg.type === 'GET_STATUS') {
       sendResponse({
         ok: true,
-        contentVersion: '1.0.5',
+        contentVersion: CONTENT_VERSION,
         tabUrl: location.href,
         pageMode: getPageMode(),
         authState: detectAuthState(),
@@ -1502,12 +1503,20 @@
 
     if (msg.type === 'GET_MESSAGES') {
       const max = Math.max(1, Math.min(50, Number(msg.max || 10)));
-      const bubbles = collectConversationBubbles().slice(-max);
+      const bubbles = collectConversationBubbles()
+        .filter((b) => Boolean(b.text))
+        .slice(-max);
       sendResponse({
         ok: true,
         tabUrl: location.href,
         pageMode: getPageMode(),
-        messages: bubbles.map((b) => ({ role: b.role, content: b.text })),
+        generating: isAgentGenerating(),
+        busy: Boolean(activeTaskId),
+        authState: detectAuthState(),
+        messages: bubbles.map((b) => {
+          const id = (b.el?.getAttribute?.('data-message-id') || b.el?.getAttribute?.('data-response-id') || '').trim();
+          return { ...(id ? { id } : {}), role: b.role, content: b.text };
+        }),
       });
       return false;
     }

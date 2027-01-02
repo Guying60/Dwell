@@ -18,6 +18,8 @@ const LEADING_BRACKET_PASS_RE =
 const DEDUP_MSG_ID_TTL_MS = 5 * 60 * 1000;
 const DEDUP_FP_TTL_MS = 5000;
 const SELF_SENT_TTL_MS = 30000;
+const MAX_PROACTIVE_SEEN_IDS = 200;
+const DEFAULT_PROACTIVE_SETTLE_MS = 1200;
 const LATE_MEDIA_TTL_MS = 180_000;
 const LATE_MEDIA_POLL_MS = 2000;
 const MAX_LATE_MEDIA_JOBS = 6;
@@ -101,13 +103,74 @@ function sleep(ms) {
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
 }
 
+function sameProactiveMessage(a, b) {
+  return a.role === b.role && a.text === b.text && (!a.id || !b.id || a.id === b.id);
+}
+
+/**
+ * Computes strictly new messages appended since the last accepted proactive snapshot.
+ * Safely re-baselines on cold start, thread URL switches, or completely disjoint histories.
+ */
+export function diffProactiveMessages(prevState, snapshot) {
+  const curr = Array.isArray(snapshot?.messages) ? snapshot.messages : [];
+  if (!prevState?.initialized) return { action: 'baseline', newMessages: [] };
+  if (prevState.threadUrl && snapshot?.threadUrl && prevState.threadUrl !== snapshot.threadUrl) {
+    return { action: 'rebaseline_url', newMessages: [] };
+  }
+  const prev = Array.isArray(prevState.tail) ? prevState.tail : [];
+  if (curr.length === 0) return { action: 'diff', newMessages: [] };
+  if (prev.length === 0) return { action: 'diff', newMessages: curr };
+
+  // Prefer native message IDs (e.g. Meta Muse data-message-id) when present on every item.
+  const seenIds = prevState.seenIds;
+  if (seenIds?.size > 0 && curr.every((m) => Boolean(m.id))) {
+    const anchor = curr.findLastIndex((m) => seenIds.has(m.id));
+    if (anchor >= 0) {
+      return { action: 'diff', newMessages: curr.slice(anchor + 1).filter((m) => !seenIds.has(m.id)) };
+    }
+    return prev.length === 1 && curr.length === 1
+      ? { action: 'diff', newMessages: curr }
+      : { action: 'rebaseline_disjoint', newMessages: [] };
+  }
+
+  // Sequence-overlap matching for ID-less DOMs (e.g. Gemini /agent).
+  // 1. Full previous tail embedded inside curr (handles unchanged, normal appends, and upward hydration).
+  for (let start = curr.length - prev.length; start >= 0; start -= 1) {
+    if (prev.every((m, j) => sameProactiveMessage(m, curr[start + j]))) {
+      return { action: 'diff', newMessages: curr.slice(start + prev.length) };
+    }
+  }
+
+  // 2. Longest suffix of prev matching a prefix of curr (handles sliding max-N windows).
+  for (let k = Math.min(prev.length, curr.length); k >= 1; k -= 1) {
+    const offset = prev.length - k;
+    if (curr.slice(0, k).every((m, j) => sameProactiveMessage(prev[offset + j], m))) {
+      return { action: 'diff', newMessages: curr.slice(k) };
+    }
+  }
+
+  return prev.length === 1 && curr.length === 1
+    ? { action: 'diff', newMessages: curr }
+    : { action: 'rebaseline_disjoint', newMessages: [] };
+}
+
 export class GroupOrchestrator extends EventEmitter {
-  constructor({ config, onebot, bridges, transcriptPath = null, mirrorLegacyTranscript = true, mediaStore = null, approvalManager = null }) {
+  constructor({
+    config,
+    onebot,
+    bridges,
+    transcriptPath = null,
+    mirrorLegacyTranscript = true,
+    mediaStore = null,
+    approvalManager = null,
+    proactiveSettleMs = DEFAULT_PROACTIVE_SETTLE_MS,
+  }) {
     super();
     this.config = normalizeConfig(config);
     this.onebot = onebot;
     this.bridges = bridges;
     this.mediaStore = mediaStore;
+    this.proactiveSettleMs = Math.max(0, Number(proactiveSettleMs) || 0);
     this.transcriptStore = new TranscriptStore(transcriptPath, {
       getScope: () => ({ ownerQq: this.config.qq.owner_qq, groupId: this.config.qq.group_id }),
       mirrorLegacy: mirrorLegacyTranscript,
@@ -123,9 +186,11 @@ export class GroupOrchestrator extends EventEmitter {
     this.agentKeys = Object.keys(this.config.agents);
     this.unread = {};
     this.lastSeenPolledText = {};
+    this._proactiveState = {};
     this._turnQueues = {};
     this._thinkingCounts = {};
     this._deliveringCounts = {};
+    this._inTurnQueueCounts = {};
     this._activeTurnWork = 0;
     this._activeIncoming = 0;
     this._controlShutdownPending = false;
@@ -134,9 +199,11 @@ export class GroupOrchestrator extends EventEmitter {
     for (const k of this.agentKeys) {
       this.unread[k] = [];
       this.lastSeenPolledText[k] = null;
+      this._proactiveState[k] = this._createProactiveState();
       this._turnQueues[k] = Promise.resolve();
       this._thinkingCounts[k] = 0;
       this._deliveringCounts[k] = 0;
+      this._inTurnQueueCounts[k] = 0;
     }
 
     this._unreadSeq = 0;
@@ -169,6 +236,7 @@ export class GroupOrchestrator extends EventEmitter {
 
     // Proactive polling state
     this._pollTimers = [];
+    this._pollBootstrapTimers = [];
     this._pollGeneration = 0;
     this._stopped = false;
 
@@ -251,23 +319,30 @@ export class GroupOrchestrator extends EventEmitter {
   }
 
   async _handleApprovalResolved({ approval, clickedLabel, followUpReply, images, actor }) {
-    const actorText = actor === 'qq' ? 'QQ 群指令' : '控制台';
-    const doneMsg = `[授权中心] 已通过${actorText}为 ${approval.agentName} 处理 #${approval.shortId}：${clickedLabel}`;
-    this.recordSystemNotice(doneMsg, 'info');
-    if (actor !== 'qq') {
-      await this._sendHubQqNotice(approval.agent, doneMsg);
-    }
+    this._inTurnQueueCounts[approval.agent] = (this._inTurnQueueCounts[approval.agent] || 0) + 1;
+    try {
+      const actorText = actor === 'qq' ? 'QQ 群指令' : '控制台';
+      const doneMsg = `[授权中心] 已通过${actorText}为 ${approval.agentName} 处理 #${approval.shortId}：${clickedLabel}`;
+      this.recordSystemNotice(doneMsg, 'info');
+      if (actor !== 'qq') {
+        await this._sendHubQqNotice(approval.agent, doneMsg);
+      }
 
-    const cleanedFollowUp = cleanAgentReply(followUpReply, approval.agentName);
-    const hasImgs = Array.isArray(images) && images.length > 0;
-    if ((cleanedFollowUp && !isPassReply(cleanedFollowUp)) || hasImgs) {
-      await this._deliverAgentReply(approval.agent, cleanedFollowUp, {
-        source: 'approval_followup',
-        allowFollowUp: false,
-        isBotToBotTurn: false,
-        epoch: this.conversationEpoch,
-        images: hasImgs ? images : [],
-      });
+      const cleanedFollowUp = cleanAgentReply(followUpReply, approval.agentName);
+      this._recordHandledAssistantTurn(approval.agent, followUpReply, cleanedFollowUp);
+      const hasImgs = Array.isArray(images) && images.length > 0;
+      if ((cleanedFollowUp && !isPassReply(cleanedFollowUp)) || hasImgs) {
+        await this._deliverAgentReply(approval.agent, cleanedFollowUp, {
+          source: 'approval_followup',
+          allowFollowUp: false,
+          isBotToBotTurn: false,
+          epoch: this.conversationEpoch,
+          images: hasImgs ? images : [],
+        });
+      }
+      await this._syncProactiveBaselineAfterTurn(approval.agent);
+    } finally {
+      this._inTurnQueueCounts[approval.agent] = Math.max(0, (this._inTurnQueueCounts[approval.agent] || 0) - 1);
     }
   }
 
@@ -279,75 +354,262 @@ export class GroupOrchestrator extends EventEmitter {
     this.transcriptStore.replace(list);
   }
 
-  startProactivePollers() {
+  _createProactiveState() {
+    return {
+      initialized: false,
+      threadUrl: null,
+      seenIds: new Set(),
+      tail: [],
+      pendingEchoes: new Set(),
+      polling: false,
+    };
+  }
+
+  _resetProactiveState(agentKey) {
+    this.lastSeenPolledText[agentKey] = null;
+    const polling = Boolean(this._proactiveState[agentKey]?.polling);
+    this._proactiveState[agentKey] = { ...this._createProactiveState(), polling };
+    return this._proactiveState[agentKey];
+  }
+
+  _commitProactiveState(agentKey, snapshot) {
+    const state = this._proactiveState[agentKey];
+    state.initialized = true;
+    if (snapshot.threadUrl) state.threadUrl = snapshot.threadUrl;
+    state.tail = snapshot.messages.slice(-50);
+    state.pendingEchoes.clear();
+    for (const m of snapshot.messages) {
+      if (m.id) state.seenIds.add(m.id);
+    }
+    while (state.seenIds.size > MAX_PROACTIVE_SEEN_IDS) {
+      state.seenIds.delete(state.seenIds.values().next().value);
+    }
+    const lastAssistant = snapshot.messages.findLast((m) => m.role === 'assistant');
+    this.lastSeenPolledText[agentKey] = lastAssistant ? lastAssistant.text : '';
+  }
+
+  _recordHandledAssistantTurn(agentKey, rawText, cleanedText) {
+    const state = this._proactiveState[agentKey];
+    if (!state) return;
+    for (const src of [rawText, cleanedText]) {
+      const trimmed = String(src || '').trim();
+      if (!trimmed) continue;
+      state.pendingEchoes.add(trimmed);
+      for (const seg of trimmed.split(/\n{2,}/)) {
+        const part = seg.trim();
+        if (part) state.pendingEchoes.add(part);
+      }
+    }
+  }
+
+  _matchesHandledTurn(agentKey, rawText, cleanedText) {
+    if (this._matchesSelfSent(agentKey, rawText) || (cleanedText && this._matchesSelfSent(agentKey, cleanedText))) {
+      return true;
+    }
+    const echoes = this._proactiveState[agentKey].pendingEchoes;
+    return echoes.size > 0 && (echoes.has(rawText) || (Boolean(cleanedText) && echoes.has(cleanedText)));
+  }
+
+  _hasProactiveSource(agentKey) {
+    const poll = this.config.agents[agentKey]?.proactive_poll;
+    const bridge = this.bridges[agentKey];
+    return Boolean(poll?.enabled && bridge && (bridge.resolveProactiveEndpoint?.() || poll.endpoint));
+  }
+
+  async _syncProactiveBaselineAfterTurn(agentKey) {
+    if (this._stopped || this._controlShutdownPending || !this._hasProactiveSource(agentKey)) return;
+    try {
+      const snap = await this.bridges[agentKey]?.fetchProactiveSnapshot?.();
+      if (snap && snap.generating !== true) this._commitProactiveState(agentKey, snap);
+    } catch {
+      // Fallback pendingEchoes stays populated until the next poll commits.
+    }
+  }
+
+  _canRunProactivePoll(agentKey) {
+    if (this._stopped || this._controlShutdownPending || this.config.routing.paused) return false;
+    const bridge = this.bridges[agentKey];
+    if (!bridge || bridge.isBusy || bridge.isReloadingExtension) return false;
+    if (this._thinkingCounts[agentKey] > 0 || this._deliveringCounts[agentKey] > 0 || this._inTurnQueueCounts[agentKey] > 0) {
+      return false;
+    }
+    if (this._activeIncoming > 0 || this._debounceTimer) return false;
+    return !this.approvals.list().some((a) => a.agent === agentKey);
+  }
+
+  _clearPollTimers() {
     for (const t of this._pollTimers) clearInterval(t);
     this._pollTimers = [];
+    for (const t of this._pollBootstrapTimers) clearTimeout(t);
+    this._pollBootstrapTimers = [];
+  }
+
+  startProactivePollers() {
+    this._clearPollTimers();
     const gen = ++this._pollGeneration;
 
     for (const agentKey of this.agentKeys) {
-      const poll = this.config.agents[agentKey]?.proactive_poll;
-      if (!poll?.enabled || !poll.endpoint) continue;
-
-      const bridge = this.bridges[agentKey];
-      if (!bridge) continue;
-
-      if (this.lastSeenPolledText[agentKey] === null) {
-        bridge.fetchLatestAssistantMessage().then((initial) => {
-          if (gen === this._pollGeneration && this.lastSeenPolledText[agentKey] === null) {
-            this.lastSeenPolledText[agentKey] = initial;
-          }
-        });
+      if (!this._hasProactiveSource(agentKey)) {
+        this._resetProactiveState(agentKey);
+        continue;
       }
 
-      const intervalMs = Math.max(5000, poll.interval_ms || 20000);
+      const poll = this.config.agents[agentKey].proactive_poll;
+      const bridge = this.bridges[agentKey];
+      const state = this._proactiveState[agentKey];
+
+      if (!state.initialized) {
+        const bootstrap = () => {
+          if (this._stopped || gen !== this._pollGeneration || state.initialized) return;
+          bridge.fetchProactiveSnapshot?.().then((snap) => {
+            if (!this._stopped && gen === this._pollGeneration && !state.initialized && snap && snap.generating !== true) {
+              this._commitProactiveState(agentKey, snap);
+            }
+          }).catch(() => {});
+        };
+        bootstrap();
+        const retry = setTimeout(bootstrap, 3000);
+        retry.unref?.();
+        this._pollBootstrapTimers.push(retry);
+      }
+
+      const intervalMs = Math.max(5000, poll.interval_ms || 15000);
       const timer = setInterval(() => {
-        this._pollAgentProactive(agentKey).catch((err) => {
-          /* Poll failures are reflected in health; avoid repeated per-poll diagnostic noise. */
-        });
+        this._pollAgentProactive(agentKey).catch(() => {});
       }, intervalMs);
-      timer.unref();
+      timer.unref?.();
       this._pollTimers.push(timer);
     }
   }
 
+  _extractDeliverableProactive(agentKey, diff) {
+    const displayName = this.config.agents[agentKey]?.display_name;
+    const deliverable = [];
+    for (const m of diff.newMessages) {
+      if (m.role !== 'assistant') continue;
+      const cleaned = cleanAgentReply(m.text, displayName);
+      if (!cleaned || isPassReply(cleaned)) continue;
+      if (this._matchesHandledTurn(agentKey, m.text, cleaned)) continue;
+      deliverable.push({ id: m.id, raw: m.text, cleaned });
+    }
+    return deliverable;
+  }
+
   async _pollAgentProactive(agentKey) {
-    if (this._stopped || this.config.routing.paused) return;
+    if (!this._canRunProactivePoll(agentKey)) return;
     const bridge = this.bridges[agentKey];
-    if (!bridge || bridge.isBusy) return;
-    return this._withTurnWork(async () => {
-
-    const latest = await bridge.fetchLatestAssistantMessage();
-    if (!latest) return;
-    if (this.lastSeenPolledText[agentKey] === null) {
-      this.lastSeenPolledText[agentKey] = latest;
-      return;
+    let state = this._proactiveState[agentKey];
+    if (this.lastSeenPolledText[agentKey] === null && state.initialized) {
+      state = this._resetProactiveState(agentKey);
     }
-    if (latest === this.lastSeenPolledText[agentKey]) return;
+    if (state.polling) return;
+    state.polling = true;
 
-    if (this._matchesSelfSent(agentKey, latest)) {
-      this.lastSeenPolledText[agentKey] = latest;
-      return;
+    let confirmedSnap = null;
+    try {
+      const snap1 = await bridge.fetchProactiveSnapshot?.();
+      if (!snap1 || snap1.generating === true) return;
+
+      const diff1 = diffProactiveMessages(state, snap1);
+      if (diff1.action !== 'diff') {
+        this._commitProactiveState(agentKey, snap1);
+        if (diff1.action !== 'baseline') {
+          routeDiag('PROACTIVE_POLL', {
+            agent: agentKey,
+            stage: 'rebaseline',
+            reasonCode: diff1.action === 'rebaseline_url' ? 'THREAD_URL_CHANGED' : 'HISTORY_DISJOINT',
+          });
+        }
+        return;
+      }
+
+      const deliverable1 = this._extractDeliverableProactive(agentKey, diff1);
+      if (deliverable1.length === 0) {
+        if (diff1.newMessages.length > 0) this._commitProactiveState(agentKey, snap1);
+        return;
+      }
+
+      let stableSnap = snap1;
+      let stableDeliverable = deliverable1;
+      if (this.proactiveSettleMs > 0) {
+        let settled = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          await sleep(this.proactiveSettleMs);
+          if (!this._canRunProactivePoll(agentKey)) return;
+          const nextSnap = await bridge.fetchProactiveSnapshot?.();
+          if (!nextSnap || nextSnap.generating === true) return;
+          if (stableSnap.threadUrl && nextSnap.threadUrl && nextSnap.threadUrl !== stableSnap.threadUrl) return;
+          const nextDiff = diffProactiveMessages(state, nextSnap);
+          if (nextDiff.action !== 'diff') return;
+          const nextDeliverable = this._extractDeliverableProactive(agentKey, nextDiff);
+          if (nextDeliverable.length === 0) {
+            this._commitProactiveState(agentKey, nextSnap);
+            return;
+          }
+          const same =
+            nextDeliverable.length === stableDeliverable.length &&
+            nextDeliverable.every((d, i) => d.id === stableDeliverable[i].id && d.raw === stableDeliverable[i].raw);
+          stableSnap = nextSnap;
+          stableDeliverable = nextDeliverable;
+          if (same) {
+            settled = true;
+            break;
+          }
+        }
+        if (!settled) return;
+      }
+
+      confirmedSnap = stableSnap;
+    } finally {
+      state.polling = false;
     }
 
-    this.lastSeenPolledText[agentKey] = latest;
-    this.botHops = 0;
-    const displayName = this.config.agents[agentKey].display_name;
-    this.recordSystemNotice(`捕获到 ${displayName} 的主动消息，准备转发到群里`, 'info');
-    const epoch = this.conversationEpoch;
-    const result = await this._deliverAgentReply(agentKey, latest, {
-      source: 'proactive_poll',
-      allowFollowUp: true,
-      isBotToBotTurn: false,
-      epoch,
-    });
-    if (result.followUpKey) {
-      await this._runAgentTurn(result.followUpKey, {
+    if (!confirmedSnap) return;
+
+    const publishTask = this._turnQueues[agentKey].then(() => this._publishProactiveBatch(agentKey, confirmedSnap));
+    this._turnQueues[agentKey] = publishTask.catch(() => {});
+    const outcome = await publishTask;
+    if (outcome?.followUpKey && !this._stopped && !this._controlShutdownPending && !this.config.routing.paused && outcome.epoch === this.conversationEpoch) {
+      await this._runAgentTurn(outcome.followUpKey, {
         required: false,
         allowFollowUp: true,
         isBotToBotTurn: true,
-        epoch,
+        epoch: outcome.epoch,
       });
     }
+  }
+
+  async _publishProactiveBatch(agentKey, stableSnap) {
+    if (!this._canRunProactivePoll(agentKey)) return null;
+    const finalDiff = diffProactiveMessages(this._proactiveState[agentKey], stableSnap);
+    if (finalDiff.action !== 'diff') return null;
+    const finalDeliverable = this._extractDeliverableProactive(agentKey, finalDiff);
+    if (finalDeliverable.length === 0) {
+      if (finalDiff.newMessages.length > 0) this._commitProactiveState(agentKey, stableSnap);
+      return null;
+    }
+
+    return this._withTurnWork(async () => {
+      this._commitProactiveState(agentKey, stableSnap);
+      this.botHops = 0;
+      const epoch = this.conversationEpoch;
+      const displayName = this.config.agents[agentKey].display_name;
+      logger.info('orchestrator', diagnostic('PROACTIVE_POLL', { agent: agentKey, stage: 'captured', count: finalDeliverable.length }));
+      this.recordSystemNotice(
+        `捕获到 ${displayName} 的${finalDeliverable.length > 1 ? ` ${finalDeliverable.length} 条` : ''}主动消息，准备转发到群里`,
+        'info',
+      );
+      let followUpKey = null;
+      for (let i = 0; i < finalDeliverable.length; i += 1) {
+        const result = await this._deliverAgentReply(agentKey, finalDeliverable[i].cleaned, {
+          source: 'proactive_poll',
+          allowFollowUp: i === finalDeliverable.length - 1,
+          isBotToBotTurn: false,
+          epoch,
+        });
+        if (result.followUpKey) followUpKey = result.followUpKey;
+      }
+      return { followUpKey, epoch };
     });
   }
 
@@ -407,8 +669,7 @@ export class GroupOrchestrator extends EventEmitter {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
-    for (const t of this._pollTimers) clearInterval(t);
-    this._pollTimers = [];
+    this._clearPollTimers();
     this.transcriptStore.flushSync();
     if (!this._activeTurnWork) this.transcriptStore.close();
   }
@@ -438,7 +699,10 @@ export class GroupOrchestrator extends EventEmitter {
     this._cancelPendingDispatch();
     this.conversationEpoch += 1;
     this.botHops = 0;
-    for (const k of this.agentKeys) this.unread[k] = [];
+    for (const k of this.agentKeys) {
+      this.unread[k] = [];
+      this._resetProactiveState(k);
+    }
     this.seenMessageIds.clear();
     this.seenFingerprints.clear();
     this.selfSentMessageIds.clear();
@@ -464,6 +728,7 @@ export class GroupOrchestrator extends EventEmitter {
         display_name: this.config.agents[k].display_name,
         qq: this.config.agents[k].qq,
         openai_base_url: this.config.agents[k].openai_base_url,
+        proactive_poll_enabled: Boolean(this.config.agents[k].proactive_poll?.enabled),
         busy: Boolean(this.bridges[k]?.isBusy || this._thinkingCounts[k] > 0 || this._deliveringCounts[k] > 0),
         replying: this._thinkingCounts[k] > 0 || this._deliveringCounts[k] > 0,
         reloading_extension: Boolean(this.bridges[k]?.isReloadingExtension),
@@ -803,7 +1068,14 @@ export class GroupOrchestrator extends EventEmitter {
   async _runAgentTurn(agentKey, opts) {
     return this._withTurnWork(async () => {
     routeDiag('TURN_QUEUE',{agent:agentKey,stage:'queued',mode:opts.retryEntry?'retry':opts.isBotToBotTurn?'bot_to_bot':'human',queueDepth:this.unread[agentKey]?.length||0});
-    const turnTask = this._turnQueues[agentKey].then(() => this._executeSingleTurn(agentKey, opts));
+    const turnTask = this._turnQueues[agentKey].then(async () => {
+      this._inTurnQueueCounts[agentKey] += 1;
+      try {
+        return await this._executeSingleTurn(agentKey, opts);
+      } finally {
+        this._inTurnQueueCounts[agentKey] = Math.max(0, this._inTurnQueueCounts[agentKey] - 1);
+      }
+    });
     this._turnQueues[agentKey] = turnTask.catch(() => {});
     const result = await turnTask;
 
@@ -970,6 +1242,9 @@ export class GroupOrchestrator extends EventEmitter {
 
       if (this._stopped || this.config.routing.paused || epoch !== this.conversationEpoch) {
         releaseDelivering();
+        const skippedCleaned = cleanAgentReply(turnResult?.text, agentCfg.display_name);
+        this._recordHandledAssistantTurn(agentKey, turnResult?.text, skippedCleaned);
+        await this._syncProactiveBaselineAfterTurn(agentKey);
         this._updateDeliveries(tracked, agentKey, { reply: 'skipped' }, { requestId });
         this.recordSystemNotice(`${agentCfg.display_name} 回复完成，但期间群聊状态已切换，跳过发送`, 'info');
         this._emitEvent('state', this.getState());
@@ -977,10 +1252,12 @@ export class GroupOrchestrator extends EventEmitter {
       }
 
       const cleaned = cleanAgentReply(turnResult?.text, agentCfg.display_name);
+      this._recordHandledAssistantTurn(agentKey, turnResult?.text, cleaned);
       const replyImages = Array.isArray(turnResult?.images) ? turnResult.images : [];
       const lateMediaTaskId = agentKey==='muse' && (!cleaned || !isPassReply(cleaned)) && typeof bridge.pollLateMedia==='function' && /^turn_[a-z0-9]{1,12}_[a-f0-9]{8}$/.test(turnResult?.lateMediaTaskId||'') ? turnResult.lateMediaTaskId : null;
       if (isPassReply(cleaned) && replyImages.length === 0 && !lateMediaTaskId) {
         releaseDelivering();
+        await this._syncProactiveBaselineAfterTurn(agentKey);
         if (lastSeq != null) this._consumeUnread(agentKey, lastSeq);
         this._updateDeliveries(tracked, agentKey, { reply: turnResult?.needsApproval ? 'approval' : 'silent' }, { requestId });
         this.recordSystemNotice(`${agentCfg.display_name} 看完消息后选择静默 ([PASS])`, 'info');
@@ -990,7 +1267,7 @@ export class GroupOrchestrator extends EventEmitter {
 
       this._updateDeliveries(tracked, agentKey, { reply: turnResult?.needsApproval ? 'approval' : 'completed' }, { requestId });
 
-      return await this._deliverAgentReply(agentKey, cleaned, {
+      const deliveryOutcome = await this._deliverAgentReply(agentKey, cleaned, {
         source: 'orchestrator',
         allowFollowUp,
         isBotToBotTurn,
@@ -1001,6 +1278,8 @@ export class GroupOrchestrator extends EventEmitter {
         lateMediaTaskId,
         onBeforeStateEmit: releaseDelivering,
       });
+      await this._syncProactiveBaselineAfterTurn(agentKey);
+      return deliveryOutcome;
     } finally {
       if (holdingDeliver) {
         releaseDelivering();

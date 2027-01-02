@@ -29,6 +29,28 @@ function normalizeHttpUrl(raw, fieldName) {
   return str;
 }
 
+export function defaultProactiveEndpoint(agentKey, baseUrl) {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanBase) return '';
+  if (agentKey === 'muse') return `${cleanBase}/muse/chat?max=15`;
+  if (agentKey === 'gemini') return `${cleanBase}/agent/messages?max=15`;
+  return '';
+}
+
+function isBuiltinProactiveEndpoint(endpoint, baseUrl) {
+  if (!endpoint || !baseUrl) return false;
+  try {
+    const ep = new URL(endpoint);
+    const base = new URL(baseUrl);
+    if (ep.origin !== base.origin) return false;
+    const basePath = base.pathname.replace(/\/+$/, '');
+    const epPath = ep.pathname.replace(/\/+$/, '');
+    return epPath === `${basePath}/muse/chat` || epPath === `${basePath}/agent/messages`;
+  } catch {
+    return false;
+  }
+}
+
 export function writeJsonAtomicSync(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -83,11 +105,11 @@ export function normalizeConfig(raw) {
     if (!a.extra_headers || typeof a.extra_headers !== 'object') a.extra_headers = {};
     if (a.muse_cdp !== undefined) a.muse_cdp = String(a.muse_cdp).trim();
     if (!a.proactive_poll || typeof a.proactive_poll !== 'object') {
-      a.proactive_poll = { enabled: false, endpoint: '', interval_ms: 20000 };
+      a.proactive_poll = { enabled: false, endpoint: '', interval_ms: 15000 };
     } else {
       a.proactive_poll.enabled = Boolean(a.proactive_poll.enabled);
       a.proactive_poll.endpoint = String(a.proactive_poll.endpoint || '').trim();
-      a.proactive_poll.interval_ms = clampInt(a.proactive_poll.interval_ms, 5000, 3600000, 20000);
+      a.proactive_poll.interval_ms = clampInt(a.proactive_poll.interval_ms, 5000, 3600000, 15000);
     }
   }
 
@@ -176,7 +198,15 @@ export class ConfigStore {
           target.display_name = String(agentPatch.display_name).trim() || target.display_name;
         }
         if (agentPatch.qq !== undefined) target.qq = toNonNegInt(agentPatch.qq, target.qq);
-        if (validatedUrls.has(key)) target.openai_base_url = validatedUrls.get(key);
+        if (validatedUrls.has(key)) {
+          const prevBaseUrl = target.openai_base_url;
+          const nextBaseUrl = validatedUrls.get(key);
+          target.openai_base_url = nextBaseUrl;
+          const curEp = String(target.proactive_poll?.endpoint || '').trim();
+          if (!curEp || isBuiltinProactiveEndpoint(curEp, prevBaseUrl)) {
+            target.proactive_poll.endpoint = defaultProactiveEndpoint(key, nextBaseUrl);
+          }
+        }
         if (Array.isArray(agentPatch.aliases)) {
           target.aliases = agentPatch.aliases.map((s) => String(s).trim()).filter(Boolean);
         }

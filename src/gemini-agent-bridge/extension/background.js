@@ -601,6 +601,16 @@ async function handleDaemonMessage(raw) {
         throw new Error('未找到打开的 Gemini 标签页 (https://gemini.google.com/agent)');
       }
 
+      if (action === 'GET_MESSAGES' && tab.frozen) {
+        sendWs({
+          type: 'RPC_RESPONSE',
+          reqId,
+          ok: true,
+          data: { frozen: true, messages: [], tabUrl: tab.url || null, pageMode: pageModeOf(tab.url || '') },
+        });
+        return;
+      }
+
       const res = await sendToTabContent(tab.id, { type: action, ...(payload || {}) });
       if (!res || res.ok === false) {
         sendWs({ type: 'RPC_RESPONSE', reqId, ok: false, error: res?.error || `${action} 失败`, code: res?.code || null });

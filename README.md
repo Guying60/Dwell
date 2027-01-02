@@ -212,7 +212,7 @@ Dwell/
 ### 常见问题排查
 
 - **Gemini Agent 页面改版导致选择器或审批卡片失效**：可使用本地配置中的 Gemini 桥接 Token 访问 `GET http://127.0.0.1:8765/v1/agent/dom-dump` 获取页面 DOM 诊断信息，不要公开其中可能包含的隐私内容。修改扩展脚本后，在浏览器扩展管理页重新加载扩展，并刷新对应 Agent 页面（无需重新编译）。
-- **开启后台主动消息转发**：在 `config.json` 中将对应 Agent 的 `proactive_poll.enabled` 设为 `true`（Muse 默认端点 `/v1/muse/chat?max=5`，Gemini Agent 默认端点 `/v1/agent/messages?max=5`）。该功能会读取桥接页面的最新 AI 回复，请只对明确用于 QQ 群聊的会话开启。
+- **开启/关闭后台主动消息转发**：新配置默认已为 Muse 与 Gemini 开启后台主动消息捕获（可在控制台右侧「调度策略 → 推送 AI 主动消息」一键开关，或在「配置 → 高级设置」按成员分别开关，或在 `config.json` 中调整 `proactive_poll.enabled`）。中枢会自动跳过 `[PASS]`、正在生成中的流式内容和已处理的本轮回复，并在网页切换会话时静默重建基线。
 - **浏览器防休眠建议**：在浏览器性能设置中仅将 `gemini.google.com` 与 `muse.ai` 加入「始终保持活动」列表。Muse 桥接提供任务级 `TURN_DIAG` 日志，帮助定位标签页冻结、桥接心跳、输入与提交确认等阶段；仍需确保浏览器、网页登录态和 QQ 协议端可用，不保证被系统冻结的页面一定能在后台执行。
 - **消息格式**：Web 控制台渲染列表、粗体、行内代码与代码块，并对消息中的 HTML 进行转义；不会把网页模拟发言伪装成主人 QQ 的原生气泡。
 - **Gemini 生成图片**：Gemini 扩展需要 `https://lh3.google.com/*`、`https://lh3.googleusercontent.com/*` 和非阻断的 `webRequest` 权限。只读取绑定标签页的当前生成图；使用浏览器已有登录态读取原 `/gg/`（不提取或导出 Cookie），返回重定向时只观察该次扩展请求的 Location，验证目标为 `https://lh3.googleusercontent.com/rd-gg/` 后独立匿名读取一次，拒绝其他域名、路径及后续跳转。最多传输 4 张、合计 10 MiB，不使用浏览器下载权限。可查看 `IMAGE_CAPTURE` 与 `IMAGE_READ_DIAG` 日志。更新扩展后需在扩展管理页重新加载、接受新增权限并刷新 Gemini Agent 网页。

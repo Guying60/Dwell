@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.12';
-const EXPECTED_EXTENSION_VERSION = '1.0.12';
+const BRIDGE_VERSION = '1.0.13';
+const EXPECTED_EXTENSION_VERSION = '1.0.13';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;

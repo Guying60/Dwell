@@ -1471,6 +1471,16 @@ function renderControls() {
 
   // Switch / segmented / slider
   $('#proactive').checked = Boolean(r.proactive_bot_to_bot);
+  const allAgents = agentsOf();
+  const pushEnabled = allAgents.filter(([, a]) => Boolean(a.proactive_poll_enabled));
+  const pushSwitch = $('#proactivePush');
+  pushSwitch.checked = pushEnabled.length > 0;
+  pushSwitch.disabled = S.sse !== 'open' || allAgents.length === 0;
+  $('#proactivePushDesc').textContent = pushEnabled.length === 0
+    ? '未开启（原网页主动消息不会推送到这里）'
+    : pushEnabled.length === allAgents.length
+      ? `已开启：${pushEnabled.map(([, a]) => a.display_name).join('、')}`
+      : `仅开启：${pushEnabled.map(([, a]) => a.display_name).join('、')}`;
 
   const opts = [['alternate', '轮流'], ...agentsOf().map(([k, a]) => [k, a.display_name])];
   setHTML(
@@ -2017,10 +2027,10 @@ async function openSettings({ expandAdvanced = false } = {}) {
               <label class="cfg-field ${k === 'muse' ? '' : 'full'}"><span>触发别名（逗号分隔）</span><input class="field" name="agent.${esc(k)}.aliases" value="${esc((a.aliases || []).join(', '))}" /></label>
               ${
                 k === 'muse'
-                  ? `<label class="cfg-field"><span>Muse Side Chat 标题（选填）</span><input class="field" name="agent.muse.muse_chat" value="${esc(a.muse_chat || '')}" placeholder="留空走当前主聊天" /></label>
-                     <label class="cfg-check full"><input type="checkbox" name="agent.muse.proactive_poll_enabled"${a.proactive_poll_enabled ? ' checked' : ''} /><span>定时捕获 Muse 后台主动消息并转发到群里</span></label>`
+                  ? `<label class="cfg-field"><span>Muse Side Chat 标题（选填）</span><input class="field" name="agent.muse.muse_chat" value="${esc(a.muse_chat || '')}" placeholder="留空走当前主聊天" /></label>`
                   : ''
               }
+              <label class="cfg-check full"><input type="checkbox" name="agent.${esc(k)}.proactive_poll_enabled"${a.proactive_poll_enabled ? ' checked' : ''} /><span>定时捕获 ${esc(a.display_name)} 在原网页主动发送的消息并转发到群里</span></label>
             </div>`,
             )
             .join('')}
@@ -2365,10 +2375,10 @@ async function submitSettings(e) {
       qq: number(`agent.${k}.qq`),
       openai_base_url: String(fd.get(`agent.${k}.openai_base_url`) || '').trim(),
       aliases,
+      proactive_poll_enabled: fd.get(`agent.${k}.proactive_poll_enabled`) === 'on',
     };
     if (k === 'muse') {
       patch.agents[k].muse_chat = String(fd.get('agent.muse.muse_chat') || '').trim();
-      patch.agents[k].proactive_poll_enabled = fd.get('agent.muse.proactive_poll_enabled') === 'on';
     }
   }
   const btn = $('#cfgSave');
@@ -2769,6 +2779,24 @@ function bind() {
   $('#hopPlus').onclick = () => patchRouting({ max_bot_hops: (S.state?.routing?.max_bot_hops ?? 3) + 1 });
   $('#proactive').onchange = (e) =>
     patchRouting({ proactive_bot_to_bot: e.target.checked }, e.target.checked ? '已允许 AI 主动接话' : '已关闭 AI 主动接话');
+  $('#proactivePush').onchange = async (e) => {
+    const enabled = e.target.checked;
+    const allAgents = agentsOf();
+    if (!allAgents.length) return;
+    e.target.disabled = true;
+    try {
+      const res = await post('/api/config', {
+        agents: Object.fromEntries(allAgents.map(([k]) => [k, { proactive_poll_enabled: enabled }])),
+      });
+      if (res?.state) scheduleState(res.state);
+      toast(enabled ? '已开启推送 AI 主动消息' : '已关闭推送 AI 主动消息', 'ok');
+    } catch (err) {
+      e.target.checked = !enabled;
+      toast(`更新失败：${err.message}`, 'err');
+    } finally {
+      e.target.disabled = S.sse !== 'open';
+    }
+  };
   $('#debounce').oninput = paintSlider;
   $('#debounce').onchange = (e) => patchRouting({ debounce_ms: Number(e.target.value) }, `消息防抖：${$('#debounceVal').textContent}`);
   $('#exportBtn').onclick = async () => {
