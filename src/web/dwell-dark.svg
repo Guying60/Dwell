@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Dwell</title>
+  <defs>
+    <clipPath id="cl"><path d="M80 0 H176 C222 0 256 34 256 80 V176 C256 222 222 256 176 256 H80 C34 256 0 222 0 176 V80 C0 34 34 0 80 0 Z"/></clipPath>
+    <linearGradient id="fr" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#3c4661"/>
+      <stop offset="40%" stop-color="#232a3d"/>
+      <stop offset="100%" stop-color="#141824"/>
+    </linearGradient>
+    <radialGradient id="tp" cx="0.5" cy="0.04" r="0.62">
+      <stop offset="0%" stop-color="#9cbaff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sk" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#0c1738"/>
+      <stop offset="35%" stop-color="#1f4299"/>
+      <stop offset="70%" stop-color="#4778e8"/>
+      <stop offset="90%" stop-color="#f7ae5c"/>
+      <stop offset="100%" stop-color="#ffd98a"/>
+    </linearGradient>
+    <linearGradient id="mt" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fffdf2"/>
+      <stop offset="52%" stop-color="#d4e6ff" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#7aa8ff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="sn" cx="0.5" cy="0.92" r="0.56">
+      <stop offset="0%" stop-color="#fff6cf" stop-opacity="0.98"/>
+      <stop offset="46%" stop-color="#ffad45" stop-opacity="0.60"/>
+      <stop offset="100%" stop-color="#ff8c2e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sb" cx="0.5" cy="0.86" r="0.46">
+      <stop offset="0%" stop-color="#ffb64d" stop-opacity="0.44"/>
+      <stop offset="55%" stop-color="#f0892b" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#f0892b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rm" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.50"/>
+      <stop offset="22%" stop-color="#b5cbff" stop-opacity="0.24"/>
+      <stop offset="82%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#ffcf80" stop-opacity="0.26"/>
+    </linearGradient>
+    <linearGradient id="bz" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#050814" stop-opacity="0.85"/>
+      <stop offset="48%" stop-color="#9ec0ff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#ffd585" stop-opacity="0.85"/>
+    </linearGradient>
+    <clipPath id="wn"><path d="M54 208 V106 A74 74 0 0 1 202 106 V138 A70 70 0 0 1 132 208 H54 Z"/></clipPath>
+    <filter id="is" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#040814" flood-opacity="0.72"/>
+    </filter>
+    <filter id="sg" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="3.4"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#cl)">
+    <rect width="256" height="256" fill="url(#fr)"/>
+    <rect width="256" height="256" fill="url(#tp)"/>
+    <rect width="256" height="256" fill="url(#sb)"/>
+    <g clip-path="url(#wn)">
+      <rect x="44" y="24" width="168" height="194" fill="url(#sk)"/>
+      <rect x="44" y="98" width="168" height="118" fill="url(#sn)"/>
+      <path d="M44 170 Q80 150 114 164 T182 154 L214 164 V218 H44 Z" fill="#172c69" fill-opacity="0.68"/>
+      <rect x="44" y="178" width="168" height="38" fill="#101f4d"/>
+      <ellipse cx="126" cy="179" rx="58" ry="4.8" fill="#ffe6a8" fill-opacity="0.82"/>
+      <ellipse cx="126" cy="188" rx="38" ry="2.4" fill="#ffc86e" fill-opacity="0.54"/>
+      <ellipse cx="126" cy="196" rx="20" ry="1.7" fill="#ffb04a" fill-opacity="0.38"/>
+      <polygon points="80,128 182,64 83.4,132.4" fill="url(#mt)"/>
+      <circle cx="81.8" cy="130.2" r="7.5" fill="#fff5cc" fill-opacity="0.65" filter="url(#sg)"/>
+      <circle cx="81.8" cy="130.2" r="3.6" fill="#ffffff"/>
+      <circle cx="136" cy="68" r="2.2" fill="#9cd0ff" fill-opacity="0.95"/>
+      <circle cx="165" cy="95" r="1.9" fill="#e4d6ff" fill-opacity="0.9"/>
+      <path d="M54 208 V106 A74 74 0 0 1 202 106 V138 A70 70 0 0 1 132 208 H54 Z"
+            fill="none" stroke="#050a1a" stroke-opacity="0.62" stroke-width="10" filter="url(#is)"/>
+    </g>
+    <path d="M54 208 V106 A74 74 0 0 1 202 106 V138 A70 70 0 0 1 132 208 H54 Z"
+          fill="none" stroke="url(#bz)" stroke-width="3.2"/>
+    <path d="M80 1.5 H176 C221 1.5 254.5 35 254.5 80 V176 C254.5 221 221 254.5 176 254.5 H80 C35 254.5 1.5 221 1.5 176 V80 C1.5 35 35 1.5 80 1.5 Z"
+          fill="none" stroke="url(#rm)" stroke-width="3"/>
+  </g>
+</svg>

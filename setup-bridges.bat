@@ -22,7 +22,7 @@ if not exist config.json (
 
 echo.
 echo ============================================================
-echo 完成！双击 start.vbs 启动，在页面左侧「环境配置引导」按提示完成即可：
+echo 完成！双击 Dwell.exe（或 start.vbs）启动，在页面左侧「环境配置引导」按提示完成即可：
 echo 1. 主浏览器加载 Meta Muse 扩展：%~dp0src\muse-agent-bridge\extension
 echo 2. 主浏览器加载 Gemini Agent 扩展：%~dp0src\gemini-agent-bridge\extension
 echo 3. 保持 https://muse.ai/ 与 https://gemini.google.com/agent 标签页打开

@@ -4,12 +4,26 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#0b0c0e" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <title>Dwell · QQ 群聊中枢</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
+  <link id="faviconSvg" rel="icon" href="/favicon.svg?v=dwell3" type="image/svg+xml" sizes="any" />
+  <link id="faviconPng" rel="icon" href="/favicon-32.png?v=dwell3" type="image/png" sizes="32x32" />
+  <link rel="icon" href="/favicon.ico?v=dwell3" sizes="16x16 24x24 32x32 48x48" />
+  <link rel="shortcut icon" href="/favicon.ico?v=dwell3" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=dwell3" sizes="180x180" />
+  <link rel="manifest" href="/manifest.webmanifest?v=dwell3" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/history-search.css" />
   <script>
-    try { document.documentElement.dataset.theme = localStorage.getItem('hub-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch {}
+    try {
+      var t = localStorage.getItem('hub-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.dataset.theme = t;
+      var fs = document.getElementById('faviconSvg');
+      var fp = document.getElementById('faviconPng');
+      if (fs) fs.href = (t === 'dark' ? '/favicon-night.svg' : '/favicon-day.svg') + '?v=dwell3';
+      if (fp) fp.href = (t === 'dark' ? '/favicon-32-dark.png' : '/favicon-32.png') + '?v=dwell3';
+    } catch {}
   </script>
 </head>
 <body>
@@ -17,7 +31,7 @@
     <!-- ───────────── Left rail: brand · members · links ───────────── -->
     <aside class="rail rail-left docked" id="railLeft">
       <div class="brand">
-        <img class="brand-mark" src="/dwell.svg" alt="" width="30" height="30" />
+        <img class="brand-mark" data-dwell-logo src="/dwell.svg" alt="" width="30" height="30" />
         <svg class="brand-title" role="img" aria-label="Dwell" viewBox="0 0 520 152" width="62" height="18"><use href="/wordmark.svg#wordmark"/></svg>
         <button class="icon-btn only-narrow" data-close title="关闭"></button>
       </div>
@@ -56,7 +70,7 @@
     <main class="chat">
       <header class="chat-head">
         <button class="icon-btn" id="openLeft" aria-controls="railLeft" aria-label="成员与连接" title="成员与连接"></button>
-        <img class="mobile-mark" src="/dwell.svg" alt="Dwell" width="29" height="29" />
+        <img class="mobile-mark" data-dwell-logo src="/dwell.svg" alt="Dwell" width="29" height="29" />
         <div class="chat-title">
           <div class="t1">三人小群</div>
           <div class="t2" id="chatSub">正在连接中枢…</div>
@@ -204,7 +218,7 @@
     <div class="modal settings-modal">
       <aside class="st-sidebar" aria-label="设置导航">
         <div class="st-brand">
-          <h3><img src="/dwell.svg" alt="Dwell" width="28" height="28" />设置</h3>
+          <h3><img data-dwell-logo src="/dwell.svg" alt="Dwell" width="28" height="28" />设置</h3>
           <button type="button" class="icon-btn only-st-narrow" id="settingsCloseNarrow" title="关闭"></button>
         </div>
         <nav class="st-nav" id="settingsNav"></nav>

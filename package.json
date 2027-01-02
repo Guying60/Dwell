@@ -6,7 +6,8 @@
   "description": "Lightweight glue orchestrator connecting 2 LuckyLilliaBot (OneBot v11) QQ bots with Meta Muse & Gemini Web OpenAI-compatible bridges in a 3-way QQ group.",
   "scripts": {
     "start": "node hub.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "build:launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-launcher.ps1"
   },
   "engines": {
     "node": ">=22.13.0"

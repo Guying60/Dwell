@@ -133,7 +133,7 @@ cd Dwell
 npm start
 ```
 
-- **Windows 静默启动**：直接双击仓库根目录的 `start.vbs`，将在后台无黑窗启动中枢并常驻右下角系统托盘，同时自动打开浏览器控制台 `http://127.0.0.1:18765`。
+- **Windows 原生启动器（推荐）**：直接双击仓库根目录的 `Dwell.exe`（内置高分辨率 Dwell 图标、环境检测、启动过渡卡片、单实例窗口聚焦、独立应用窗口与原生系统托盘；也支持右键托盘或在「设置 → 常规」一键创建桌面与开始菜单快捷方式）。如需兼容旧入口，仍可双击 `start.vbs`（会自动拉起 `Dwell.exe`）。重新编译启动器可执行 `npm run build:launcher`（直接调用 Windows 内置 `.NET Framework` `csc.exe`，无需额外 SDK）。
 - 首次启动会自动根据 `config.example.json` 生成本地 `config.json`（已被 `.gitignore` 忽略，不会提交到仓库），并在后台准备本地桥接。
 
 ### 3. 完成环境配置引导
@@ -162,9 +162,11 @@ npm start
 
 ```text
 Dwell/
+├── Dwell.exe                     # Windows 原生启动器与系统托盘宿主（零依赖编译）
 ├── hub.mjs                       # 主进程入口、托盘与优雅退出编排
 ├── config.example.json           # 配置模板（启动时自动复制为本地 config.json）
-├── start.vbs                     # Windows 静默启动脚本
+├── start.vbs                     # Windows 兼容启动脚本（自动转发至 Dwell.exe）
+├── scripts/build-launcher.ps1    # 基于 Windows 内置 csc.exe 重新编译 Dwell.exe
 ├── llbot-configs/                # LuckyLilliaBot Docker Compose 编排与接入文档
 ├── src/
 │   ├── config-store.mjs          # 配置加载、归一化校验与原子持久化
@@ -183,7 +185,9 @@ Dwell/
 │   ├── transcript-store.mjs      # SQLite 持久历史与有界分页
 │   ├── server.mjs                # HTTP / 静态资源 / 紧凑 SSE / WS Upgrade 传输层
 │   ├── logger.mjs                # 异步落盘日志器与按天自动轮转清理
-│   ├── autostart.mjs             # Windows 开机自启注册表管理
+│   ├── autostart.mjs             # Windows 开机自启注册表管理（优先 Dwell.exe --silent）
+│   ├── shortcuts.mjs             # Windows 桌面 / 开始菜单快捷方式管理
+│   ├── launcher/DwellLauncher.cs # Dwell.exe 原生启动器与系统托盘源码
 │   └── web/                      # 零构建响应式 Web 控制台（桌面端 / 移动端）
 └── test/                         # 基于 node:test 的自动化测试套件
 ```

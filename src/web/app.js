@@ -209,6 +209,8 @@ const S = {
   incoming: [],
   failedAvatars: new Set(),
   avatarBusy: false,
+  shortcuts: null,
+  shortcutBusy: false,
   settingsTab: 'general',
   settingsBase: null,
   settingsDraft: null,
@@ -2010,10 +2012,19 @@ async function patchRouting(patch, okText) {
 }
 
 function setTheme(theme, remember = true) {
+  const dark = theme === 'dark';
   document.documentElement.dataset.theme = theme;
   if (remember) preference('hub-theme', theme);
-  $('#themeBtn').innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
-  $('#themeBtn').title = theme === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+  $('#themeBtn').innerHTML = icon(dark ? 'sun' : 'moon');
+  $('#themeBtn').title = dark ? '切换到浅色主题' : '切换到深色主题';
+  const logoSrc = (dark ? '/dwell-dark.svg' : '/dwell.svg') + '?v=dwell3';
+  document.querySelectorAll('[data-dwell-logo]').forEach((img) => {
+    if (img.getAttribute('src') !== logoSrc) img.setAttribute('src', logoSrc);
+  });
+  const favSvg = $('#faviconSvg');
+  if (favSvg) favSvg.setAttribute('href', (dark ? '/favicon-night.svg' : '/favicon-day.svg') + '?v=dwell3');
+  const favPng = $('#faviconPng');
+  if (favPng) favPng.setAttribute('href', (dark ? '/favicon-32-dark.png' : '/favicon-32.png') + '?v=dwell3');
 }
 
 /* ─────────────────────────── Unified Settings Center ─────────────────────────── */
@@ -2225,6 +2236,35 @@ function renderGeneralPane() {
           <span class="switch"><input type="checkbox" name="autostart"${d.autostart ? ' checked' : ''} /><span class="knob"></span></span>
         </label>
       </section>` : ''}
+    ${S.shortcuts?.supported ? (() => {
+      const sc = S.shortcuts;
+      const dOk = Boolean(sc.desktop?.exists && sc.desktop?.valid);
+      const sOk = Boolean(sc.startMenu?.exists && sc.startMenu?.valid);
+      const bothOk = dOk && sOk;
+      const anyExists = Boolean(sc.desktop?.exists || sc.startMenu?.exists);
+      const summary = bothOk
+        ? '桌面与开始菜单快捷方式均已就绪，可直接固定到任务栏'
+        : dOk
+          ? '已创建桌面快捷方式，可一键补全开始菜单入口'
+          : sOk
+            ? '已创建开始菜单快捷方式，可一键补全桌面入口'
+            : anyExists
+              ? '检测到旧路径快捷方式，点击即可刷新为当前 Dwell 图标与入口'
+              : '一键在桌面与开始菜单创建带 Dwell 图标的原生启动入口';
+      return `
+      <section class="st-card">
+        <div class="cfg-start cfg-shortcut-row">
+          <span class="cfg-start-left">
+            ${icon('ext')}
+            <span><b>桌面与开始菜单快捷方式</b><small>${esc(summary)}</small></span>
+          </span>
+          <span class="cfg-shortcut-acts">
+            <button type="button" class="btn sm primary" data-shortcut-action="install"${S.shortcutBusy ? ' disabled' : ''}>${bothOk ? '刷新图标' : anyExists ? '更新快捷方式' : '一键创建'}</button>
+            ${anyExists ? `<button type="button" class="btn sm" data-shortcut-action="uninstall"${S.shortcutBusy ? ' disabled' : ''}>移除</button>` : ''}
+          </span>
+        </div>
+      </section>`;
+    })() : ''}
     <section class="st-card" id="generalMembersOverview">${renderGeneralMembersOverviewHtml()}</section>`;
 }
 
@@ -2623,13 +2663,18 @@ async function loadSettingsConfig() {
   S.settingsConfigLoading = true;
   S.settingsConfigError = null;
   try {
-    const res = await fetch('/api/config');
+    const [res, scRes] = await Promise.all([
+      fetch('/api/config'),
+      fetch('/api/shortcuts').catch(() => null),
+    ]);
     if (!res.ok) {
-      const hint = res.status === 404 ? '后端仍是旧版进程，请退出旧进程后重新双击 start.vbs' : `HTTP ${res.status}`;
+      const hint = res.status === 404 ? '后端仍是旧版进程，请退出旧进程后重新双击 Dwell.exe（或 start.vbs）' : `HTTP ${res.status}`;
       throw new Error(hint);
     }
     const cfg = await res.json();
+    const scData = scRes && scRes.ok ? await scRes.json().catch(() => null) : null;
     if ($('#settingsModal').hidden) return;
+    if (scData?.ok) S.shortcuts = scData;
     S.settingsBase = toSettingsDraft(cfg);
     if (!S.settingsDraft) S.settingsDraft = cloneDraft(S.settingsBase);
     else S.settingsDraft.qq.llbot_auto_recover = S.settingsBase.qq.llbot_auto_recover;
@@ -3227,8 +3272,25 @@ function bind() {
 
   // Delegated clicks
   document.addEventListener('click', (e) => {
-    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry-message],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-open-member],[data-settings-tab],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],[data-reload-extension],#avatarDropZone,#setupRefresh,#logCopy,#settingsRetryCfg,#logLevelSeg button,#firstSeg button');
+    const t = e.target.closest('[data-insert],[data-send],[data-copy],[data-copy-text],[data-call],[data-setup-ui],[data-setup-action],[data-ping],[data-retry-message],[data-rm-img],[data-zoom],[data-approval-respond],[data-approval-refresh],[data-open-member],[data-settings-tab],[data-avatar-mode],[data-avatar-refresh],[data-avatar-clear],[data-reload-extension],[data-shortcut-action],#avatarDropZone,#setupRefresh,#logCopy,#settingsRetryCfg,#logLevelSeg button,#firstSeg button');
     if (!t) return;
+    if (t.dataset.shortcutAction) {
+      const action = t.dataset.shortcutAction;
+      if (S.shortcutBusy) return;
+      S.shortcutBusy = true;
+      renderGeneralPane();
+      post('/api/shortcuts', { action }, { 'X-Dwell-Action': 'shortcuts' })
+        .then((r) => {
+          if (r?.ok) S.shortcuts = r;
+          toast(action === 'install' ? '已创建桌面与开始菜单快捷方式' : '已移除快捷方式', 'ok', 2800);
+        })
+        .catch((err) => toast(`快捷方式操作失败：${err.message}`, 'err', 4000))
+        .finally(() => {
+          S.shortcutBusy = false;
+          if (!$('#settingsModal').hidden && S.settingsTab === 'general') renderGeneralPane();
+        });
+      return;
+    }
     if (t.dataset.openMember) {
       openSettings(`member:${t.dataset.openMember}`);
       return;

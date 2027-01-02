@@ -5,6 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAutoStartEnabled, isAutoStartSupported, setAutoStartEnabled } from './autostart.mjs';
+import { getShortcutsStatus, installShortcuts, uninstallShortcuts } from './shortcuts.mjs';
 import { AvatarStore, isValidQqNumber } from './avatar-store.mjs';
 import { ConfigStore } from './config-store.mjs';
 import { streamHistoryExport } from './history-export.mjs';
@@ -32,6 +33,9 @@ const MIME_TYPES = {
   '.js': 'text/javascript; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
 function isLoopbackAddress(addr) {
@@ -595,6 +599,31 @@ export function createHubServer({
         enabled: await getAutoStartEnabled(),
       });
       return;
+    }
+
+    if (method === 'GET' && pathname === '/api/shortcuts') {
+      sendJson(res, 200, await getShortcutsStatus(rootDir));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/shortcuts') {
+      if (!isLocalActionRequest(req, 'shortcuts')) throw new HttpError(403, '仅允许本机同源控制台管理快捷方式');
+      const body = await readActionBody(req);
+      const action = body?.action;
+      if (action === 'install') {
+        const result = await installShortcuts(rootDir, {
+          desktop: body.desktop !== false,
+          startMenu: body.startMenu !== false,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+      if (action === 'uninstall') {
+        const result = await uninstallShortcuts(rootDir);
+        sendJson(res, 200, result);
+        return;
+      }
+      throw new HttpError(400, 'Unknown shortcut action');
     }
 
     if (method === 'GET' && pathname === '/api/config') {

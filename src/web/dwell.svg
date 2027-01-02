@@ -1,21 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <title>Dwell</title>
   <defs>
-    <radialGradient id="night" cx=".53" cy=".56" r=".72">
-      <stop stop-color="#202c50"/>
-      <stop offset="1" stop-color="#070d22"/>
-    </radialGradient>
-    <radialGradient id="glow">
-      <stop stop-color="#ffad21" stop-opacity=".62"/>
-      <stop offset=".44" stop-color="#ff9820" stop-opacity=".23"/>
-      <stop offset="1" stop-color="#ff9820" stop-opacity="0"/>
-    </radialGradient>
+    <clipPath id="cl"><path d="M80 0 H176 C222 0 256 34 256 80 V176 C256 222 222 256 176 256 H80 C34 256 0 222 0 176 V80 C0 34 34 0 80 0 Z"/></clipPath>
+    <linearGradient id="fr" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="56%" stop-color="#f3f4f8"/>
+      <stop offset="100%" stop-color="#dce1eb"/>
+    </linearGradient>
+    <linearGradient id="sk" x1="0.4" y1="0" x2="0.6" y2="1">
+      <stop offset="0%" stop-color="#2b7be9"/>
+      <stop offset="48%" stop-color="#60b3ff"/>
+      <stop offset="80%" stop-color="#bae2ff"/>
+      <stop offset="100%" stop-color="#eef8ff"/>
+    </linearGradient>
+    <linearGradient id="sea" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#3a90eb"/>
+      <stop offset="100%" stop-color="#1f5fb8"/>
+    </linearGradient>
+    <linearGradient id="ct" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rc" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#123a7a" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#123a7a" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="rm" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#bcc4d4" stop-opacity="0.85"/>
+    </linearGradient>
+    <clipPath id="wn"><path d="M54 208 V106 A74 74 0 0 1 202 106 V138 A70 70 0 0 1 132 208 H54 Z"/></clipPath>
+    <filter id="is" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#13346e" flood-opacity="0.45"/>
+    </filter>
   </defs>
-  <rect width="100" height="100" rx="26" fill="url(#night)"/>
-  <g id="house">
-    <path d="M21 76V39q0-4 3.6-6.4l21-14q4.4-2.94 8.8 0l21 14Q79 35 79 39v18a25 25 0 0 1-25 25H27q-6 0-6-6ZM36.5 82V53a13.5 13.5 0 0 1 27 0v27.13"
-          stroke="#fff6e2" stroke-width="5.4" fill="none"/>
-    <circle cx="55" cy="63" r="12" fill="url(#glow)"/>
-    <circle cx="55" cy="63" r="3.55" fill="#ffb82e"/>
+  <g clip-path="url(#cl)">
+    <rect width="256" height="256" fill="url(#fr)"/>
+    <g clip-path="url(#wn)">
+      <rect x="44" y="24" width="168" height="194" fill="url(#sk)"/>
+      <polygon points="178,66 76,132 180.5,69.5" fill="url(#ct)"/>
+      <circle cx="179" cy="67.8" r="2.2" fill="#ffffff"/>
+      <path d="M44 166 Q66 146 92 156 Q110 138 138 150 Q162 138 186 154 Q200 148 214 160 V182 H44 Z" fill="#ffffff" fill-opacity="0.88"/>
+      <path d="M44 172 Q82 158 118 168 Q154 156 214 168 V184 H44 Z" fill="#d9eeff" fill-opacity="0.72"/>
+      <rect x="44" y="176" width="168" height="40" fill="url(#sea)"/>
+      <ellipse cx="122" cy="180" rx="54" ry="4" fill="#ffffff" fill-opacity="0.78"/>
+      <ellipse cx="122" cy="189" rx="34" ry="2.2" fill="#e0f4ff" fill-opacity="0.58"/>
+      <ellipse cx="122" cy="196" rx="18" ry="1.5" fill="#ccebff" fill-opacity="0.42"/>
+      <path d="M54 208 V106 A74 74 0 0 1 202 106 V138 A70 70 0 0 1 132 208 H54 Z"
+            fill="none" stroke="#153c7d" stroke-opacity="0.44" stroke-width="9" filter="url(#is)"/>
+    </g>
+    <path d="M54 208 V106 A74 74 0 0 1 202 106 V138 A70 70 0 0 1 132 208 H54 Z"
+          fill="none" stroke="url(#rc)" stroke-width="3"/>
+    <path d="M58 210 H132 A72 72 0 0 0 202 150"
+          fill="none" stroke="#ffffff" stroke-opacity="0.96" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M80 1.5 H176 C221 1.5 254.5 35 254.5 80 V176 C254.5 221 221 254.5 176 254.5 H80 C35 254.5 1.5 221 1.5 176 V80 C1.5 35 35 1.5 80 1.5 Z"
+          fill="none" stroke="url(#rm)" stroke-width="3"/>
   </g>
 </svg>

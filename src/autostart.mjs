@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -10,6 +11,15 @@ const LEGACY_VALUE_NAME = 'QQAgentHub';
 
 export function isAutoStartSupported() {
   return process.platform === 'win32';
+}
+
+export function buildAutoStartCommand(rootDir) {
+  const exePath = path.join(rootDir, 'Dwell.exe');
+  if (fs.existsSync(exePath)) {
+    return `"${exePath}" --silent`;
+  }
+  const vbsPath = path.join(rootDir, 'start.vbs');
+  return `wscript.exe "${vbsPath}"`;
 }
 
 export async function getAutoStartEnabled() {
@@ -26,8 +36,7 @@ export async function getAutoStartEnabled() {
 export async function setAutoStartEnabled(enabled, rootDir) {
   if (!isAutoStartSupported()) return false;
   if (enabled) {
-    const vbsPath = path.join(rootDir, 'start.vbs');
-    const cmd = `wscript.exe "${vbsPath}"`;
+    const cmd = buildAutoStartCommand(rootDir);
     try {
       await execFileAsync(
         'reg.exe',

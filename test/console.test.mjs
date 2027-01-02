@@ -25,13 +25,18 @@ async function fixture(t) {
 
 test('dashboard assets revalidate with ETag and public APIs stay uncached', async (t) => {
   const { url } = await fixture(t);
-  const assets = ['/', '/app.js', '/markdown.js', '/styles.css', '/favicon.svg', '/dwell.svg',
-    '/wordmark.svg', '/rooftop-day.webp', '/rooftop-night.webp', '/gemini.webp', '/muse.webp'];
+  const assets = ['/', '/app.js', '/markdown.js', '/styles.css', '/favicon.svg', '/favicon-day.svg', '/favicon-night.svg',
+    '/favicon.ico', '/favicon-32.png', '/favicon-32-dark.png', '/apple-touch-icon.png',
+    '/icon-192.png', '/icon-192-dark.png', '/icon-512.png', '/manifest.webmanifest',
+    '/dwell.svg', '/dwell-dark.svg', '/wordmark.svg', '/rooftop-day.webp', '/rooftop-night.webp', '/gemini.webp', '/muse.webp'];
   for (const asset of assets) {
     const first = await fetch(url + asset);
     assert.equal(first.status, 200, asset);
     if (asset.endsWith('.webp')) assert.equal(first.headers.get('content-type'), 'image/webp');
     if (asset.endsWith('.svg')) assert.equal(first.headers.get('content-type'), 'image/svg+xml');
+    if (asset.endsWith('.png')) assert.equal(first.headers.get('content-type'), 'image/png');
+    if (asset.endsWith('.ico')) assert.equal(first.headers.get('content-type'), 'image/x-icon');
+    if (asset.endsWith('.webmanifest')) assert.equal(first.headers.get('content-type'), 'application/manifest+json; charset=utf-8');
     const etag = first.headers.get('etag');
     assert.ok(etag);
     assert.ok((await first.arrayBuffer()).byteLength);
