@@ -233,9 +233,14 @@ export function createHubServer({
     if (!record || record.action !== action || record.origin !== req.headers.origin ||
         record.ownerQq !== cfg.qq.owner_qq || record.groupId !== cfg.qq.group_id) fail(409, 'CHALLENGE_STALE_OR_MISMATCH', '确认已失效、已使用或归属变化，请重新确认');
     controlChallenges.delete(body.challenge);
-    const blocker = actionBlocker(action);
-    if (blocker) fail(409, 'CONTROL_BUSY', blocker);
-    logger.info('http', diagnostic('CONTROL_ACTION', { httpRequestId: req.trace?.id, action, stage: 'confirmed' }));
+    if (action === 'shutdown' && record.force === true) {
+      if (shutdownRequested) fail(409, 'CONTROL_BUSY', '中枢正在关闭');
+    } else {
+      const blocker = actionBlocker(action);
+      if (blocker) fail(409, 'CONTROL_BUSY', blocker);
+    }
+    logger.info('http', diagnostic('CONTROL_ACTION', { httpRequestId: req.trace?.id, action, force: record.force ? true : undefined, stage: 'confirmed' }));
+    return record;
   }
   const avatars = avatarStore || new AvatarStore(null);
   const sseClients = new Map(); // res -> { compact: boolean, keepAlive: Timeout }
@@ -864,11 +869,20 @@ export function createHubServer({
     if (method === 'POST' && pathname === '/api/control/confirm') {
       if (!isLocalActionRequest(req, 'control-confirm')) throw new HttpError(403, '仅允许本机同源控制台确认操作');
       const body = await readActionBody(req);
-      if (!exactKeys(body, ['action','scope']) || !controlActions.has(body.action) || !exactKeys(body.scope, ['ownerQq','groupId'])) throw new HttpError(400, '无效确认请求');
+      const hasForce = body && typeof body === 'object' && Object.hasOwn(body, 'force');
+      const validShape = hasForce
+        ? exactKeys(body, ['action','scope','force']) && body.action === 'shutdown' && typeof body.force === 'boolean'
+        : exactKeys(body, ['action','scope']);
+      if (!validShape || !controlActions.has(body.action) || !exactKeys(body.scope, ['ownerQq','groupId'])) throw new HttpError(400, '无效确认请求');
       validateSimulationScope(body.scope, cfg);
       if (body.action === 'shutdown' && !onShutdown) throw new HttpError(409, '当前中枢不支持网页退出');
-      const blocker = actionBlocker(body.action);
-      if (blocker) throw new HttpError(409, blocker);
+      const force = body.action === 'shutdown' && body.force === true;
+      if (force) {
+        if (shutdownRequested) throw new HttpError(409, '中枢正在关闭');
+      } else {
+        const blocker = actionBlocker(body.action);
+        if (blocker) throw new HttpError(409, blocker);
+      }
       pruneChallenges();
       for (const [token, record] of controlChallenges) {
         if (record.action === body.action && record.origin === req.headers.origin &&
@@ -876,9 +890,9 @@ export function createHubServer({
       }
       if (controlChallenges.size >= 32) throw new HttpError(409, '确认请求过多，请稍后重新确认');
       const challenge = randomUUID();
-      controlChallenges.set(challenge, { action: body.action, origin: req.headers.origin, ownerQq: cfg.qq.owner_qq,
+      controlChallenges.set(challenge, { action: body.action, force, origin: req.headers.origin, ownerQq: cfg.qq.owner_qq,
         groupId: cfg.qq.group_id, expires: controlNow() + CONTROL_TTL });
-      trace('CONTROL_ACTION', { action: body.action, stage: 'challenge_issued' }, 'info');
+      trace('CONTROL_ACTION', { action: body.action, force: force || undefined, stage: 'challenge_issued' }, 'info');
       sendJson(res, 200, { ok: true, challenge });
       return;
     }
@@ -914,11 +928,11 @@ export function createHubServer({
 
     if (method === 'POST' && pathname === '/api/shutdown' && onShutdown) {
       const body = await readActionBody(req);
-      requireControl(req, 'shutdown', body, ['challenge']);
+      const record = requireControl(req, 'shutdown', body, ['challenge']);
       shutdownRequested = true;
       controlChallenges.clear();
       orchestrator.beginControlledShutdown?.();
-      trace('CONTROL_ACTION', { action: 'shutdown', stage: 'completed' }, 'info');
+      trace('CONTROL_ACTION', { action: 'shutdown', force: record.force ? true : undefined, stage: 'completed' }, 'info');
       sendJson(res, 200, { ok: true });
       setTimeout(onShutdown, 120);
       return;

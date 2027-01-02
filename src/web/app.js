@@ -255,7 +255,11 @@ async function post(url, data, headers = {}) {
   });
   let body = {};
   try { body = await res.json(); } catch {}
-  if (!res.ok || body.ok === false) throw new Error(body.error || `HTTP ${res.status}`);
+  if (!res.ok || body.ok === false) {
+    const err = new Error(body.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return body;
 }
 
@@ -2117,12 +2121,10 @@ function renderGeneralPane() {
     return;
   }
   const d = S.settingsDraft;
-  const modeText = S.state?.qq?.napcat_mode === 'forward_ws' ? '正向 WebSocket' : '反向 WebSocket';
   body.innerHTML = `
     <section class="st-card">
       <div class="st-card-head">
         <div class="st-card-title">${icon('message')}QQ 群聊</div>
-        <span class="st-card-sub">${modeText}</span>
       </div>
       <div class="cfg-grid">
         <label class="cfg-field full">
@@ -3332,7 +3334,7 @@ function bind() {
       if (result.cancelled) return;
       if (action === 'clear') toast('已清空聊天记录', 'ok'); // Let the authoritative versioned SSE snapshot clear the view.
       else if (action === 'reset') toast('已重置互聊轮数与未读队列', 'ok');
-      else toast('已确认关闭中枢与本地桥接，可关闭此标签页', 'warn', 6000);
+      else toast(result.forced ? '已强制关闭中枢与本地桥接，可关闭此标签页' : '已确认关闭中枢与本地桥接，可关闭此标签页', 'warn', 6000);
     } catch(err) { toast(`操作未执行：${err.message}`, 'warn', 6000); }
     finally { dangerousActionPending = false; buttons.forEach(b => { b.disabled = false; }); }
   };

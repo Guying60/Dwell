@@ -142,3 +142,24 @@ test('owner reset requires first command then same source/group confirmation, do
   await qq('/reset confirm');
   assert.match(orch.transcript.at(-1).text,/请先发送/);
 });
+
+test('explicit force shutdown bypasses busy/approval blockers while force is rejected for clear/reset or invalid types',async t=>{
+  const f=await fixture(t);
+  f.bridges.muse.isBusy=true;
+  f.orch.approvals.list=()=>[{id:'fixture'}];
+  // Normal shutdown is blocked (409) with task reason
+  const blocked=await f.confirm('shutdown');
+  assert.equal(blocked.status,409);
+  assert.match((await blocked.json()).error,/正在处理|授权/);
+  // Force is strictly rejected for clear/reset and non-boolean values
+  assert.equal((await f.confirm('clear',{force:true})).status,400);
+  assert.equal((await f.confirm('reset',{force:true})).status,400);
+  assert.equal((await f.confirm('shutdown',{force:'yes'})).status,400);
+  // Explicit force=true shutdown issues challenge and executes even while busy
+  const forceToken=await token(await f.confirm('shutdown',{force:true}));
+  assert.equal((await f.run('shutdown',forceToken)).status,200);
+  // Duplicate shutdown after already shutting down is still rejected
+  assert.equal((await f.confirm('shutdown',{force:true})).status,409);
+  await new Promise(r=>setTimeout(r,180));
+  assert.equal(f.shutdowns(),1);
+});
