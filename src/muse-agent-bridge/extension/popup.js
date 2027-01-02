@@ -21,6 +21,10 @@ function renderStatus(st) {
   $('tabInfo').textContent = lines.join('\n');
   $('tabInfo').style.whiteSpace = 'pre-line';
 
+  $('nativeFocusEnabled').checked = st.nativeFocusEnabled !== false;
+  const focus = st.nativeFocus?.status;
+  const focusText = {active:'任务中：原生焦点模拟开启',foreground:'前台任务：无需开启',occupied:'原标签已有调试会话，未接管',unavailable:'原生焦点模拟不可用，本轮保留原流程',cleanup_failed:'调试会话结束未确认，请关闭浏览器调试提示条',idle:'空闲：未使用调试会话'};
+  $('focusStatus').textContent = st.nativeFocusEnabled === false ? '已停用焦点模拟' : (focusText[focus] || '等待任务，仅 Muse 标签使用');
   if (st.config) {
     $('enabled').checked = Boolean(st.config.enabled);
     $('wsUrl').value = st.config.wsUrl || '';
@@ -32,6 +36,14 @@ async function refresh() {
   const st = await chrome.runtime.sendMessage({ type: 'POPUP_GET_STATUS' });
   renderStatus(st);
 }
+
+$('nativeFocusEnabled').addEventListener('change', async () => {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'POPUP_NATIVE_FOCUS', enabled: $('nativeFocusEnabled').checked });
+    if (!res?.ok) throw new Error('设置未保存');
+    renderStatus(res.status);
+  } catch { showMsg('焦点模拟设置未保存', true); await refresh(); }
+});
 
 $('saveBtn').addEventListener('click', async () => {
   showMsg('正在保存…');

@@ -233,3 +233,12 @@ npm test
 
 - 本项目为个人开源学习与多智能体编排研究工具，与腾讯、Google、Meta 及相关第三方项目无任何隶属关系。
 - 请遵守相关即时通讯与 AI 服务平台的使用条款，妥善保管本地 `config.json` 与个人凭证，合理控制群聊频率与并发，切勿用于商业盈利、自动营销或恶意骚扰场景。
+
+
+### Muse 后台原生焦点模拟（1.0.12）
+
+为避免 Muse 在非激活标签空等，扩展使用浏览器原生 CDP 焦点模拟：只在已绑定的 https://muse.ai 当前任务（或已登记、仍被轮询的迟到图片任务）期间，且原生标签处于后台时连接调试会话。唯一 CDP 命令是 Emulation.setFocusEmulationEnabled；不读取网络、Cookie、其他页面，不切换标签，不修改浏览器全局设置，不接管已有调试会话。
+Chrome/Edge 不允许把 debugger 声明为可选权限，所以升级 Muse 扩展时浏览器会要求接受该必需权限，任务期间当前浏览器配置的窗口可能显示原生调试提示条，这是正常安全提示。按提示条的取消按钮会停止模拟并停用后续自动连接；也可在 Muse 扩展弹窗关闭「后台焦点模拟」，重新勾选则启用。要彻底撤回该浏览器权限，应禁用或移除 Muse 扩展。Gemini 扩展不需要该权限。
+任务结束、失败、取消、审批暂停、导航/换绑、断开和重载时清理自有会话；迟到图片最多保持原 180 秒任务窗口，轮询中断则短租约自行到期。Chrome 应在扩展卸载/会话关闭时恢复原生调试覆盖；若出现清理失败提示，使用浏览器原生取消按钮。浏览器真正冻结或策略阻止调试时保留旧流程，不自动重发消息。若当前任务本身触发新会话 URL 或文档导航，也会先释放原标签租约，避免跟踪不再绑定的页面。
+
+官方参考：[调试 API](https://developer.chrome.com/docs/extensions/reference/api/debugger/)、[必需权限限制](https://developer.chrome.com/docs/extensions/reference/api/permissions#step_2_declare_optional_permissions_in_the_manifest)。

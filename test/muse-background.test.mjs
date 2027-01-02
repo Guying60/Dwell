@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
+import { createNativeFocus } from '../src/muse-agent-bridge/extension/native-focus.js';
 import { formatTurnDiagnostic } from '../src/muse-agent-bridge/daemon.mjs';
 
 const source = await readFile(new URL('../src/muse-agent-bridge/extension/background.js', import.meta.url), 'utf8');
@@ -10,14 +11,14 @@ const { version } = JSON.parse(await readFile(new URL('../src/muse-agent-bridge/
 const worker = source.slice(source.indexOf('const STORAGE_KEY'), source.indexOf('chrome.runtime.onMessage.addListener'));
 const taskId = 'turn_test_01234567';
 
-function fixture({ frozen = false, missingContent = false, oldContent = false } = {}) {
-  const calls = [], messages = [];
+function fixture({ frozen = false, missingContent = false, oldContent = false, useNativeFocus = false, late = false } = {}) {
+  const calls = [], messages = [], focusCalls = [];
   const tab = { id: 7, windowId: 1, url: 'https://muse.ai/', active: false, discarded: false, frozen };
   let tick, tickResolve;
   const sandbox = {
-    URL, setTimeout, clearTimeout, Date,
+    URL, setTimeout, clearTimeout, Date, createNativeFocus,
     setInterval(fn) { tick = fn; return 1; }, clearInterval() {},
-    DEFAULT_BRIDGE_CONFIG: {}, WebSocket: { OPEN: 1 },
+    DEFAULT_BRIDGE_CONFIG: useNativeFocus ? {enabled:true} : {}, WebSocket: { OPEN: 1 },
     mockSocket: { readyState: 1, send(s) { messages.push(JSON.parse(s)); } },
     chrome: {
       tabs: {
@@ -30,10 +31,11 @@ function fixture({ frozen = false, missingContent = false, oldContent = false } 
           }
           if (msg.type === 'BRIDGE_PING' && oldContent) return undefined;
           if (msg.type === 'TURN_TICK') return new Promise(r => { tickResolve = r; });
-          return { ok: true, text: '' };
+          return { ok: true, text: '', ...(late&&msg.type==='RUN_TURN'?{lateMediaPending:true,tabUrl:tab.url}: {}) };
         },
       },
       windows: { get: async () => ({ state: 'normal' }) },
+      ...(useNativeFocus ? {debugger:{getTargets:async()=>[{tabId:7,type:'page',attached:false}],attach:async()=>focusCalls.push('attach'),sendCommand:async(t,m,a)=>{assert.equal(t.tabId,7);assert.equal(m,'Emulation.setFocusEmulationEnabled');focusCalls.push(a.enabled?'on':'off');},detach:async()=>focusCalls.push('detach')}} : {}),
       scripting: { executeScript: async args => {
         calls.push(args.files?.[0] || `probe:${args.world}`);
         return [{ result: true }];
@@ -43,7 +45,7 @@ function fixture({ frozen = false, missingContent = false, oldContent = false } 
   const context = vm.createContext(sandbox);
   vm.runInContext(`${worker}\nsocket = mockSocket;`, context);
   const run = () => vm.runInContext(`handleDaemonMessage(${JSON.stringify(JSON.stringify({ type: 'RUN_TURN', taskId, prompt: 'fixture', timeoutMs: 30000 }))})`, context);
-  return { calls, messages, run, context, tick: () => tick(), ack: () => tickResolve({ ok: true }) };
+  return { calls, messages, focusCalls, run, context, tick: () => tick(), ack: () => tickResolve({ ok: true }) };
 }
 
 test('existing hidden Muse tab receives MAIN shim & readiness probe before exactly one submission', async () => {
@@ -52,6 +54,15 @@ test('existing hidden Muse tab receives MAIN shim & readiness probe before exact
   assert.deepEqual(f.calls, ['page-keepalive.js', 'probe:MAIN', 'BRIDGE_PING', 'page-keepalive.js', 'probe:MAIN', 'content-muse.js', 'BRIDGE_PING', 'RUN_TURN']);
   assert.ok(f.messages.some(m => m.stage === 'keepalive_ready' && m.active === false));
   assert.equal(f.messages.filter(m => m.type === 'TASK_DONE').length, 1);
+});
+
+test('actual worker dispatch uses exactly one owned focus session before submit and releases after PASS or late cancellation',async()=>{
+  const f=fixture({useNativeFocus:true});await f.run();await vm.runInContext("nativeFocus.releaseAll('FOCUS_FINISHED')",f.context);
+  assert.deepEqual(f.focusCalls,['attach','on','off','detach']);assert.equal(f.calls.filter(c=>c==='RUN_TURN').length,1);
+  const late=fixture({useNativeFocus:true,late:true});await late.run();
+  assert.deepEqual(late.focusCalls,['attach','on']);assert.ok(late.messages.some(m=>m.type==='TASK_DONE'&&m.lateMediaPending));
+  await late.context.handleDaemonMessage(JSON.stringify({type:'CANCEL_LATE_MEDIA',taskId}));await vm.runInContext("nativeFocus.releaseAll('FOCUS_FINISHED')",late.context);
+  assert.deepEqual(late.focusCalls,['attach','on','off','detach']);assert.equal(late.calls.filter(c=>c==='RUN_TURN').length,1);assert.ok(late.calls.includes('CANCEL_LATE_MEDIA'));
 });
 
 test('worker keepalive readiness reports exact ACK support and preserves legacy fallback',async()=>{

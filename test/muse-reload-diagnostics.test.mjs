@@ -8,9 +8,9 @@ const start=source.indexOf('async function reloadBoundExtension('), end=source.i
 const url='https://muse.ai/fixture';
 const result={ok:true,protocol:1,instance:'fixture',url,ready:true,busy:false,draft:false};
 
-async function run({tab={},page={},approval=false,lateTab}={}) {
+async function run({tab={},page={},approval=false,lateTab,focusOwned=false}={}) {
   const replies=[];let reads=0, checks=0, reloads=0;
-  const ctx=vm.createContext({Date,clearTimeout,setTimeout:(fn,ms)=>ms===250?fn():setTimeout(fn,ms),reloadScheduled:false,reloadAcked:false,reloadBinding:null,reloadReady:false,activeTurnTickers:new Map(),cachedApprovals:approval?[{}]:[],activeTabInfo:{tabId:1,url},RELOAD_BINDING_KEY:'fixture',isMuseUrl:x=>x===url,sendWs:m=>{replies.push(m.data);return true;},chrome:{tabs:{get:async()=>({id:1,url,status:'complete',...tab,...(++reads>1?lateTab:{})}),sendMessage:async()=>{checks++;return {...result,...page};}},storage:{local:{set:async()=>{},remove:async()=>{}}},runtime:{reload:()=>{reloads++;}}}});
+  const ctx=vm.createContext({Date,clearTimeout,nativeFocus:{releaseAll:async()=>{},state:()=>({owned:focusOwned})},bounded:p=>p,setTimeout:(fn,ms)=>ms===250?fn():setTimeout(fn,ms),reloadScheduled:false,reloadAcked:false,reloadBinding:null,reloadReady:false,activeTurnTickers:new Map(),cachedApprovals:approval?[{}]:[],activeTabInfo:{tabId:1,url},RELOAD_BINDING_KEY:'fixture',isMuseUrl:x=>x===url,sendWs:m=>{replies.push(m.data);return true;},chrome:{tabs:{get:async()=>({id:1,url,status:'complete',...tab,...(++reads>1?lateTab:{})}),sendMessage:async()=>{checks++;return {...result,...page};}},storage:{local:{set:async()=>{},remove:async()=>{}}},runtime:{reload:()=>{reloads++;}}}});
   vm.runInContext(source.slice(start,end),ctx);
   await ctx.reloadBoundExtension('rpc_fixture');
   return {reply:replies[0],checks,reloads};
@@ -21,6 +21,7 @@ test('Muse reload can check inactive idle page without focus and refuses frozen/
   for(const [tab,reasonCode] of [[{frozen:true},'RELOAD_TAB_FROZEN'],[{discarded:true},'RELOAD_TAB_DISCARDED'],[{url:'https://private.invalid'},'RELOAD_BOUND_CHANGED']]) {
     const out=await run({tab});assert.equal(out.reply.reasonCode,reasonCode);assert.equal(out.checks,0);assert.equal(out.reloads,0);
   }
+  assert.equal((await run({focusOwned:true})).reply.reasonCode,'RELOAD_ACTIVE_TURN');
   const late=await run({lateTab:{frozen:true}});assert.equal(late.reply.reasonCode,'RELOAD_TAB_FROZEN');assert.equal(late.checks,1);assert.equal(late.reloads,0);
 });
 test('Muse reload differentiates actual draft, generation, approval and unknown readiness',async()=>{

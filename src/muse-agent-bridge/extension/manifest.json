@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Dwell · Meta Muse Bridge",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "Self-owned local bridge connecting Meta Muse (muse.ai) in your main browser to Dwell with anchored reply capture and live approval controls.",
   "permissions": [
     "tabs",
     "storage",
     "alarms",
-    "scripting"
+    "scripting",
+    "debugger"
   ],
   "host_permissions": [
     "https://muse.ai/*"

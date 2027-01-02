@@ -1164,6 +1164,7 @@ export class GroupOrchestrator extends EventEmitter {
     this._lateMediaJobs.delete(job.taskId);
     clearTimeout(job.timer);
     job.controller.abort();
+    if (result === 'cancelled' || result === 'expired') void Promise.resolve().then(() => job.bridge.cancelLateMedia?.(job.taskId)).catch(() => {});
     routeDiag('LATE_MEDIA',{agent:job.agentKey,taskId:job.taskId,turnId:job.turnId,historySeq:job.historySeq,stage:'terminal',result,reasonCode});
   }
 

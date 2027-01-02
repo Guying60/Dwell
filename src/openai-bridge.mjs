@@ -112,6 +112,12 @@ export class OpenAIBridgeClient {
     } catch { return {state:signal?.aborted?'cancelled':'pending',images:[]}; }
   }
 
+  async cancelLateMedia(taskId) {
+    const base = localMuseBase(this._baseUrl());
+    if (this.agentKey !== 'muse' || !base || !this.config.api_key || !LATE_MEDIA_TASK_ID.test(taskId)) return;
+    try { await fetch(base.origin + '/v1/late-media/cancel', {method:'POST',headers:{...this._authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({task_id:taskId}),redirect:'error',signal:AbortSignal.timeout(2000)}); } catch {}
+  }
+
   async reloadExtension(managedPort) {
     if (this.isBusy) throw new Error('桥接正在处理任务，请等空闲后再重载');
     if (!['muse', 'gemini'].includes(this.agentKey)) throw new Error('仅支持内置 Muse / Gemini 扩展');

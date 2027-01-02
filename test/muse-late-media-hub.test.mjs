@@ -13,20 +13,20 @@ const image={id:'fixture.png',url:'/api/media/fixture.png',mime:'image/png',size
 const original={id:'original.png',url:'/api/media/original.png',mime:'image/png',size:128,filename:'original.png'};
 
 function fixture(t,{text='text first',initial=[],qqFailure=false,qqOnline=true,followUp=false,transcriptPath=null}={}) {
-  const sent=[],events=[];let turns=0,polls=0,pollResult={state:'pending'};
+  const sent=[],events=[];let turns=0,polls=0,cancellations=0,pollResult={state:'pending'};
   const onebot=Object.assign(new EventEmitter(),{
     getStatus:()=>({muse:{connected:qqOnline,qqOnline},gemini:{connected:false}}),
     isConnected:()=>qqOnline,
     async sendGroupMessage(agent,group,body,unused,images){sent.push({agent,group,body,images});if(qqFailure&&images?.length)throw Error('fixture uncertain QQ response');return {message_id:sent.length};},
   });
-  const bridge={isBusy:false,async sendTurn(){turns++;return {text,images:initial,lateMediaTaskId:taskId};},async pollLateMedia(id){assert.equal(id,taskId);polls++;return pollResult;}};
+  const bridge={isBusy:false,async sendTurn(){turns++;return {text,images:initial,lateMediaTaskId:taskId};},async pollLateMedia(id){assert.equal(id,taskId);polls++;return pollResult;},async cancelLateMedia(id){assert.equal(id,taskId);cancellations++;}};
   const other={isBusy:false,async sendTurn(){turns++;return {text:'[PASS]'};}};
   const orch=new GroupOrchestrator({
     config:{qq:{group_id:123,owner_qq:456,owner_name:'fixture'},agents:{muse:{display_name:'Muse',qq:101},gemini:{display_name:'Gemini',qq:102}},routing:{default_first_responder:'muse',proactive_bot_to_bot:followUp,debounce_ms:0,send_delay_min_ms:0,send_delay_max_ms:0}},
     onebot,bridges:{muse:bridge,gemini:other},mediaStore:{resolveFile:id=>({id})},transcriptPath,mirrorLegacyTranscript:false,
   });
   orch.on('hub_event',e=>events.push(e));t.after(()=>{if(!orch._stopped)orch.stop();});
-  return {orch,sent,events,turns:()=>turns,polls:()=>polls,setPollResult:result=>{pollResult=result;}};
+  return {orch,sent,events,turns:()=>turns,polls:()=>polls,cancellations:()=>cancellations,setPollResult:result=>{pollResult=result;}};
 }
 
 test('late image appends original history row and one QQ image-only send, never a new AI turn',async t=>{
@@ -77,6 +77,7 @@ test('clear while a late-media read is in flight cannot resurrect the original r
   const pending=f.orch._pollLateMedia(job);
   assert.equal(f.polls(),1);
   f.orch.clearTranscript();release({state:'ready',images:[image]});await pending;
+  assert.equal(f.cancellations(),1,'cancel must propagate the exact task to its bridge');
   assert.equal(f.orch.transcriptStore.findBySeq(job.historySeq),undefined);
   assert.equal(f.events.filter(e=>e.type==='message_media').length,0);assert.equal(f.sent.length,1);
 });

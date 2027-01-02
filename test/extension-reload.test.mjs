@@ -21,6 +21,7 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     const ctx = vm.createContext({
       Date, reloadScheduled: false, reloadAcked: false, reloadBinding: null, activeTurnTickers: new Map(), cachedApprovals: [], EXTENSION_VERSION: version, imageDiagnosisBusy: false,
       activeTabInfo: { tabId: tab.id, url }, RELOAD_BINDING_KEY: 'fixture-binding',
+      nativeFocus: {releaseAll:async()=>{},state:()=>({owned:false})}, bounded:p=>p,
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       sendWs: msg => { sequence.push(msg.data); return true; },
       setTimeout: (fn, ms) => { if (name === 'muse' && ms !== 250) return setTimeout(fn, ms); sequence.push('scheduled'); fn(); }, clearTimeout,

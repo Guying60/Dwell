@@ -29,8 +29,8 @@ import { BridgeAttachmentStore, BridgeUploadStore, assertSafeFile } from '../gem
 import { acceptWebSocketUpgrade } from '../ws-server.mjs';
 import { DeliveryReceipts } from '../delivery-receipts.mjs';
 
-const BRIDGE_VERSION = '1.0.11';
-const EXPECTED_EXTENSION_VERSION = '1.0.11';
+const BRIDGE_VERSION = '1.0.12';
+const EXPECTED_EXTENSION_VERSION = '1.0.12';
 const validVersion = version => typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? version : null;
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -40,6 +40,7 @@ const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MODELS = ['muse', 'muse-spark-1.3', 'muse-spark-1.3-contributor'];
 const DIAG_STAGES = new Set([
   'daemon_dispatched', 'daemon_done', 'daemon_error', 'daemon_timeout', 'socket_lost',
+  'native_focus_attached', 'native_focus_released', 'native_focus_skipped', 'native_focus_detached', 'native_focus_error',
   'worker_received', 'worker_error', 'tab_selected', 'keepalive_ready', 'content_dispatched',
   'worker_tick_gap', 'tick_stalled', 'tick_resumed', 'content_received', 'chat_selected',
   'composer_checked', 'input_prepared', 'submit_attempt', 'submit_observed', 'submit_unconfirmed',
@@ -47,7 +48,7 @@ const DIAG_STAGES = new Set([
 ]);
 
 // Only bounded metadata reaches logs, never the prompt, reply, DOM content, URL or auth token.
-const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED','LATE_MEDIA_REGISTRATION_REJECTED']);
+const LOG_CODES = new Set(['TASK_ERROR','EXTENSION_EXEC_ERROR','TAB_FROZEN','KEEPALIVE_INJECTION_TIMEOUT','KEEPALIVE_NOT_READY','CONTENT_PING_TIMEOUT','CONTENT_NOT_READY','INPUT_NOT_READY','SEND_FAILED','SEND_UNCONFIRMED','TIMEOUT','CANCELLED','AUTH_REQUIRED','MUSE_BLOCKED','MUSE_ERROR','CHAT_NOT_FOUND','EMPTY_PROMPT','COMPOSER_DRAFT','RELOAD_BUSY','RELOAD_UNAVAILABLE','RELOAD_MANUAL_REFRESH','EXTENSION_DISCONNECTED','EXTENSION_TIMEOUT','RECEIPT_UNAVAILABLE','GEMINI_BLOCKED','SCOPE','PERMISSION','SOURCE','FETCH','LIMIT','OK','FETCH_HTTP_401','FETCH_HTTP_403','FETCH_HTTP_404','FETCH_HTTP_429','FETCH_HTTP_5XX','FETCH_HTTP_OTHER','FETCH_NETWORK','FETCH_TIMEOUT','FETCH_REDIRECT','FETCH_FORMAT','FETCH_EMPTY','ATTACHMENT_STORE_ERROR','INVALID_REQUEST','WAKE_NO_NEW_USER','WAKE_USER_PENDING','WAKE_NO_FRESH_CARD','WAKE_NEXT_USER','WAKE_FOREGROUND','WAKE_INACTIVE','WAKE_APPROVAL','WAKE_GENERATING','WAKE_PASS_OR_DEADLINE','WAKE_BUDGET','WAKE_COOLDOWN','WAKE_SETTLING','WAKE_USER_STATE_UNAVAILABLE','WAKE_CARD_REMOVED','WAKE_SOURCE_READY','WAKE_SOURCE_NOT_READABLE','WAKE_WAIT_EXPIRED','LATE_MEDIA_REGISTRATION_REJECTED','FOCUS_PERMISSION','FOCUS_OCCUPIED','FOCUS_ATTACH_FAILED','FOCUS_ENABLE_FAILED','FOCUS_DETACH_FAILED','FOCUS_DETACH_RESET','FOCUS_BINDING_CHANGED','FOCUS_NAVIGATION','FOCUS_TARGET_CLOSED','FOCUS_USER_STOP','FOCUS_FINISHED','FOCUS_CANCELLED','FOCUS_DISCONNECTED','FOCUS_APPROVAL','FOCUS_RELOAD','FOCUS_ERROR','FOCUS_EXPIRED','FOCUS_SETUP_TIMEOUT']);
 const RELOAD_REASONS = new Set(['RELOAD_BOUND_MISSING','RELOAD_BOUND_CHANGED','RELOAD_TAB_FROZEN','RELOAD_TAB_DISCARDED','RELOAD_TAB_LOADING','RELOAD_CONTENT_UNKNOWN','RELOAD_CONTENT_NOT_READY','RELOAD_DRAFT','RELOAD_ACTIVE_TURN','RELOAD_APPROVAL','RELOAD_GENERATING','RELOAD_PENDING','RELOAD_BINDING_RECOVERY','RELOAD_CHECK_TIMEOUT','RELOAD_RPC_REFUSED','RELOAD_RPC_TIMEOUT','RELOAD_DAEMON_BUSY','RELOAD_EXTENSION_DISCONNECTED']);
 export function formatTurnDiagnostic(msg) {
   if (!/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(msg?.taskId || '') || !DIAG_STAGES.has(msg.stage)) return null;
@@ -762,12 +763,20 @@ export function createMuseAgentDaemon({
 
       if (!requireAuth(req, res)) return;
 
-      if (method === 'POST' && pathname === '/v1/late-media') {
+      if (method === 'POST' && (pathname === '/v1/late-media' || pathname === '/v1/late-media/cancel')) {
         if (!token) {sendJson(res,503,{error:{code:'AUTH_REQUIRED'}});return;}
         if (url.search || !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {sendJson(res,400,{error:{code:'INVALID_REQUEST'}});return;}
         let body;
         try {body=JSON.parse((await readBufferBody(req,1024)).toString('utf8'));} catch {sendJson(res,400,{error:{code:'INVALID_REQUEST'}});return;}
         if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body.task_id !== 'string' || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(body.task_id)) {sendJson(res,400,{error:{code:'INVALID_REQUEST'}});return;}
+        if (pathname.endsWith('/cancel')) {
+          const entry = lateMediaTasks.get(body.task_id);
+          if (entry && entry.connection === extConn) {
+            lateMediaTasks.delete(body.task_id);
+            try { sendToExtension({ type: 'CANCEL_LATE_MEDIA', taskId: body.task_id }); } catch {}
+          }
+          sendJson(res,200,{ok:true,state:'cancelled',attachments:[]});return;
+        }
         sendJson(res,200,await pollLateMedia(body.task_id));
         return;
       }

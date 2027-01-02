@@ -1,6 +1,9 @@
 import { DEFAULT_BRIDGE_CONFIG } from './config.js';
+import { createNativeFocus } from './native-focus.js';
 
 const STORAGE_KEY = 'qq_hub_muse_agent_bridge_cfg';
+const FOCUS_PREF_KEY = STORAGE_KEY + '_native_focus_enabled';
+let nativeFocusEnabled = true;
 const ALARM_NAME = 'muse-agent-bridge-keepalive';
 const WS_SUBPROTOCOL = 'muse-agent-bridge';
 const RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000];
@@ -17,7 +20,7 @@ let reconnectTimer = null;
 let keepaliveTimer = null;
 let bootPromise = null;
 let activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
-const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.11';
+const EXTENSION_VERSION = chrome.runtime?.getManifest?.().version || '1.0.12';
 let observedContent = null;
 function observeContentVersion(tab, response) {
   observedContent = tab?.id != null ? { tabId: tab.id, url: tab.url, version: typeof response?.contentVersion === 'string' ? response.contentVersion : null } : null;
@@ -28,6 +31,9 @@ function versionInfo() {
 let cachedApprovals = [];
 // Only lifecycle transitions for the already-bound tab; never log URL/title or polling ticks.
 chrome.tabs.onUpdated?.addListener((id, change) => {
+  if (change.status === 'loading' || change.url !== undefined || change.discarded === true || change.frozen === true) {
+    void nativeFocus.releaseTab(id, 'FOCUS_NAVIGATION');
+  }
   if (id !== activeTabInfo.tabId) return;
   if (change.status === 'loading' || change.url !== undefined || change.discarded === true) observedContent = null;
   const state = { type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId: id };
@@ -36,7 +42,11 @@ chrome.tabs.onUpdated?.addListener((id, change) => {
 });
 chrome.tabs.onActivated?.addListener(({ tabId }) => {
   if (tabId === activeTabInfo.tabId) sendWs({ type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId, active: true });
+  void nativeFocus.refresh();
 });
+chrome.tabs.onRemoved?.addListener(id => { void nativeFocus.releaseTab(id, 'FOCUS_TARGET_CLOSED'); });
+chrome.tabs.onReplaced?.addListener((_, id) => { void nativeFocus.releaseTab(id, 'FOCUS_TARGET_CLOSED'); });
+chrome.windows.onFocusChanged?.addListener(() => { void nativeFocus.refresh(); });
 let reloadScheduled = false;
 let reloadAcked = false;
 let reloadBinding = null;
@@ -89,6 +99,8 @@ async function reloadBoundExtension(reqId) {
     if (confirm.instance !== result.instance || activeTabInfo.tabId !== tab.id || activeTabInfo.url !== tab.url) return refuse('RELOAD_BOUND_CHANGED');
     if (activeTurnTickers.size || cachedApprovals.length) return refuse(activeTurnTickers.size ? 'RELOAD_ACTIVE_TURN' : 'RELOAD_APPROVAL');
     if (Date.now() >= deadline) return refuse('RELOAD_CHECK_TIMEOUT');
+    await bounded(nativeFocus.releaseAll('FOCUS_RELOAD'), 5000, 'FOCUS_RELOAD_TIMEOUT');
+    if (nativeFocus.state().owned) return refuse('RELOAD_ACTIVE_TURN');
     if (!sendWs({ type: 'RPC_RESPONSE', reqId, ok: true, data: { accepted: true } })) return;
     reloadAcked = true;
     setTimeout(() => chrome.runtime.reload(), 250);
@@ -140,6 +152,18 @@ const lateMediaTasks = new Map();
 const LATE_MEDIA_MAX = 6;
 const LATE_MEDIA_TTL = 180000;
 
+const nativeFocus = createNativeFocus({ chrome,
+  enabled: () => Boolean(config.enabled && nativeFocusEnabled && !reloadScheduled && !reloadBinding && !cachedApprovals.length),
+  current: entry => entry.connection === socket && socket?.readyState === WebSocket.OPEN && activeTabInfo.tabId === entry.tabId && activeTabInfo.url === entry.url && (activeTurnTickers.get(entry.taskId)?.connection === entry.connection || lateMediaTasks.get(entry.taskId)?.connection === entry.connection),
+  diagnose,
+  onUserStop: () => { nativeFocusEnabled = false; void chrome.storage.local.set({ [FOCUS_PREF_KEY]: false }).catch(() => {}); },
+});
+async function setNativeFocusEnabled(enabled) {
+  nativeFocusEnabled = enabled === true;
+  if (!nativeFocusEnabled) await nativeFocus.releaseAll('FOCUS_USER_STOP');
+  await chrome.storage.local.set({ [FOCUS_PREF_KEY]: nativeFocusEnabled });
+}
+
 
 function diagnose(taskId, stage, fields = {}) {
   sendWs({ type: 'TURN_DIAGNOSTIC', taskId, stage, workerStartedAt, at: Date.now(), ...versionInfo(), ...fields });
@@ -178,6 +202,16 @@ async function ensurePageKeepalive(tabId) {
     throw Object.assign(new Error('Muse 页面保活脚本未更新或未加载，请刷新原 Muse 标签页'), { code: 'KEEPALIVE_NOT_READY' });
   }
   return { wakeAckSupported: probe.result?.wakeAckSupported === true, ...(['native','observed'].includes(probe.result?.wakeAckMode) ? {wakeAckMode:probe.result.wakeAckMode} : {}) };
+}
+
+async function resumeFocusAfterApproval(taskId) {
+  const ticker = activeTurnTickers.get(taskId);
+  if (!ticker?.focusResumeReady || cachedApprovals.length || ticker.connection !== socket || ticker.focusDeadline <= Date.now()) return;
+  ticker.focusResumeReady = false;
+  const tab = await chrome.tabs.get(ticker.tabId).catch(() => null);
+  if (!tab || tab.id !== activeTabInfo.tabId || tab.url !== activeTabInfo.url || activeTurnTickers.get(taskId) !== ticker || cachedApprovals.length) return;
+  try { await bounded(nativeFocus.begin(taskId, tab, ticker.connection, ticker.focusDeadline - Date.now()), 7000, 'FOCUS_SETUP_TIMEOUT'); }
+  catch { void nativeFocus.release(taskId, 'FOCUS_SETUP_TIMEOUT'); }
 }
 
 function stopTurnTicker(taskId) {
@@ -222,8 +256,8 @@ function startTurnTicker(taskId, tabId, timeoutMs = 240000) {
       }
     }).catch(() => {}).finally(() => { awaiting = false; });
   }, 350);
-  const safety = setTimeout(() => stopTurnTicker(taskId), (Number(timeoutMs) || 240000) + 15000);
-  activeTurnTickers.set(taskId, { interval, safety, tabId, connection: socket });
+  const safety = setTimeout(() => { stopTurnTicker(taskId); void nativeFocus.release(taskId, 'FOCUS_EXPIRED'); }, (Number(timeoutMs) || 240000) + 15000);
+  activeTurnTickers.set(taskId, { interval, safety, tabId, connection: socket, focusDeadline: Date.now() + Math.min(240000, Number(timeoutMs) || 240000) });
 }
 
 function isLoopbackWsUrl(rawUrl) {
@@ -277,7 +311,8 @@ function resolveTargetThreadUrl(chat) {
 
 async function loadConfig() {
   try {
-    const res = await chrome.storage.local.get(STORAGE_KEY);
+    const res = await chrome.storage.local.get([STORAGE_KEY, FOCUS_PREF_KEY]);
+    nativeFocusEnabled = res?.[FOCUS_PREF_KEY] !== false;
     const saved = res?.[STORAGE_KEY] || {};
     const useSaved = saved.userCustomized === true;
     const wsUrl =
@@ -351,6 +386,7 @@ function disconnectSocket() {
     keepaliveTimer = null;
   }
   stopAllTurnTickers();
+  void nativeFocus.releaseAll('FOCUS_DISCONNECTED');
   lateMediaTasks.clear();
   const prev = socket;
   socket = null;
@@ -377,13 +413,15 @@ function startKeepalive() {
 
 function pruneLateMedia() {
   const now = Date.now();
-  for (const [id, entry] of lateMediaTasks) if (entry.expires <= now || entry.connection !== socket) lateMediaTasks.delete(id);
+  for (const [id, entry] of lateMediaTasks) if (entry.expires <= now || entry.connection !== socket) {
+    lateMediaTasks.delete(id); void nativeFocus.release(id, 'FOCUS_EXPIRED');
+  }
 }
 
 function registerLateMedia(taskId, payload, tab) {
   pruneLateMedia();
   const ticker = activeTurnTickers.get(taskId);
-  if (payload.lateMediaPending !== true || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(taskId) || !ticker || ticker.connection !== socket || !socket || socket.readyState !== WebSocket.OPEN || ticker.tabId !== tab?.id || tab.url !== payload.tabUrl || !isMuseUrl(tab.url || '') || tab.discarded || lateMediaTasks.size >= LATE_MEDIA_MAX) return false;
+  if (payload.lateMediaPending !== true || payload.needsApproval || payload.approvals?.length || !/^turn_[a-z0-9]+_[a-f0-9]{8}$/.test(taskId) || !ticker || ticker.connection !== socket || !socket || socket.readyState !== WebSocket.OPEN || ticker.tabId !== tab?.id || tab.url !== payload.tabUrl || !isMuseUrl(tab.url || '') || tab.discarded || lateMediaTasks.size >= LATE_MEDIA_MAX) return false;
   lateMediaTasks.set(taskId, { tabId: tab.id, url: tab.url, connection: socket, expires: Date.now() + LATE_MEDIA_TTL, polling: null, result: null });
   return true;
 }
@@ -396,6 +434,7 @@ async function pollLateMedia(payload) {
   const entry = lateMediaTasks.get(payload.taskId);
   if (!entry || entry.connection !== socket || reloadScheduled || reloadBinding) return cancelled;
   if (entry.result) return entry.result;
+  nativeFocus.refreshLate(payload.taskId);
   if (!entry.polling) entry.polling = (async () => {
     try {
       const tab = await chrome.tabs.get(entry.tabId);
@@ -418,7 +457,7 @@ async function pollLateMedia(payload) {
       return {ok:true,state:'ready',attachments};
     } catch { return cancelled; }
   })().then(result => {
-    if (result.state !== 'pending') entry.result = result;
+    if (result.state !== 'pending') { entry.result = result; void nativeFocus.release(payload.taskId, 'FOCUS_FINISHED'); }
     return result;
   }).finally(() => { entry.polling = null; });
   let timer;
@@ -429,16 +468,19 @@ function emitTaskDoneOnce(taskId, payload, tab = null) {
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   const lateMediaPending = registerLateMedia(taskId, payload, tab);
   if(payload.lateMediaPending===true)diagnose(taskId,'late_media_registration',{lateMediaPending:true,lateMediaRegistered:lateMediaPending,...(!lateMediaPending?{code:'LATE_MEDIA_REGISTRATION_REJECTED'}:{})});
+  if (lateMediaPending) nativeFocus.retainLate(taskId, lateMediaTasks.get(taskId).expires);
+  else void nativeFocus.release(taskId, 'FOCUS_FINISHED');
   stopTurnTicker(taskId);
   deliveredTaskIds.add(taskId);
   if (deliveredTaskIds.size > 30) {
     const first = deliveredTaskIds.values().next().value;
     if (first) deliveredTaskIds.delete(first);
   }
-  if (!sendWs({ type: 'TASK_DONE', taskId, ...payload, lateMediaPending })) lateMediaTasks.delete(taskId);
+  if (!sendWs({ type: 'TASK_DONE', taskId, ...payload, lateMediaPending })) { lateMediaTasks.delete(taskId); void nativeFocus.release(taskId, 'FOCUS_DISCONNECTED'); }
 }
 
 function emitTaskErrorOnce(taskId, code, error, deliveryState) {
+  void nativeFocus.release(taskId, 'FOCUS_ERROR');
   stopTurnTicker(taskId);
   if (!taskId || deliveredTaskIds.has(taskId)) return;
   deliveredTaskIds.add(taskId);
@@ -487,12 +529,14 @@ async function findMuseTab({ openIfMissing = false, targetUrl = null } = {}) {
       lastError = '原桥接标签页不可用；请手动刷新并重新连接';
       return null;
     }
+    void nativeFocus.rebind(tab.id, tab.url);
     activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url };
     return tab;
   }
   if (preferredReloadTab && (!targetUrl || targetUrl === preferredReloadTab.url)) {
     const tab = await chrome.tabs.get(preferredReloadTab.tabId).catch(() => null);
     if (tab && tab.url === preferredReloadTab.url && isMuseUrl(tab.url || '') && !tab.discarded && !tab.frozen) {
+      void nativeFocus.rebind(tab.id, tab.url);
       activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url };
       return tab;
     }
@@ -531,6 +575,7 @@ async function findMuseTab({ openIfMissing = false, targetUrl = null } = {}) {
       await waitTabComplete(chosen.id, 20000);
       chosen = await chrome.tabs.get(chosen.id).catch(() => chosen);
     }
+    void nativeFocus.rebind(chosen.id, chosen.url);
     activeTabInfo = {
       ...activeTabInfo,
       tabId: chosen.id,
@@ -547,6 +592,7 @@ async function findMuseTab({ openIfMissing = false, targetUrl = null } = {}) {
   await chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
   await waitTabComplete(created.id, 20000);
   const fresh = await chrome.tabs.get(created.id).catch(() => created);
+  void nativeFocus.rebind(fresh.id, fresh.url);
   activeTabInfo = {
     ...activeTabInfo,
     tabId: fresh.id,
@@ -588,6 +634,7 @@ async function captureTabScreenshotIfVisible(tab) {
 async function probeActiveTabStatus() {
   const tab = await findMuseTab({ openIfMissing: false });
   if (!tab) {
+    void nativeFocus.releaseAll('FOCUS_BINDING_CHANGED');
     activeTabInfo = { tabId: null, url: null, authState: 'UNKNOWN' };
     observedContent = null;
     cachedApprovals = [];
@@ -597,12 +644,14 @@ async function probeActiveTabStatus() {
     const res = await sendToTabContent(tab.id, { type: 'GET_STATUS' });
     observeContentVersion(tab, res?.ok ? res : null);
     if (res?.ok) {
+      void nativeFocus.rebind(tab.id, res.tabUrl || tab.url || null);
       activeTabInfo = {
         tabId: tab.id,
         url: res.tabUrl || tab.url || null,
         authState: res.authState || 'UNKNOWN',
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
+      if (cachedApprovals.length) void nativeFocus.releaseAll('FOCUS_APPROVAL');
     }
   } catch { observeContentVersion(tab, null); }
 }
@@ -630,8 +679,19 @@ async function handleDaemonMessage(raw) {
     return;
   }
 
+  if (msg.type === 'CANCEL_LATE_MEDIA') {
+    const entry = lateMediaTasks.get(msg.taskId);
+    if (!entry || entry.connection !== socket) return;
+    lateMediaTasks.delete(msg.taskId);
+    void nativeFocus.release(msg.taskId, 'FOCUS_CANCELLED');
+    const tab = await chrome.tabs.get(entry.tabId).catch(() => null);
+    if (tab?.url === entry.url && isMuseUrl(tab.url)) chrome.tabs.sendMessage(tab.id, { type: 'CANCEL_LATE_MEDIA', taskId: msg.taskId }).catch(() => {});
+    return;
+  }
+
   if (msg.type === 'CANCEL_TASK') {
     const tabId = activeTurnTickers.get(msg.taskId)?.tabId;
+    void nativeFocus.release(msg.taskId, 'FOCUS_CANCELLED');
     stopTurnTicker(msg.taskId);
     lateMediaTasks.delete(msg.taskId);
     deliveredTaskIds.add(msg.taskId);
@@ -651,6 +711,7 @@ async function handleDaemonMessage(raw) {
     const { taskId, prompt, files, timeoutMs, chat, newThread } = msg;
     diagnose(taskId, 'worker_received');
     let contentDispatched = false;
+    const taskConnection = socket;
     try {
       const targetUrl = resolveTargetThreadUrl(chat);
       const tab = await findMuseTab({ openIfMissing: true, targetUrl });
@@ -663,8 +724,16 @@ async function handleDaemonMessage(raw) {
       const ready = await bounded(sendToTabContent(tab.id, { type: 'BRIDGE_PING' }), 7000, 'CONTENT_PING_TIMEOUT');
       observeContentVersion(tab, ready?.ok ? ready : null);
       if (!ready?.ok) throw Object.assign(new Error('Muse 页面仍运行旧版扩展脚本，请刷新 Muse 页面'), { code: 'CONTENT_NOT_READY' });
-      if (deliveredTaskIds.has(taskId)) return;
+      if (deliveredTaskIds.has(taskId) || socket !== taskConnection) return;
       startTurnTicker(taskId, tab.id, timeoutMs);
+      try { await bounded(nativeFocus.begin(taskId, tab, taskConnection, timeoutMs), 7000, 'FOCUS_SETUP_TIMEOUT'); }
+      catch { void nativeFocus.release(taskId, 'FOCUS_SETUP_TIMEOUT'); diagnose(taskId, 'native_focus_error', { code: 'FOCUS_SETUP_TIMEOUT' }); }
+      if (!activeTurnTickers.has(taskId) || deliveredTaskIds.has(taskId) || socket !== taskConnection) return;
+      const currentTab = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!currentTab || currentTab.url !== tab.url || !isMuseUrl(currentTab.url) || currentTab.discarded || currentTab.frozen) {
+        emitTaskErrorOnce(taskId, 'CONTENT_NOT_READY', 'Muse 绑定标签页已变更或不可用', 'not_sent'); return;
+      }
+      if (!activeTurnTickers.has(taskId) || deliveredTaskIds.has(taskId) || socket !== taskConnection) return;
       contentDispatched = true;
       diagnose(taskId, 'content_dispatched', { tabId: tab.id });
       const res = await sendToTabContent(tab.id, {
@@ -680,12 +749,14 @@ async function handleDaemonMessage(raw) {
         emitTaskErrorOnce(taskId, res?.code || 'TASK_ERROR', res?.error || 'Meta Muse 页面执行失败', res?.deliveryState);
         return;
       }
+      void nativeFocus.rebind(tab.id, res.tabUrl || tab.url || null);
       activeTabInfo = {
         tabId: tab.id,
         url: res.tabUrl || tab.url || null,
         authState: res.authState || 'READY',
       };
       if (Array.isArray(res.approvals)) cachedApprovals = res.approvals;
+      if (cachedApprovals.length) void nativeFocus.releaseAll('FOCUS_APPROVAL');
       const completedTab = res.lateMediaPending === true ? await chrome.tabs.get(tab.id).catch(() => null) : null;
       emitTaskDoneOnce(taskId, {
         deliveryState: res.deliveryState,
@@ -701,6 +772,7 @@ async function handleDaemonMessage(raw) {
       diagnose(taskId, 'worker_error', { code: err?.code || 'EXTENSION_EXEC_ERROR' });
       emitTaskErrorOnce(taskId, err?.code || 'EXTENSION_EXEC_ERROR', String(err?.message || err), contentDispatched ? 'unknown' : 'not_sent');
     } finally {
+      if (!lateMediaTasks.has(taskId)) void nativeFocus.release(taskId, 'FOCUS_FINISHED');
       stopTurnTicker(taskId);
     }
     return;
@@ -756,6 +828,8 @@ async function handleDaemonMessage(raw) {
           if (shot) res.approvals[0].screenshotDataUrl = shot;
         }
         cachedApprovals = res.approvals;
+        if (cachedApprovals.length) void nativeFocus.releaseAll('FOCUS_APPROVAL');
+        void nativeFocus.rebind(tab.id, res.tabUrl || tab.url || null);
         activeTabInfo = {
           tabId: tab.id,
           url: res.tabUrl || tab.url || null,
@@ -832,6 +906,8 @@ function connectSocket() {
         clearInterval(keepaliveTimer);
         keepaliveTimer = null;
       }
+      stopAllTurnTickers();
+      void nativeFocus.releaseAll('FOCUS_DISCONNECTED');
       lateMediaTasks.clear();
       socket = null;
       connected = false;
@@ -847,12 +923,17 @@ function getPopupStatus() {
     lastError,
     activeTabInfo: { ...activeTabInfo },
     pendingApprovals: cachedApprovals.length,
+    nativeFocusEnabled, nativeFocus: nativeFocus.state(),
   };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'CONTENT_TURN_DIAGNOSTIC' && activeTurnTickers.get(msg.taskId)?.tabId === sender?.tab?.id) {
     diagnose(msg.taskId, msg.stage, { ...msg.fields, tabId: sender.tab.id });
+    if (msg.stage === 'approval_wait') { activeTurnTickers.get(msg.taskId).focusResumeReady = false; void nativeFocus.release(msg.taskId, 'FOCUS_APPROVAL'); }
+    if (msg.stage === 'approval_resumed' && sender.frameId === 0 && sender.tab.id === activeTabInfo.tabId && sender.tab.url === activeTabInfo.url) {
+      activeTurnTickers.get(msg.taskId).focusResumeReady = true; void resumeFocusAfterApproval(msg.taskId);
+    }
     sendResponse({ ok: true });
     return false;
   }
@@ -866,6 +947,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const deliveryState = activeTurnTickers.get(msg.taskId)?.tabId === tab?.id && tab?.id != null ? msg.deliveryState : undefined;
     if (msg.lateMediaPending === true && (activeTurnTickers.get(msg.taskId)?.tabId !== tab?.id || tab?.id == null || sender.frameId !== 0)) {sendResponse({ok:false});return false;}
     if (tab?.id != null) {
+      void nativeFocus.rebind(tab.id, msg.tabUrl || tab.url || activeTabInfo.url);
       activeTabInfo = {
         tabId: tab.id,
         url: msg.tabUrl || tab.url || activeTabInfo.url,
@@ -873,6 +955,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       };
     }
     if (Array.isArray(msg.approvals)) cachedApprovals = msg.approvals;
+    if (cachedApprovals.length || msg.needsApproval) void nativeFocus.releaseAll('FOCUS_APPROVAL');
     if (msg.ok === false) {
       emitTaskErrorOnce(msg.taskId, msg.code || 'TASK_ERROR', msg.error || 'Meta Muse 页面执行失败', deliveryState);
     } else {
@@ -894,6 +977,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'CONTENT_APPROVALS_UPDATE') {
     const tab = sender?.tab;
     if (tab?.id != null) {
+      void nativeFocus.rebind(tab.id, msg.tabUrl || tab.url || activeTabInfo.url);
       activeTabInfo = {
         tabId: tab.id,
         url: msg.tabUrl || tab.url || activeTabInfo.url,
@@ -901,6 +985,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       };
     }
     cachedApprovals = Array.isArray(msg.approvals) ? msg.approvals : [];
+    if (cachedApprovals.length) void nativeFocus.releaseAll('FOCUS_APPROVAL');
+    else if (sender.frameId === 0 && tab?.id === activeTabInfo.tabId && tab?.url === activeTabInfo.url) {
+      for (const [taskId, ticker] of activeTurnTickers) if (ticker.tabId === tab.id && ticker.focusResumeReady) void resumeFocusAfterApproval(taskId);
+    }
     (async () => {
       if (cachedApprovals.length > 0 && tab && !cachedApprovals[0].screenshotDataUrl) {
         const shot = await captureTabScreenshotIfVisible(tab);
@@ -915,6 +1003,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })().catch(() => {});
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg?.type === 'POPUP_NATIVE_FOCUS' && !sender?.tab && sender?.url === chrome.runtime.getURL('popup.html') && typeof msg.enabled === 'boolean') {
+    setNativeFocusEnabled(msg.enabled).then(() => sendResponse({ ok: true, status: getPopupStatus() })).catch(() => sendResponse({ ok: false }));
+    return true;
   }
 
   if (msg?.type === 'POPUP_GET_STATUS') {
@@ -979,6 +1072,7 @@ function boot() {
   return bootPromise;
 }
 
+chrome.runtime.onSuspend?.addListener(() => { void nativeFocus.releaseAll('FOCUS_DISCONNECTED'); });
 chrome.runtime.onInstalled.addListener(() => { boot(); });
 chrome.runtime.onStartup.addListener(() => { boot(); });
 boot();
