@@ -1292,13 +1292,11 @@ function renderMembers() {
   const ready = list.filter(([, a]) => a.health?.ok).length;
   $('#readyCount').textContent = `${ready}/${list.length} 桥接在线`;
   const isDefault = Number(s.qq.group_id) === 123456789;
-  $('#settingsBtn').classList.toggle('needs-setup', isDefault);
-  setHTML(
-    $('#groupMeta'),
-    isDefault
-      ? `<b>配置 QQ 群</b><small>尚未填写群号</small>`
-      : `<b>群号 ${esc(s.qq.group_id)}</b><small>${s.qq.napcat_mode === 'forward_ws' ? '正向' : '反向'} WebSocket</small>`,
-  );
+  const settingsBtn = $('#settingsBtn');
+  settingsBtn.classList.toggle('needs-setup', isDefault);
+  settingsBtn.title = isDefault ? '尚未填写 QQ 群号，点击打开设置' : '打开设置中心';
+  const settingsBadge = $('#settingsBadge');
+  if (settingsBadge) settingsBadge.hidden = !isDefault;
 }
 
 function renderLinks() {

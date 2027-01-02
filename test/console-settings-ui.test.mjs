@@ -39,11 +39,13 @@ test('console UI removes header system toggle and hop chip, unifies settings cen
   assert.match(headActions, /id="searchBtn"/);
   assert.doesNotMatch(headActions, /id="openLogsBtn"/);
 
-  // Logs button moved to left rail footer alongside unified settings button
+  // Logs button moved to left rail footer alongside explicit Settings button
   const railFoot = html.match(/<div class="rail-foot">([\s\S]*?)<\/div>/)?.[1] || '';
   assert.match(railFoot, /id="settingsBtn"/);
+  assert.match(railFoot, />设置</);
   assert.match(railFoot, /id="openLogsBtn"/);
   assert.match(railFoot, /id="themeBtn"/);
+  assert.doesNotMatch(js, /WebSocket<\/small>|modeText/);
 
   // Unified settings modal exists
   assert.match(html, /id="settingsModal"/);
