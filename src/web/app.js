@@ -5,6 +5,7 @@ import { HISTORY_WINDOW_LIMIT, HISTORY_PAGE_SIZE, mergeHistory, prependHistory, 
 import { animateLiveBatch, contentRevealClass, replyingAgents } from './message-motion.js';
 import { runConfirmedControl } from './control-actions.js';
 import { HistoryMediaUpdates } from './history-media.js';
+import { mentionAt, replaceMention } from './composer-mention.js';
 
 const historyMedia = new HistoryMediaUpdates();
 
@@ -1856,28 +1857,31 @@ function updatePalette() {
   const { input } = el;
   const val = input.value;
   // Fast exit on regular typing: avoid selectionStart/regex/allocation if no trigger char exists.
-  if (!S.pal && !val.startsWith('/') && !val.includes('@')) return;
-  const before = val.slice(0, input.selectionStart ?? val.length);
+  if (!S.pal && !val.startsWith('/') && !/[@＠]/.test(val)) return;
+  const caret = input.selectionStart ?? val.length;
+  const end = input.selectionEnd ?? caret;
+  const before = val.slice(0, caret);
   let pal = null;
+  if (caret !== end) { if (S.pal) hidePalette(); return; }
   if (/^\/[^\s]*$/.test(before) || /^\/(call|hops)\s*\S*$/i.test(before)) {
     const q = before.toLowerCase();
     const items = commands().filter((c) => c.k.startsWith(q) || (q.length > 1 && c.k.includes(q.slice(1))));
     if (items.length && !(items.length === 1 && items[0].k === before)) pal = { mode: 'cmd', items };
   } else {
-    const m = before.match(/(?:^|\s)@([^\s@]*)$/);
-    if (m) {
-      const q = m[1].toLowerCase();
+    const fragment = mentionAt(val, caret, end);
+    if (fragment) {
+      const q = fragment.query.toLowerCase();
       const items = agentsOf()
         .filter(([k, a]) => !q || a.display_name.toLowerCase().includes(q) || k.includes(q))
-        .map(([k, a]) => ({ k: `@${a.display_name}`, d: '点名，让 TA 先回', agent: k, name: a.display_name, q: m[1] }));
-      if (items.length) pal = { mode: 'at', items };
+        .map(([k, a]) => ({ k: `@${a.display_name}`, d: '点名，让 TA 先回', agent: k, name: a.display_name }));
+      if (items.length) pal = { mode: 'at', items, fragment };
     }
   }
   if (!pal) { if (S.pal) hidePalette(); return; }
   const sameList = S.pal && S.pal.items.map((i) => i.k).join() === pal.items.map((i) => i.k).join();
   S.pal = pal;
   if (!sameList) S.palIdx = 0;
-  renderPalette();
+  if (!sameList || el.palette.hidden) renderPalette();
 }
 
 function renderPalette() {
@@ -1913,9 +1917,12 @@ function pickPalette(i) {
     input.setSelectionRange(it.k.length, it.k.length);
   } else {
     const caret = input.selectionStart ?? input.value.length;
-    const before = input.value.slice(0, caret).replace(/@([^\s@]*)$/, `${it.k} `);
-    input.value = before + input.value.slice(caret);
-    input.setSelectionRange(before.length, before.length);
+    const fragment = mentionAt(input.value, caret, input.selectionEnd ?? caret);
+    const previous = S.pal.fragment;
+    if (!fragment || !previous || fragment.start !== previous.start || fragment.end !== previous.end || fragment.query !== previous.query) { hidePalette(); return; }
+    const picked = replaceMention(input.value, fragment, it.name, it.agent);
+    input.value = picked.text;
+    input.setSelectionRange(picked.caret, picked.caret);
   }
   hidePalette();
   autosize(true);
@@ -2508,13 +2515,13 @@ function bind() {
     el.input.focus();
     if (!el.input.value) insertText('/');
     else {
-      S.pal = { mode: 'cmd', items: commands() };
+      S.pal = { mode: 'cmd', items: commands(), manual: true };
       S.palIdx = 0;
       renderPalette();
     }
   };
   let inputComposing = false;
-  el.input.addEventListener('compositionstart', () => { inputComposing = true; });
+  el.input.addEventListener('compositionstart', () => { inputComposing = true; hidePalette(); });
   el.input.addEventListener('compositionend', () => {
     inputComposing = false;
     autosize();
@@ -2531,13 +2538,18 @@ function bind() {
     syncSend();
     if (!inputComposing) updatePalette();
   });
-  el.input.addEventListener('click', updatePalette);
+  const updateCaretPalette = () => { if (!inputComposing && document.activeElement === el.input) updatePalette(); };
+  el.input.addEventListener('click', updateCaretPalette);
+  el.input.addEventListener('selectionchange', () => { if (!S.pal?.manual) updateCaretPalette(); });
+  el.input.addEventListener('keyup', e => {
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) updateCaretPalette();
+  });
   el.input.addEventListener('blur', () => {
     if (draftDirty) flushDraftText();
     setTimeout(hidePalette, 120);
   });
   el.input.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return; // 中文输入法候选中
+    if (inputComposing || e.isComposing || e.keyCode === 229) return; // 中文输入法候选中
     const isEnter = e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter';
     if (S.pal) {
       const n = S.pal.items.length;
