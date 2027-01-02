@@ -9,7 +9,7 @@
   if (globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__) return;
   globalThis.__QQ_HUB_GEMINI_AGENT_CONTENT_LOADED__ = true;
   const reloadInstance = globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random();
-  const CONTENT_VERSION = '1.0.7';
+  const CONTENT_VERSION = '1.0.8';
 
   const BLOCKED_RE = /(?:captcha|recaptcha|unusual traffic|verify you are human|人机验证|异常流量)/i;
   const APPROVE_ALWAYS_RE = /(?:always\s*allow|allow\s*always|remember|trust\s*always|始终允许|总是允许|永久允许|以后都允许)/i;

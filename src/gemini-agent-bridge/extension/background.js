@@ -51,6 +51,8 @@ let reloadAcked = false;
 let reloadBinding = null;
 let preferredReloadTab = null;
 let reloadReady = false;
+let reloadRecoveryInProgress = false;
+let lastReloadRecoveryReport = null;
 const RELOAD_BINDING_KEY = STORAGE_KEY + '_reload_binding';
 
 async function reloadBoundExtension(reqId) {
@@ -115,30 +117,107 @@ async function reloadBoundExtension(reqId) {
   finally{if(!reloadAcked){reloadScheduled=false;await chrome.storage.local.remove(RELOAD_BINDING_KEY).catch(()=>{});}}
 }
 async function recoverReloadBinding() {
-  if (!reloadBinding || reloadScheduled) return false;
-  const binding = reloadBinding;
-  try {
-    const tab = await chrome.tabs.get(binding.tabId);
-    if (tab.url !== binding.url || !(isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) || tab.status !== 'complete' || tab.discarded || tab.frozen) return false;
+  if (!reloadBinding || reloadScheduled || reloadRecoveryInProgress) return false;
+  const binding = reloadBinding, recoverySocket = socket;
+  reloadRecoveryInProgress = true;
+  const report = (reasonCode) => {
+    if (lastReloadRecoveryReport?.binding !== binding) lastReloadRecoveryReport = { binding, reasons: new Set() };
+    if (lastReloadRecoveryReport.reasons.has(reasonCode)) return;
+    lastReloadRecoveryReport.reasons.add(reasonCode);
+    try { sendWs({ type: 'BRIDGE_DIAGNOSTIC', stage: 'reload_recovery', reasonCode }); } catch {}
+  };
+  const idle = () => socket === recoverySocket && connected && reloadBinding === binding && !reloadScheduled && !activeTurnTickers.size && !cachedApprovals.length && !imageDiagnosisBusy;
+  const bound = tab => tab?.id === binding.tabId && tab.url === binding.url &&
+    (isAgentUrl(tab.url || '') || isAppUrl(tab.url || '')) && tab.status === 'complete' && !tab.discarded && !tab.frozen;
+  const current = async () => idle() && bound(await chrome.tabs.get(binding.tabId)) && idle();
+  const limited = async (operation, ms) => {
     let timer;
-    const result = await Promise.race([
-      chrome.tabs.sendMessage(tab.id, { type: 'CHECK_RELOAD' }),
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
-    ]).finally(() => clearTimeout(timer));
-    if (!result?.ok || result.protocol !== 1 || !result.ready || result.busy || result.draft || !result.instance || result.instance === binding.instance || result.url !== binding.url || result.contentVersion !== extensionVersion) return false;
-    const current = await chrome.tabs.get(binding.tabId);
-    if (reloadBinding !== binding || current.url !== binding.url || current.discarded || current.frozen || current.status !== 'complete') return false;
+    try {
+      return await Promise.race([operation, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('recovery timeout'), { code: 'RELOAD_CHECK_TIMEOUT' })), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  };
+  const check = documentId => limited(chrome.tabs.sendMessage(binding.tabId, { type: 'CHECK_RELOAD' },
+    documentId ? { documentId } : { frameId: 0 }), 2000);
+  try {
+    if (!Number.isSafeInteger(binding.tabId) || binding.tabId < 0 || typeof binding.instance !== 'string' ||
+      !binding.instance || binding.instance.length > 128 || !(isAgentUrl(binding.url) || isAppUrl(binding.url))) {
+      report('RELOAD_BOUND_CHANGED'); return false;
+    }
+    const tab = await chrome.tabs.get(binding.tabId);
+    if (tab?.frozen || tab?.discarded) { report(tab.discarded ? 'RELOAD_TAB_DISCARDED' : 'RELOAD_TAB_FROZEN'); return false; }
+    if (!bound(tab) || !idle()) { report('RELOAD_BOUND_CHANGED'); return false; }
+    let result;
+    try { result = await check(); }
+    catch (err) {
+      // A missing receiver proves the old content context disappeared. A
+      // closed message port, timeout, or an old receiver is NOT that proof.
+      if (!/Receiving end does not exist/i.test(String(err?.message || err))) throw err;
+      report('RELOAD_RECEIVER_MISSING');
+      const expiry = binding.expires;
+      if (!Number.isSafeInteger(expiry) || expiry <= Date.now() || expiry > Date.now() + 60000) {
+        report('RELOAD_RECOVERY_EXPIRED'); return false;
+      }
+      if (binding.recoveryInjectionAttempted) { report('RELOAD_RECOVERY_ALREADY_ATTEMPTED'); return false; }
+      if (!await current()) { report('RELOAD_BOUND_CHANGED'); return false; }
+
+      // Consume the one authorized attempt in storage before touching the
+      // document. A worker restart or an injection timeout cannot repeat it.
+      const stored = (await chrome.storage.local.get(RELOAD_BINDING_KEY))[RELOAD_BINDING_KEY];
+      if (!stored || stored.tabId !== binding.tabId || stored.url !== binding.url ||
+        stored.instance !== binding.instance || stored.expires !== expiry || stored.recoveryInjectionAttempted ||
+        !idle() || !await current() || Date.now() >= expiry) {
+        report('RELOAD_BINDING_RECOVERY'); return false;
+      }
+      binding.recoveryInjectionAttempted = true;
+      await chrome.storage.local.set({ [RELOAD_BINDING_KEY]: { tabId: binding.tabId, url: binding.url,
+        instance: binding.instance, expires: expiry, recoveryInjectionAttempted: true } });
+      const canInject = async () => Date.now() < expiry && await current() && Date.now() < expiry;
+      const execute = spec => limited(chrome.scripting.executeScript(spec), Math.max(1, Math.min(2000, expiry - Date.now())));
+      if (!await canInject()) { report('RELOAD_BOUND_CHANGED'); return false; }
+      // Obtain an exact top-level document ID using a URL equality check only;
+      // target both existing packaged scripts to THAT document, not a new tab
+      // or a same-origin page that subsequently replaces the original.
+      const probe = await execute({target:{tabId:binding.tabId,frameIds:[0]},
+        func: expected => window.top === window && location.href === expected, args:[binding.url]});
+      const doc = probe?.length === 1 && probe[0].frameId === 0 && probe[0].result === true &&
+        typeof probe[0].documentId === 'string' && probe[0].documentId;
+      if (!doc || !await canInject()) { report('RELOAD_BOUND_CHANGED'); return false; }
+      const target = {tabId:binding.tabId,documentIds:[doc]};
+      const sameDocument = records => records?.length === 1 && records[0].frameId === 0 && records[0].documentId === doc;
+      const main = await execute({ target, world:'MAIN', files:['page-keepalive.js'] });
+      if (!sameDocument(main) || !await canInject()) { report('RELOAD_BOUND_CHANGED'); return false; }
+      const isolated = await execute({ target, files:['content-agent.js'] });
+      if (!sameDocument(isolated) || !await canInject()) { report('RELOAD_BOUND_CHANGED'); return false; }
+      report('RELOAD_RECOVERY_INJECTED');
+      result = await check(doc);
+    }
+    if (!result?.ok || result.protocol !== 1 || result.url !== binding.url || typeof result.instance !== 'string' ||
+      !result.instance || result.instance === binding.instance || result.contentVersion !== extensionVersion) {
+      report('RELOAD_CONTENT_UNKNOWN'); return false;
+    }
+    if (result.busy !== false || result.draft !== false || result.ready !== true) {
+      report(result.busy === true ? 'RELOAD_ACTIVE_TURN' : result.draft === true ? 'RELOAD_DRAFT' : 'RELOAD_CONTENT_NOT_READY');
+      return false;
+    }
+    if (!await current()) { report('RELOAD_BOUND_CHANGED'); return false; }
     await chrome.storage.local.remove(RELOAD_BINDING_KEY);
-    if (reloadBinding !== binding) return false;
+    if (!idle()) return false;
     preferredReloadTab = binding;
     reloadBinding = null;
     reloadReady = true;
     contentVersion = result.contentVersion;
     activeTabInfo = { ...activeTabInfo, tabId: tab.id, url: tab.url, authState: 'READY' };
-    if(typeof rememberTabLifecycle==='function')rememberTabLifecycle(tab);
+    rememberTabLifecycle(tab);
     lastError = null;
+    report('RELOAD_RECOVERY_READY');
     return true;
-  } catch { lastError = '页面脚本未恢复，请手动刷新原标签页'; return false; }
+  } catch (err) {
+    report(err?.code === 'RELOAD_CHECK_TIMEOUT' ? 'RELOAD_CHECK_TIMEOUT' : 'RELOAD_RECOVERY_FAILED');
+    lastError = '页面脚本未恢复，请手动刷新原标签页';
+    return false;
+  } finally { reloadRecoveryInProgress = false; }
 }
 
 function sendReloadReadyHello() {
@@ -506,7 +585,7 @@ async function diagnoseBoundGeneratedImage(payload) {
   const fail = (code,stage='selection') => ({code,stage});
   const nonce = payload?.nonce;
   if (typeof nonce !== 'string' || !/^[a-f0-9]{32}$/.test(nonce) || usedImageDiagnosisNonces.has(nonce) || usedImageDiagnosisNonces.size >= 64) return fail('DIAG_STALE');
-  if (imageDiagnosisBusy || reloadScheduled || activeTurnTickers.size || cachedApprovals.length) return fail('DIAG_BUSY');
+  if (imageDiagnosisBusy || reloadScheduled || reloadBinding || activeTurnTickers.size || cachedApprovals.length) return fail('DIAG_BUSY');
   usedImageDiagnosisNonces.add(nonce);
   const tabId = activeTabInfo.tabId, page = activeTabInfo.url, boundSocket = socket;
   if (tabId == null || !page || !(isAgentUrl(page) || isAppUrl(page)) || activeTabInfo.authState !== 'READY' || contentVersion !== extensionVersion) return fail('DIAG_NOT_READY');
@@ -632,7 +711,7 @@ async function handleDaemonMessage(raw) {
       await reloadBoundExtension(reqId);
       return;
     }
-    if (reloadScheduled) {
+    if (reloadScheduled || reloadBinding || reloadRecoveryInProgress) {
       sendWs({ type: 'RPC_RESPONSE', reqId, ok: false, code: 'RELOAD_BUSY', error: '扩展正在重载' });
       return;
     }

@@ -49,7 +49,8 @@ for (const [name, create] of [['muse', createMuseAgentDaemon], ['gemini', create
     let draft = false;
     let cleared = 0;
     const ctx = vm.createContext({
-      Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null, EXTENSION_VERSION: version, extensionVersion: version, contentVersion: null, observeContentVersion() {}, rememberTabLifecycle() {},
+      Date, setTimeout, clearTimeout, reloadScheduled: false, reloadBinding: bound, reloadReady: false, preferredReloadTab: null,
+      reloadRecoveryInProgress:false,lastReloadRecoveryReport:null,socket:{},connected:true,activeTurnTickers:new Map(),cachedApprovals:[],imageDiagnosisBusy:false,sendWs(){return true;}, EXTENSION_VERSION: version, extensionVersion: version, contentVersion: null, observeContentVersion() {}, rememberTabLifecycle() {},
       activeTabInfo: {}, lastError: '', RELOAD_BINDING_KEY: 'fixture-binding', ensurePageKeepalive: async id => assert.equal(id, 12),
       isAgentUrl: candidate => candidate === url, isAppUrl: () => false, isMuseUrl: candidate => candidate === url,
       chrome: { tabs: { get: async id => { assert.equal(id, 12); return { ...tab }; }, sendMessage: async id => {

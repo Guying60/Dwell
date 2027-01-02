@@ -22,6 +22,7 @@ for (const [agent, create, format] of [['muse', createMuseAgentDaemon, formatTur
     await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
     socket.send(JSON.stringify({ type: 'HELLO', version: '1.2.3', authState: 'READY', tabUrl: 'https://private.invalid/conversation-secret' }));
     socket.send(JSON.stringify({ type: 'BRIDGE_DIAGNOSTIC', stage: 'tab_lifecycle', tabId: 761, frozen: true, discarded: false, url: 'https://private.invalid/secret' }));
+    if(agent==='gemini')socket.send(JSON.stringify({type:'BRIDGE_DIAGNOSTIC',stage:'reload_recovery',reasonCode:'RELOAD_RECOVERY_INJECTED',url:'https://private.invalid/secret',token:'secret-body'}));
     socket.send(JSON.stringify({ type: 'PONG', authState: 'READY', approvals: [] }));
     socket.send(JSON.stringify({ type: 'PONG', authState: 'READY', approvals: [] }));
     socket.addEventListener('message', evt => {
@@ -36,6 +37,7 @@ for (const [agent, create, format] of [['muse', createMuseAgentDaemon, formatTur
     assert.deepEqual(rejection.diagnostic,{checkStage:'first',draftText:true,draftFiles:0,editorCount:1});
     assert.ok(lines.some(line=>line.includes('"draftText":true')&&line.includes('"reasonCode":"RELOAD_DRAFT"')));
     assert.ok(lines.some(line => line.includes('"stage":"hello"') && line.includes('"tabBound":true')));
+    if(agent==='gemini')assert.ok(lines.some(line=>line.includes('"stage":"reload_recovery"')&&line.includes('RELOAD_RECOVERY_INJECTED')));
     assert.ok(lines.some(line => line.includes('"stage":"tab_lifecycle"') && line.includes('"frozen":true')));
     assert.ok(lines.some(line => line.includes('RPC_DIAG ') && line.includes('"stage":"ack"') && line.includes('"accepted":false')));
     assert.equal(lines.filter(line => line.includes('"stage":"status_changed"')).length, 0);

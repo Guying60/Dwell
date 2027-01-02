@@ -28,8 +28,8 @@ import { reloadAckFields, reloadFailure, reloadReasonMessage } from '../reload-d
 import { BridgeAttachmentStore, BridgeUploadStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BRIDGE_VERSION = '1.0.7';
-const EXPECTED_EXTENSION_VERSION = '1.0.7';
+const BRIDGE_VERSION = '1.0.8';
+const EXPECTED_EXTENSION_VERSION = '1.0.8';
 const safeVersion = value => typeof value === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(value) ? value : null;
 const WS_SUBPROTOCOL = 'gemini-agent-bridge';
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -373,6 +373,15 @@ export function createGeminiAgentDaemon({
       return;
     }
     extMeta.lastSeenAt = Date.now();
+
+    if (msg.type === 'BRIDGE_DIAGNOSTIC' && msg.stage === 'reload_recovery') {
+      const allowed = ['RELOAD_RECEIVER_MISSING','RELOAD_RECOVERY_EXPIRED','RELOAD_RECOVERY_ALREADY_ATTEMPTED',
+        'RELOAD_RECOVERY_INJECTED','RELOAD_RECOVERY_READY','RELOAD_RECOVERY_FAILED','RELOAD_BOUND_CHANGED',
+        'RELOAD_TAB_DISCARDED','RELOAD_TAB_FROZEN','RELOAD_BINDING_RECOVERY','RELOAD_CONTENT_UNKNOWN',
+        'RELOAD_ACTIVE_TURN','RELOAD_DRAFT','RELOAD_CONTENT_NOT_READY','RELOAD_CHECK_TIMEOUT'];
+      if (allowed.includes(msg.reasonCode)) logger('BRIDGE_STATE ' + JSON.stringify({stage:'reload_recovery',reasonCode:msg.reasonCode}));
+      return;
+    }
 
     if (msg.type === 'BRIDGE_DIAGNOSTIC' && msg.stage === 'tab_lifecycle' && Number.isSafeInteger(msg.tabId)) {
       const status = { stage: 'tab_lifecycle', tabId: msg.tabId };

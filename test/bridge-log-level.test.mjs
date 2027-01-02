@@ -60,3 +60,12 @@ test('native focus lifecycle and bounded reload check metadata are projected, pr
   const invalid=record('RPC_DIAG',{stage:'ack',action:'RELOAD_EXTENSION',checkStage:'private',draftFiles:1001});
   assert.ok(!invalid.includes('private'));assert.ok(!invalid.includes('draftFiles'));
 });
+
+
+test('reload recovery events distinguish expected missing receiver, ready, and real blockers without leaking URL',()=>{
+  for(const reasonCode of ['RELOAD_RECEIVER_MISSING','RELOAD_RECOVERY_INJECTED','RELOAD_RECOVERY_READY']){
+    const line=record('BRIDGE_STATE',{stage:'reload_recovery',reasonCode,url:'https://private.invalid'},'gemini');
+    assert.ok(line.includes(reasonCode));assert.ok(!line.includes('private'));assert.equal(bridgeChildLogLevel(line),'info');
+  }
+  assert.equal(level('BRIDGE_STATE',{stage:'reload_recovery',reasonCode:'RELOAD_RECOVERY_FAILED'},'gemini'),'warn');
+});
