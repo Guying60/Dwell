@@ -73,8 +73,11 @@
       </section>
 
       <div class="rail-foot">
-        <button class="group-meta" id="groupMeta" title="修改 QQ 群号与账号配置"></button>
-        <button class="icon-btn" id="settingsBtn" title="配置 QQ 群与桥接"></button>
+        <button class="group-meta" id="settingsBtn" title="打开设置中心">
+          <span class="gm-ico" data-icon="settings"></span>
+          <span class="gm-text" id="groupMeta"></span>
+        </button>
+        <button class="icon-btn" id="openLogsBtn" title="实时运行日志"></button>
         <button class="icon-btn" id="themeBtn" title="切换深色 / 浅色"></button>
       </div>
     </aside>
@@ -89,10 +92,7 @@
           <div class="t2" id="chatSub">正在连接中枢…</div>
         </div>
         <div class="head-actions">
-          <div class="hop-chip" id="hopChip" title="本轮 AI 连续互聊轮数 / 上限"></div>
           <button class="icon-btn" id="searchBtn" title="搜索当前聊天记录 (Ctrl+K)" aria-controls="searchBar" aria-expanded="false"><span data-icon="search"></span></button>
-          <button class="icon-btn" id="openLogsBtn" title="实时运行日志"></button>
-          <button class="icon-btn" id="logToggle" title="显示 / 隐藏聊天区系统提示"></button>
           <button class="icon-btn only-mid" id="openRight" title="控制中心"></button>
         </div>
       </header>
@@ -235,72 +235,32 @@
   </div>
 
   <div class="scrim" id="scrim"></div>
-  <div class="modal-wrap" id="cfgModal" role="dialog" aria-label="配置 QQ 与桥接" aria-modal="true" tabindex="-1" hidden>
-    <form class="modal" id="cfgForm">
-      <div class="modal-head">
-        <div>
-          <h3>配置 QQ 与桥接</h3>
-          <p>保存到本机 config.json 后立即生效。</p>
+  <div class="modal-wrap" id="settingsModal" role="dialog" aria-label="设置中心" aria-modal="true" tabindex="-1" hidden>
+    <div class="modal settings-modal">
+      <aside class="st-sidebar" aria-label="设置导航">
+        <div class="st-brand">
+          <h3>设置</h3>
+          <button type="button" class="icon-btn only-st-narrow" id="settingsCloseNarrow" title="关闭"></button>
         </div>
-        <button type="button" class="icon-btn" id="cfgClose" title="关闭"></button>
-      </div>
-      <div class="modal-body" id="cfgBody"></div>
-      <div class="modal-foot">
-        <button type="button" class="btn" id="cfgCancel">取消</button>
-        <button type="submit" class="btn primary" id="cfgSave">保存并生效</button>
-      </div>
-    </form>
-  </div>
-  <div class="modal-wrap" id="logModal" role="dialog" aria-label="实时运行日志" aria-modal="true" tabindex="-1" hidden>
-    <div class="modal wide">
-      <div class="modal-head">
-        <div>
-          <h3>实时运行日志</h3>
-          <p id="logFileLabel">内存实时日志（落盘至 logs/hub-YYYY-MM-DD.log）</p>
+        <nav class="st-nav" id="settingsNav"></nav>
+      </aside>
+      <div class="st-main">
+        <div class="st-head">
+          <div class="st-head-info" id="settingsHeadInfo"></div>
+          <div class="st-head-acts">
+            <div class="st-head-extra" id="settingsHeadExtra"></div>
+            <button type="button" class="icon-btn" id="settingsClose" title="关闭"></button>
+          </div>
         </div>
-        <button type="button" class="icon-btn" id="logClose" title="关闭"></button>
-      </div>
-      <div class="log-bar">
-        <div class="seg" id="logLevelSeg">
-          <button data-lvl="" class="on">全部</button>
-          <button data-lvl="info">INFO</button>
-          <button data-lvl="warn">WARN</button>
-          <button data-lvl="error">ERROR</button>
-          <button data-lvl="debug">DEBUG</button>
-        </div>
-        <input class="field log-search" id="logSearch" placeholder="按模块或关键字过滤…" />
-        <button type="button" class="btn sm" id="logCopy">复制</button>
-        <a class="btn sm" href="/api/logs/download" download>下载 .log</a>
-      </div>
-      <div class="log-view" id="logView"></div>
-    </div>
-  </div>
-  <div class="modal-wrap" id="setupModal" role="dialog" aria-label="环境配置" aria-modal="true" tabindex="-1" hidden>
-    <div class="modal setup-modal">
-      <div class="modal-head">
-        <div class="setup-head-row">
-          <h3>环境配置</h3>
-          <div class="setup-prog" aria-hidden="true"><i id="setupProgBar"></i></div>
-          <span id="setupScore" role="status">0 / 5 已就绪</span>
-        </div>
-        <div class="setup-head-acts">
-          <button type="button" class="btn sm" id="setupRefresh"><span data-icon="refresh"></span>检测</button>
-          <button type="button" class="icon-btn" id="setupClose" title="关闭"></button>
+        <div class="st-body" id="settingsBody"></div>
+        <div class="st-savebar" id="settingsSaveBar" hidden>
+          <span class="st-save-hint"><i class="st-dirty-dot"></i>有未保存的配置更改</span>
+          <div class="st-save-acts">
+            <button type="button" class="btn sm" id="settingsReset">放弃更改</button>
+            <button type="button" class="btn sm primary" id="settingsSave">保存并生效</button>
+          </div>
         </div>
       </div>
-      <div class="modal-body setup-list" id="setupBody"></div>
-    </div>
-  </div>
-  <div class="modal-wrap" id="avatarModal" role="dialog" aria-label="更换头像" aria-modal="true" tabindex="-1" hidden>
-    <div class="modal avatar-modal">
-      <div class="modal-head">
-        <div>
-          <h3 id="avatarModalTitle">更换头像</h3>
-          <p id="avatarModalSub">自动同步 QQ 头像，也支持上传本地图片自定义。</p>
-        </div>
-        <button type="button" class="icon-btn" id="avatarClose" title="关闭"></button>
-      </div>
-      <div class="modal-body" id="avatarBody"></div>
     </div>
   </div>
   <div class="lightbox" id="lightbox" role="dialog" aria-label="图片预览" aria-modal="true" tabindex="-1" hidden><img id="lightboxImg" alt="图片预览" /></div>

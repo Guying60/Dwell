@@ -1609,7 +1609,7 @@ export class GroupOrchestrator extends EventEmitter {
     } else if (cmd === '/call' && arg) {
       const target = this._resolveAgentByQuery(arg);
       if (target) {
-        this.recordSystemNotice(`主人指令点名触发 ${this.config.agents[target].display_name}`, 'info');
+        this.recordSystemNotice(`主人指令点名触发 ${this.config.agents[target].display_name}`, 'info', { commandReply: true });
         this.manualTriggerAgent(target).catch((err) => this.recordSystemNotice(err.message, 'error'));
         return true;
       }
@@ -1658,7 +1658,7 @@ export class GroupOrchestrator extends EventEmitter {
       return false;
     }
 
-    this.recordSystemNotice(reply, 'info');
+    this.recordSystemNotice(reply, 'info', { commandReply: true });
     if (!isSimulated) {
       const senderKey = this.agentKeys.find((k) => this._canTryQq(k));
       if (senderKey) {
