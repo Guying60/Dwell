@@ -16,26 +16,17 @@ import { createHubServer } from '../src/server.mjs';
 const execFileAsync = promisify(execFile);
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('buildAutoStartCommand prefers Dwell.exe --silent and falls back to start.vbs', () => {
+test('buildAutoStartCommand prefers Dwell.exe --silent and falls back to node hub.mjs', () => {
   const withExe = fs.mkdtempSync(path.join(os.tmpdir(), 'dwell-auto-exe-'));
-  const withoutExe = fs.mkdtempSync(path.join(os.tmpdir(), 'dwell-auto-vbs-'));
+  const withoutExe = fs.mkdtempSync(path.join(os.tmpdir(), 'dwell-auto-node-'));
   try {
     fs.writeFileSync(path.join(withExe, 'Dwell.exe'), 'stub');
     assert.equal(buildAutoStartCommand(withExe), `"${path.join(withExe, 'Dwell.exe')}" --silent`);
-    assert.equal(buildAutoStartCommand(withoutExe), `wscript.exe "${path.join(withoutExe, 'start.vbs')}"`);
+    assert.equal(buildAutoStartCommand(withoutExe), `"${process.execPath}" "${path.join(withoutExe, 'hub.mjs')}"`);
   } finally {
     fs.rmSync(withExe, { recursive: true, force: true });
     fs.rmSync(withoutExe, { recursive: true, force: true });
   }
-});
-
-test('start.vbs delegates to Dwell.exe and removes legacy QQ hub branding', async () => {
-  const raw = await readFile(path.join(ROOT_DIR, 'start.vbs'));
-  const isUtf16Le = raw[0] === 0xff && raw[1] === 0xfe;
-  const vbs = isUtf16Le ? raw.subarray(2).toString('utf16le') : raw.toString('utf8');
-  assert.match(vbs, /Dwell\.exe/);
-  assert.match(vbs, /"Dwell"/);
-  assert.doesNotMatch(vbs, /QQ 三人 Agent 小群中枢/);
 });
 
 test('src/dwell.ico ships full Windows multi-resolution icon set including 128 and 256', async () => {

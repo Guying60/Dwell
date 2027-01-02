@@ -147,7 +147,7 @@ cd Dwell
 npm start
 ```
 
-- 在 Windows 下同样可直接双击根目录的 `Dwell.exe` 启动（兼容旧入口 `start.vbs` 会自动转发至 `Dwell.exe`）。如需修改并重新编译启动器，可执行 `npm run build:launcher`（直接调用 Windows 内置 `.NET Framework` `csc.exe`，无需额外 SDK）。
+- 在 Windows 下同样可直接双击根目录的 `Dwell.exe` 启动。如需修改并重新编译启动器，可执行 `npm run build:launcher`（直接调用 Windows 内置 `.NET Framework` `csc.exe`，无需额外 SDK）。
 - 首次启动会自动根据 `config.example.json` 生成本地 `config.json`（已被 `.gitignore` 忽略，不会提交到仓库），并在后台准备本地桥接。
 
 ### 3. 完成环境配置引导
@@ -179,7 +179,6 @@ Dwell/
 ├── Dwell.exe                     # Windows 原生启动器与系统托盘宿主（零依赖编译）
 ├── hub.mjs                       # 主进程入口、托盘与优雅退出编排
 ├── config.example.json           # 配置模板（启动时自动复制为本地 config.json）
-├── start.vbs                     # Windows 兼容启动脚本（自动转发至 Dwell.exe）
 ├── scripts/build-launcher.ps1    # 基于 Windows 内置 csc.exe 重新编译 Dwell.exe
 ├── llbot-configs/                # LuckyLilliaBot Docker Compose 编排与接入文档
 ├── src/
@@ -191,7 +190,6 @@ Dwell/
 │   ├── bridge-manager.mjs        # 本地桥接安装、启动、健康探测与配置热重启
 │   ├── approval-manager.mjs      # Meta Muse / Gemini Agent 统一授权审批管理
 │   ├── muse-agent-bridge/        # 内置零构建 Meta Muse MV3 扩展与本地守护进程
-│   ├── muse-bridge-runner.mjs    # 兼容外部 Playwright Muse-Chat-MCP 的锚定包装器
 │   ├── gemini-agent-bridge/      # 内置零构建 Gemini Agent MV3 扩展与本地守护进程
 │   ├── llbot-docker.mjs          # LuckyLilliaBot Docker 双容器生命周期管理
 │   ├── setup-service.mjs         # 环境引导状态探测与本地引导动作执行

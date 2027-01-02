@@ -18,8 +18,7 @@ export function buildAutoStartCommand(rootDir) {
   if (fs.existsSync(exePath)) {
     return `"${exePath}" --silent`;
   }
-  const vbsPath = path.join(rootDir, 'start.vbs');
-  return `wscript.exe "${vbsPath}"`;
+  return `"${process.execPath}" "${path.join(rootDir, 'hub.mjs')}"`;
 }
 
 export async function getAutoStartEnabled() {

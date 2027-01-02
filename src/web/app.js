@@ -2668,7 +2668,7 @@ async function loadSettingsConfig() {
       fetch('/api/shortcuts').catch(() => null),
     ]);
     if (!res.ok) {
-      const hint = res.status === 404 ? '后端仍是旧版进程，请退出旧进程后重新双击 Dwell.exe（或 start.vbs）' : `HTTP ${res.status}`;
+      const hint = res.status === 404 ? '后端仍是旧版进程，请退出旧进程后重新双击 Dwell.exe' : `HTTP ${res.status}`;
       throw new Error(hint);
     }
     const cfg = await res.json();

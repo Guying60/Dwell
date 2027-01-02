@@ -85,37 +85,12 @@ function rebindAllInterfaces() {
 
 function startTray() {
   if (process.platform !== 'win32' || process.argv.includes('--no-tray') || process.env.HUB_NO_TRAY === '1') return;
-  const logDir = path.join(__dirname, 'logs');
   const launcherExe = path.join(__dirname, 'Dwell.exe');
-  if (fs.existsSync(launcherExe)) {
-    trayProc = spawn(
-      launcherExe,
-      ['--tray', '--parent-pid', String(process.pid), '--url', uiUrl, '--log-dir', logDir, '--root', __dirname],
-      { detached: false, stdio: 'ignore', windowsHide: true },
-    );
-    trayProc.on('error', () => {});
-    trayProc.unref();
-    return;
-  }
-  const script = path.join(__dirname, 'src', 'tray.ps1');
-  if (!fs.existsSync(script)) return;
+  if (!fs.existsSync(launcherExe)) return;
+  const logDir = path.join(__dirname, 'logs');
   trayProc = spawn(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-WindowStyle',
-      'Hidden',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      script,
-      '-ParentPid',
-      String(process.pid),
-      '-Url',
-      uiUrl,
-      '-LogDir',
-      logDir,
-    ],
+    launcherExe,
+    ['--tray', '--parent-pid', String(process.pid), '--url', uiUrl, '--log-dir', logDir, '--root', __dirname],
     { detached: false, stdio: 'ignore', windowsHide: true },
   );
   trayProc.on('error', () => {});
