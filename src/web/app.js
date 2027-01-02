@@ -913,7 +913,7 @@ function updateJump(away = false) {
 
 function searchScope() {
   const scope = composerScope(S.state?.qq);
-  if (!scope || scopeKey(S.state?.qq) !== S.historyScope || !S.historyEnabled || !Number.isSafeInteger(S.historyVersion)) return null;
+  if (!S.ready || S.sse !== 'open' || !scope || scopeKey(S.state?.qq) !== S.historyScope || !S.historyEnabled || !Number.isSafeInteger(S.historyVersion)) return null;
   return {
     ...scope, historyVersion: S.historyVersion,
     senders: [{ key: 'owner', label: ownerName() }, ...agentsOf().map(([key, a]) => ({ key, label: a.display_name })), { key: 'other', label: '其他成员' }],

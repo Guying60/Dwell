@@ -79,3 +79,19 @@ test('served branding layout retains the same search entry point and a flex-base
   assert.match(css, /flex: none; width: clamp\(320px, 28vw, 420px\)/);
   assert.doesNotMatch(css, /\.app\.history-search-open\s*\{\s*grid-template-columns/);
 });
+
+
+test('search scope is unavailable until the reconnected stream provides a trusted current state', () => {
+  const S = { state: { qq: { owner_qq: 1, group_id: 2 } }, historyScope: '1:2',
+    historyEnabled: true, historyVersion: 4, ready: true, sse: 'open' };
+  const ctx = vm.createContext({ S, composerScope: qq => ({ ownerQq: qq.owner_qq, groupId: qq.group_id }),
+    scopeKey: qq => qq.owner_qq + ':' + qq.group_id, ownerName: () => 'Owner', agentsOf: () => [] });
+  vm.runInContext(source.slice(source.indexOf('function searchScope()'), source.indexOf('function renderTyping()')), ctx);
+  assert.equal(ctx.searchScope().historyVersion, 4);
+  S.ready = false; S.sse = 'reconnecting';
+  assert.equal(ctx.searchScope(), null);
+  S.sse = 'open';
+  assert.equal(ctx.searchScope(), null);
+  S.ready = true; S.historyVersion = 5;
+  assert.equal(ctx.searchScope().historyVersion, 5);
+});
